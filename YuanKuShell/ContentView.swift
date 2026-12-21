@@ -251,14 +251,13 @@ struct SettingsTabView: View {
     @State private var newUserCustomDate: Date = Date().addingTimeInterval(30 * 86400)
     @State private var expiryDuration: [String: String] = [:]
     @State private var expiryDate: [String: Date] = [:]
-    // Player pre-cache (local only, default on)
-    @AppStorage("preCacheEnabled") private var preCacheEnabled: Bool = true
-    @AppStorage("preCacheWiFiSizeMB") private var preCacheWiFiSizeMB: Int = 2048
-    @AppStorage("preCacheCellularSizeMB") private var preCacheCellularSizeMB: Int = 256
-    @AppStorage("imageCacheSizeMB") private var imageCacheSizeMB: Int = 200
-    @AppStorage("preCacheSeconds") private var preCacheSeconds: Int = 60
+    // Cache (v1.0.3, Infuse-style): streaming cache automatic,
+    // only 预缓存图片 is a user switch. Options stay folded
+    // until 缓存管理 is tapped.
+    @AppStorage("preCacheImagesEnabled") private var preCacheImagesEnabled: Bool = true
     @ObservedObject private var preCache = PlayerPrecacheManager.shared
     @State private var imageCacheBytes: Int64 = 0
+    @State private var showCacheOptions = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -390,66 +389,51 @@ struct SettingsTabView: View {
 
                         Divider()
 
-                        Text("缓存管理").font(.subheadline.weight(.semibold))
-                        Toggle("预先缓存", isOn: $preCacheEnabled)
+                        Button {
+                            withAnimation { showCacheOptions.toggle() }
+                            if showCacheOptions {
+                                preCache.refreshUsage()
+                                imageCacheBytes = SMBThumbnails.usageBytes()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("缓存管理").font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: showCacheOptions ? "chevron.down" : "chevron.right")
+                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
 
-                        Text("影片预缓存").font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                        HStack {
-                            Text(preCache.usageText).font(.title3.weight(.bold))
-                            Text("/ \(preCache.limitText)（\(preCache.isCellular ? "行动数据" : "Wi-Fi")）")
+                        if showCacheOptions {
+                            Toggle("预缓存图片", isOn: $preCacheImagesEnabled)
+                            Text("开启后 SMB 视频缩略图会提前生成并保存在本机，浏览更快；关闭后只在需要时生成、不写入本机（已缓存的图片保留，可在下面清理）。")
                                 .font(.footnote).foregroundColor(.secondary)
-                            Spacer()
-                        }
-                        ProgressView(value: preCache.usageFraction)
-                        Picker("Wi-Fi 容量上限", selection: $preCacheWiFiSizeMB) {
-                            Text("512 MB").tag(512)
-                            Text("1 GB").tag(1024)
-                            Text("2 GB").tag(2048)
-                            Text("4 GB").tag(4096)
-                        }
-                        .onChange(of: preCacheWiFiSizeMB) { _, _ in preCache.enforceLimitNow() }
-                        Picker("行动数据容量上限", selection: $preCacheCellularSizeMB) {
-                            Text("128 MB").tag(128)
-                            Text("256 MB").tag(256)
-                            Text("512 MB").tag(512)
-                            Text("1 GB").tag(1024)
-                        }
-                        .onChange(of: preCacheCellularSizeMB) { _, _ in preCache.enforceLimitNow() }
-                        Picker("预缓存时长", selection: $preCacheSeconds) {
-                            Text("15 秒").tag(15)
-                            Text("30 秒").tag(30)
-                            Text("60 秒").tag(60)
-                            Text("120 秒").tag(120)
-                        }
-                        Button("清理影片预缓存", role: .destructive) { preCache.clearAll() }
 
-                        Divider()
+                            Divider()
 
-                        Text("图片缓存").font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                        HStack {
-                            Text(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))
-                                .font(.title3.weight(.bold))
-                            Text("/ \(imageCacheSizeMB >= 1024 ? "\(imageCacheSizeMB / 1024) GB" : "\(imageCacheSizeMB) MB")")
+                            HStack {
+                                Text("影片缓存").foregroundColor(.primary)
+                                Spacer()
+                                Text(preCache.usageText)
+                                    .font(.footnote).foregroundColor(.secondary)
+                            }
+                            HStack {
+                                Text("图片缓存").foregroundColor(.primary)
+                                Spacer()
+                                Text(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))
+                                    .font(.footnote).foregroundColor(.secondary)
+                            }
+                            Button("清理影片缓存", role: .destructive) { preCache.clearAll() }
+                            Button("清理图片缓存", role: .destructive) {
+                                SMBThumbnails.clearAll()
+                                imageCacheBytes = SMBThumbnails.usageBytes()
+                            }
+                            Text("播放缓存自动管理，不用手动设置：按当前网络自动调整缓冲大小，Wi-Fi/局域网深缓冲让 4K 等高码率视频顺畅播放，行动数据浅缓冲省流量；播放时预先准备下一部开头、保留上一部停止点，划过后只保留上一部/当前/下一部，退出播放自动清空。只缓存片段，不缓存整部视频。")
                                 .font(.footnote).foregroundColor(.secondary)
-                            Spacer()
                         }
-                        ProgressView(value: min(Double(imageCacheBytes) / Double(max(imageCacheSizeMB, 1) * 1024 * 1024), 1))
-                        Picker("图片缓存容量上限", selection: $imageCacheSizeMB) {
-                            Text("200 MB").tag(200)
-                            Text("500 MB").tag(500)
-                            Text("1 GB").tag(1024)
-                            Text("2 GB").tag(2048)
-                        }
-                        .onChange(of: imageCacheSizeMB) { _, _ in
-                            SMBThumbnails.enforceLimit()
-                            imageCacheBytes = SMBThumbnails.usageBytes()
-                        }
-                        Button("清理图片缓存", role: .destructive) {
-                            SMBThumbnails.clearAll()
-                            imageCacheBytes = SMBThumbnails.usageBytes()
-                        }
-                        Text("默认开启预先缓存：Wi-Fi 上限 2 GB、行动数据上限 256 MB，按当前网络自动切换；预缓存 60 秒让 4K 等高码率视频在局域网也顺畅播放。播放时预先准备下一部开头、保留上一部停止点，并预热字幕翻译；划过后只保留上一部/当前/下一部，退出播放自动清空。只缓存片段，不缓存整部视频。图片缓存是 SMB 视频缩略图。")
-                            .font(.footnote).foregroundColor(.secondary)
                     }
                     .onAppear {
                         preCache.refreshUsage()

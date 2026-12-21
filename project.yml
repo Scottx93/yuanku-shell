@@ -30,8 +30,8 @@ targets:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
-        CFBundleShortVersionString: "1.0.2"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "1.0.3"
+        CFBundleVersion: "4"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -48,6 +48,7 @@ targets:
       - name: Decode App Icon
         script: |
           /usr/bin/base64 -D -i "$SRCROOT/AppIcon.png.b64" -o "$SRCROOT/YuanKuShell/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          for icon in EmbyIcon JellyfinIcon PlexIcon FnOSIcon; do /usr/bin/base64 -D -i "$SRCROOT/MediaIcons/$icon.png.b64" -o "$SRCROOT/YuanKuShell/Assets.xcassets/$icon.imageset/$icon.png"; done
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.scott.yuanku

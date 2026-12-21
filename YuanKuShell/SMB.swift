@@ -405,10 +405,9 @@ enum SMBStreaming {
     static func makeItem(for item: PlaylistItem) -> AVPlayerItem? {
         guard let asset = makeAsset(for: item) else { return nil }
         let playerItem = AVPlayerItem(asset: asset)
-        // Same deep buffer as HTTP playback (dd-level, default
-        // 60s, at least 60s over SMB where reads are slower).
-        let sec = UserDefaults.standard.object(forKey: "preCacheSeconds") as? Int ?? 60
-        playerItem.preferredForwardBufferDuration = TimeInterval(min(max(sec, 60), 180))
+        // Same automatic deep buffer as HTTP playback; SMB is
+        // LAN-only, so always the deep 60s Wi-Fi size.
+        playerItem.preferredForwardBufferDuration = 60
         playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         return playerItem
     }
@@ -437,9 +436,14 @@ enum SMBThumbnails {
         }
     }
     private static let gate = Gate()
-    private static var diskLimit: Int64 {
-        let mb = UserDefaults.standard.object(forKey: "imageCacheSizeMB") as? Int ?? 200
-        return Int64(max(mb, 50)) * 1024 * 1024
+    /// Internal cap, not user-adjustable (Infuse-style).
+    private static var diskLimit: Int64 { 200 * 1024 * 1024 }
+    /// 预缓存图片 (Settings 缓存管理, default on): thumbnails
+    /// are generated ahead and kept on disk. Off = on-demand
+    /// only, memory cache, nothing written to disk (already
+    /// cached images are left alone until cleared).
+    static var preCacheImages: Bool {
+        UserDefaults.standard.object(forKey: "preCacheImagesEnabled") as? Bool ?? true
     }
 
     /// Total bytes of cached thumbnail images (Settings cache
@@ -452,8 +456,6 @@ enum SMBThumbnails {
         }
     }
 
-    /// Apply a just-changed image-cache limit immediately.
-    static func enforceLimit() { pruneDisk() }
 
     private static var diskDir: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -474,10 +476,10 @@ enum SMBThumbnails {
         let k = key(config: config, share: share, path: path, size: entry.size, modified: entry.modified)
         if let hit = memory.object(forKey: k as NSString) { return hit }
         let file = diskDir.appendingPathComponent(k + ".jpg")
-        let diskImage = await Task.detached(priority: .utility) { () -> UIImage? in
+        let diskImage: UIImage? = preCacheImages ? await Task.detached(priority: .utility) { () -> UIImage? in
             guard let data = try? Data(contentsOf: file) else { return nil }
             return UIImage(data: data)
-        }.value
+        }.value : nil
         if let img = diskImage {
             memory.setObject(img, forKey: k as NSString)
             return img
@@ -516,7 +518,7 @@ enum SMBThumbnails {
             }
             await gate.release()
             AppLog.write("smb", "thumbnail \(img == nil ? "failed" : "done") name=\(entry.name) ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
-            if let img, let data = img.jpegData(compressionQuality: 0.72) {
+            if preCacheImages, let img, let data = img.jpegData(compressionQuality: 0.72) {
                 try? data.write(to: file, options: .atomic)
                 pruneDisk()
                 memory.setObject(img, forKey: k as NSString)

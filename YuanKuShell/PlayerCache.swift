@@ -3,19 +3,19 @@ import AVFoundation
 import CryptoKit
 import Network
 
-/// Bounded pre-cache for swipe playback, sized like ddPlayer:
-/// a deep forward buffer on the playing item itself (default
-/// 60s, up to 120s) so 4K/high-bitrate LAN streams ride out
-/// Wi-Fi dips instead of stalling, plus next/previous warming.
+/// Automatic streaming cache (v1.0.3, Infuse-style): not
+/// user-adjustable. The forward buffer and the bounded disk
+/// segments size themselves from the current network path —
+/// deep on Wi-Fi/LAN so 4K rides out dips, shallow on cellular
+/// so mobile data is not burned — plus next/previous warming.
 ///
 /// Playable path: the next playlist item is prepared as an AVPlayerItem
 /// (tracks/duration loaded, forward buffer set) and the previous item is
 /// retained at its stop point, so swiping either way starts immediately.
 /// Disk path: only bounded Range segments (next video head, previous video
 /// around its stop point) are stored under Caches/YuanKuPreCache, LRU-evicted
-/// to the user-selected limit (Wi-Fi default 2 GB, cellular
-/// default 256 MB, following the current network path like
-/// ddPlayer's cache management). Whole files are never cached:
+/// to an internal limit (Wi-Fi 2 GB, cellular 256 MB, following
+/// the current network path). Whole files are never cached:
 /// if the server ignores Range and returns 200 with an oversized body, the
 /// download is discarded. Everything is cleared when the player exits, and
 /// items outside the prev/current/next window are evicted while swiping.
@@ -52,29 +52,19 @@ final class PlayerPrecacheManager: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
-    var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: "preCacheEnabled") as? Bool ?? true
-    }
+    /// Always on: like Infuse, streaming cache is automatic
+    /// and has no user switch or size picker.
+    var isEnabled: Bool { true }
     var limitBytes: Int64 {
-        let key = isCellular ? "preCacheCellularSizeMB" : "preCacheWiFiSizeMB"
-        let fallback = isCellular ? 256 : 2048
-        let mb = UserDefaults.standard.object(forKey: key) as? Int ?? fallback
-        return Int64(max(mb, 64)) * 1024 * 1024
+        Int64(isCellular ? 256 : 2048) * 1024 * 1024
     }
+    /// Forward-buffer seconds for the current path.
+    var bufferSeconds: Int { isCellular ? 20 : 60 }
     var limitText: String {
         ByteCountFormatter.string(fromByteCount: limitBytes, countStyle: .file)
     }
     var usageFraction: Double {
         min(Double(usageBytes) / Double(max(limitBytes, 1)), 1)
-    }
-    /// Apply a just-changed limit immediately (Settings pickers).
-    func enforceLimitNow() {
-        enforceLimit()
-        refreshUsage()
-    }
-    var preCacheSeconds: Int {
-        let sec = UserDefaults.standard.object(forKey: "preCacheSeconds") as? Int ?? 60
-        return min(max(sec, 15), 180)
     }
 
     /// Deep forward buffer for every playing/prepared item
@@ -82,7 +72,7 @@ final class PlayerPrecacheManager: ObservableObject {
     /// flight, which is what keeps LAN playback smooth. The
     /// first item previously got no explicit buffer at all.
     func configure(_ item: AVPlayerItem) {
-        item.preferredForwardBufferDuration = TimeInterval(preCacheSeconds)
+        item.preferredForwardBufferDuration = TimeInterval(bufferSeconds)
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
     }
 
@@ -122,8 +112,9 @@ final class PlayerPrecacheManager: ObservableObject {
             _ = try? await asset.loadTracks(withMediaType: .video)
             _ = try? await asset.loadTracks(withMediaType: .audio)
         }
-        // ~2 MB per pre-cache second (4K headroom), capped per segment.
-        let bytes = Int64(min(max(preCacheSeconds, 5), 120)) * 2 * 1024 * 1024
+        // Head segment sized from the path: ~120 MB on Wi-Fi
+        // (4K headroom), 32 MB on cellular.
+        let bytes = Int64(isCellular ? 32 : 120) * 1024 * 1024
         downloadSegment(url: url, start: 0, byteCount: bytes, tag: "head")
     }
 
@@ -136,7 +127,7 @@ final class PlayerPrecacheManager: ObservableObject {
             let fraction = duration > 0 ? min(max(pos / duration, 0), 1) : 0
             let center = Int64(Double(length) * fraction)
             let start = max(Int64(0), center - 2 * 1024 * 1024)
-            downloadSegment(url: url, start: start, byteCount: 64 * 1024 * 1024, tag: "prev")
+            downloadSegment(url: url, start: start, byteCount: Int64(isCellular ? 16 : 64) * 1024 * 1024, tag: "prev")
         }
     }
 

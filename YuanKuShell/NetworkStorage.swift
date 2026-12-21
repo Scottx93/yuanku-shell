@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 // 新增网络储存 (v1.01, user 2026-12-21): grouped like the reference
 // layout — 媒体服务器 (源库 first, then Emby/Jellyfin/Plex/飞牛
-// placeholders with designed icon badges) / 局域网存储 (SMB) / 本机.
+// placeholders with official app icons) / 局域网存储 (SMB) / 本机.
 // 云端储存, FTP and 开启连结 entries are closed (removed from this
 // page; their views stay in the file for possible later use).
 struct AddStorageView: View {
@@ -28,27 +28,12 @@ struct AddStorageView: View {
                             }
                         }
                     }
-                    placeholderRow("Emby") {
-                        badge(bg: Color(red: 0.20, green: 0.68, blue: 0.30)) {
-                            Image(systemName: "play.fill").foregroundColor(.white)
-                        }
-                    }
-                    placeholderRow("Jellyfin") {
-                        badge(bg: LinearGradient(colors: [.purple, .blue],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing)) {
-                            Image(systemName: "triangle.fill").foregroundColor(.white)
-                        }
-                    }
-                    placeholderRow("Plex") {
-                        badge(bg: .black) {
-                            Text("plex").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
-                        }
-                    }
-                    placeholderRow("飞牛") {
-                        badge(bg: Color(red: 0.10, green: 0.35, blue: 0.95)) {
-                            Image(systemName: "bolt.fill").foregroundColor(.white)
-                        }
-                    }
+                    // Official app icons (v1.0.3), bundled in
+                    // Assets.xcassets from MediaIcons/*.png.b64.
+                    placeholderRow("Emby") { officialIcon("EmbyIcon") }
+                    placeholderRow("Jellyfin") { officialIcon("JellyfinIcon") }
+                    placeholderRow("Plex") { officialIcon("PlexIcon") }
+                    placeholderRow("飞牛") { officialIcon("FnOSIcon") }
                 }
                 Section("局域网存储") {
                     NavigationLink { SMBSettingsView(store: smbStore) } label: {
@@ -104,9 +89,10 @@ struct AddStorageView: View {
         content().frame(width: 44, height: 44)
             .background(bg, in: RoundedRectangle(cornerRadius: 10))
     }
-    private func badge<Content: View>(bg: LinearGradient, @ViewBuilder _ content: () -> Content) -> some View {
-        content().frame(width: 44, height: 44)
-            .background(bg, in: RoundedRectangle(cornerRadius: 10))
+    private func officialIcon(_ name: String) -> some View {
+        Image(name).resizable().scaledToFill()
+            .frame(width: 44, height: 44)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
     }
     private func mediaRow<B: View>(_ t: String, _ sub: String, @ViewBuilder _ icon: () -> B) -> some View {
         HStack(spacing: 14) {

@@ -493,16 +493,17 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                           path: cookie.path.isEmpty ? "/" : cookie.path)
                 }
             }
-            // dd-level cache (v8.1): 500ms/3s starved 4K and
-            // high-bitrate LAN streams (black screen, length 0,
-            // mid-play stalls user saw while ddPlayer played
-            // smoothly on the same Wi-Fi). 10s network/file cache
-            // rides out Wi-Fi dips; dual-engine alignment holds
-            // the muted AVPlayer subtitle source until VLC sound
-            // catches up, so subtitles do not race ahead.
-            media.addOption(":network-caching=10000")
-            media.addOption(":file-caching=10000")
-            media.addOption(":live-caching=10000")
+            // Automatic cache (v1.0.3, Infuse-style): 10s on
+            // Wi-Fi/LAN rides out dips for 4K (500ms/3s starved
+            // it: black screen, length 0, stalls); 3s on
+            // cellular so playback starts sooner and less
+            // mobile data is buffered ahead. Dual-engine
+            // alignment holds the muted AVPlayer subtitle
+            // source until VLC sound catches up.
+            let cacheMs = PlayerPrecacheManager.shared.isCellular ? 3000 : 10000
+            media.addOption(":network-caching=\(cacheMs)")
+            media.addOption(":file-caching=\(cacheMs)")
+            media.addOption(":live-caching=\(cacheMs)")
             media.addOption(":avcodec-hw=any")
             if self.pendingTime > 1 {
                 media.addOption(":start-time=\(Int(self.pendingTime))")
