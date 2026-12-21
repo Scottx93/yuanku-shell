@@ -1716,7 +1716,6 @@ struct LivePlayerView: View {
                                           : String(format: "%02d:%02d", t/60, t%60)
     }
 
-    @AppStorage("playerEngine") private var playerEngine: String = "avplayer"
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
     @AppStorage("videoProtectionEnabled") private var videoProtectionEnabled: Bool = true
@@ -1730,10 +1729,17 @@ struct LivePlayerView: View {
             .contains(item.url.pathExtension.lowercased())
     }
     private var useVLC: Bool {
-        // VLC/FFmpeg for web HTTP videos; SMB keeps AVPlayer (loader+tap).
+        // v1.0.5: VLC is the ONLY playback engine (like ddPlayer);
+        // the system-player option is gone. Source library (http),
+        // SMB (smb:// via SMBStreaming.vlcURL) and local files all
+        // play through VLC single-engine. AVPlayer remains only as
+        // an internal fallback if VLC fails to open a file.
         !vlcFallbackToAV
-            && (playerEngine == "vlc" || avUnsupportedFormat) && item.smbServerID == nil
-            && (item.url.scheme == "http" || item.url.scheme == "https")
+    }
+    /// URL handed to VLC: SMB items carry a yuanku-smb://
+    /// placeholder, translated to a real smb:// URL here.
+    private func vlcURL(for it: PlaylistItem) -> URL {
+        SMBStreaming.vlcURL(for: it) ?? it.url
     }
     /// VLC single-engine (v1.0.4): VLC alone decodes picture,
     /// sound AND the PCM fed to the recognizer (sout duplicate);
@@ -3044,7 +3050,7 @@ struct LivePlayerView: View {
             player?.volume = 1
             player?.play()
             if duration <= 0 {
-                playbackError = "VLC 无法打开这个视频，已切换系统播放器；仍无法播放请把 App 日志发给我"
+                playbackError = "VLC 无法打开这个视频，已用备用方式重试；仍无法播放请把 App 日志发给我"
             }
         }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
@@ -3078,7 +3084,7 @@ struct LivePlayerView: View {
             // Load VLC directly, not via the AVPlayer time
             // observer: for .ts etc. that observer never ticks
             // (item failed), so VLC never even loaded.
-            vlcEngine.sync(url: item.url, time: 0, playing: true, rate: speed)
+            vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed)
         }
         if loadLocalPregenIfExists() {
             if !useVLC { p.play() }
@@ -3116,7 +3122,7 @@ struct LivePlayerView: View {
         vlcEngine.avUnsupported = useVLC
         if useVLC {
             player?.pause() // single engine: AVPlayer never streams
-            vlcEngine.sync(url: it.url, time: resume, playing: true, rate: speed)
+            vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed)
         }
         schedulePrecache()
         pregenCues = []; pregenTrackModel = ""

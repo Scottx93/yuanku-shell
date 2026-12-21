@@ -1,6 +1,5 @@
 import SwiftUI
 import WebKit
-import AVKit
 import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
@@ -214,7 +213,6 @@ struct SettingsTabView: View {
     @State private var backupStageBase: String = ""
     @State private var ed2kProgress: Double? = nil
     @State private var ed2kStage: String = ""
-    @AppStorage("playerEngine") private var playerEngine: String = "avplayer"
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
     @AppStorage("videoProtectionEnabled") private var videoProtectionEnabled: Bool = true
@@ -374,17 +372,14 @@ struct SettingsTabView: View {
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
                         Toggle("字幕生成小窗模式", isOn: $pregenPiPEnabled)
-                        Text("视频小窗：系统播放器与 VLC 播放时都可小窗并切到其他 App（小窗只显示画面）。字幕生成小窗：生成字幕时点小窗图标进入加高小窗，显示 App 图标、标题和生成百分比，进入时视频暂停、只显示字幕小窗不开视频小窗，可切到其他 App 继续生成。")
+                        Text("视频小窗：VLC 播放时可小窗并切到其他 App（小窗只显示画面）。字幕生成小窗：生成字幕时点小窗图标进入加高小窗，显示 App 图标、标题和生成百分比，进入时视频暂停、只显示字幕小窗不开视频小窗，可切到其他 App 继续生成。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
 
                         Text("播放引擎").font(.subheadline.weight(.semibold))
-                        Picker("播放引擎", selection: $playerEngine) {
-                            Text("系统播放器（AI 字幕）").tag("avplayer")
-                            Text("VLC / FFmpeg（广格式）").tag("vlc")
-                        }
-                        Text("系统播放器支持实时 AI 字幕、预生成字幕、小窗和 SMB；VLC（VLCKit 4，内含 FFmpeg 解码）可播 MKV/WMV/AVI 等更多格式（网页视频），同样支持小窗，实时 AI 字幕照常（单引擎：VLC 解码的音频直接喂识别器，保留预热）；SMB 视频自动用系统播放器。选系统播放器时，WMV/MKV/TS 等系统打不开的格式会自动改用 VLC 播放，不用手动切换。")
+                        Text("VLC / FFmpeg（单引擎）").foregroundColor(.primary)
+                        Text("只用 VLC（VLCKit 4，内含 FFmpeg 解码）一个引擎播放：源库、SMB、本机档案都走 VLC，画面、声音和实时 AI 字幕用同一次解码（解码音频直接喂识别器，保留预热），支持小窗和 MKV/WMV/AVI/TS 等广格式。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
@@ -1796,18 +1791,6 @@ struct PlaylistItem: Identifiable, Equatable {
     /// Web video rel path, key for server userdata videoRatings.
     var rel: String? = nil
     var id: String { url.absoluteString }
-}
-
-struct VideoPlayerView: View {
-    let url: URL
-    @Environment(\.dismiss) var dismiss
-    var body: some View {
-        VideoPlayer(player: AVPlayer(url: url))
-            .ignoresSafeArea()
-            .overlay(alignment: .topLeading) {
-                Button("关闭") { dismiss() }.font(.footnote).padding(.horizontal, 10).padding(.vertical, 6).background(.black.opacity(0.5)).foregroundColor(.white).cornerRadius(8).padding(.leading, 12).padding(.top, 64)
-            }
-    }
 }
 
 struct WebView: UIViewRepresentable {

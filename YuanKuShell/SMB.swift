@@ -402,6 +402,34 @@ enum SMBStreaming {
         return asset
     }
 
+    /// Real smb:// URL for the VLC engine (v1.0.5 VLC-only):
+    /// libVLC's smb2 access module opens it directly, credentials
+    /// from Keychain embedded in the URL (memory only, never
+    /// logged). Returns nil for non-SMB items / bad config, in
+    /// which case the caller keeps the placeholder URL and the
+    /// AVPlayer fallback can still play via the resource loader.
+    static func vlcURL(for item: PlaylistItem) -> URL? {
+        guard let serverID = item.smbServerID,
+              let share = item.smbShare, let path = item.smbPath,
+              let config = SMBStore.configFromDefaults(id: serverID) else { return nil }
+        var host = config.address.trimmingCharacters(in: .whitespaces)
+        if host.lowercased().hasPrefix("smb://") { host = String(host.dropFirst(6)) }
+        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !host.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "smb"
+        comps.host = host
+        if config.port != 445, config.port > 0 { comps.port = config.port }
+        let user = config.username.trimmingCharacters(in: .whitespaces)
+        let domain = config.domain.trimmingCharacters(in: .whitespaces)
+        comps.user = user.isEmpty ? "guest"
+            : (domain.isEmpty ? user : domain + "\\" + user)
+        let pw = SMBKeychain.password(for: serverID)
+        if !pw.isEmpty { comps.password = pw }
+        comps.path = "/" + share + "/" + path
+        return comps.url
+    }
+
     static func makeItem(for item: PlaylistItem) -> AVPlayerItem? {
         guard let asset = makeAsset(for: item) else { return nil }
         let playerItem = AVPlayerItem(asset: asset)
