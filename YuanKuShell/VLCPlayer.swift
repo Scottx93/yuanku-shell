@@ -2,66 +2,21 @@ import SwiftUI
 import WebKit
 import AVFoundation
 import VLCKit
+#if canImport(Darwin)
+import Darwin
+#endif
 
-/// VLC / FFmpeg video engine (official VLCKit 4.0.0-b1, LGPL-2.1;
-/// FFmpeg codecs
-/// inside) for wide format support (MKV/WMV/AVI/FLV/TS/WebM...).
-///
-/// Realtime AI subtitles stay on the proven v5.6 pipeline: the
-/// existing AVPlayer keeps running muted in sync and its
-/// MTAudioProcessingTap feeds SpeechAnalyzer exactly as before
-/// (watchdog / unlimited auto-recover / opening-audio buffer /
-/// 150ms translation throttle unchanged). VLC renders picture +
-/// audible sound; this engine only follows the AVPlayer clock.
-///
-/// v6.0 fix: libVLC does not use iOS cookie storage, so cookies
-/// are copied into the VLCMedia cookie jar before play, and
-/// drift seeks no longer fire while VLC is opening/buffering.
-///
-/// v6.1 fix (user 2026-12-21 02:58: picture+sound present but
-/// subtitles "一直快速的跑"): AVPlayer starts instantly while
-/// VLC spends seconds opening/buffering (plus 2s network
-/// caching), so the muted subtitle source ran seconds AHEAD of
-/// the audible VLC sound and every subtitle landed early /
-/// raced. The old drift correction also gated on
-/// player.isPlaying, which apparently never read true on device
-/// (v6.0 log: no drift lines at all), so the gap never closed.
-/// Now a 0.25s timer owns alignment:
-/// - VLC running is judged by state == .playing OR its clock
-///   actually advancing, never isPlaying alone.
-/// - While VLC is not running yet, or AV is 1.0-3.0s ahead,
-///   AVPlayer (the subtitle source) is HELD paused until VLC
-///   catches up to within 0.4s, then resumed. Subtitles can
-///   therefore never run ahead of the heard audio.
-/// - Big jumps (scrub / swipe, |diff| > 3s) seek VLC to the AV
-///   clock instead of holding.
-/// - network-caching cut 2000 -> 500ms (LAN) so VLC sound
-///   itself is not delayed behind the subtitles.
-/// - If VLC still has not started after watchdog reloads, the
-///   hold is released so playback is never frozen forever.
-/// Manual pause/play goes through setUserPlaying so the hold
-/// never fights the user; tapping play while held overrides.
-///
-/// v6.2 fix (user 2026-12-21 05:24, log 03:14): VLC ahead of
-/// a FROZEN AV clock (av stuck at 9.3 for ~50s, subtitles
-/// stalled) while drift correction seeked VLC back to that
-/// frozen av every ~2s forever, and nothing ever resumed AV.
-/// AV had stalled (not held: held=false, no hold logs) under
-/// dual-stream + precache contention. Now:
-/// - VLC ahead by 1-3.5s: NO seek. AV catches up naturally;
-///   subtitles lagging heard audio slightly is fine, running
-///   ahead is the failure. Seek VLC back only beyond 3.5s
-///   AND only while AV is actually advancing -- never seek
-///   VLC to a frozen AV clock (that was the loop).
-/// - AV frozen >2.5s while userPlaying and not held: force
-///   resume AV (throttled, logged); still frozen >8s: seek
-///   AV to just behind VLC once per freeze episode (new
-///   range request usually unstalls it).
-/// - Hold resume (diff < 0.4, incl. VLC ahead) is checked
-///   before the VLC-not-running branch, so a buffering VLC
-///   can no longer trap the hold.
-/// - New-URL sync / manual play always resume AV, so the
-///   hold flag can never desync from AV's real state.
+/// VLC / FFmpeg single engine (v1.0.4, user direction: like
+/// ddPlayer). One VLC instance decodes everything: picture +
+/// audible sound via the display output, and a sout duplicate
+/// branch transcodes the same decoded audio to 16kHz mono s16le
+/// PCM written to a FIFO, which a tail reader feeds into the
+/// recognizer (TapBox.emitPCM16). No second muted AVPlayer
+/// streams the file, so there is no dual-clock alignment, no
+/// hold/seek correction and no dual-stream bandwidth contention
+/// -- the failure mode behind the 4K subtitle stalls. Recognizer
+/// prewarm is retained (controller.warmUp before start).
+/// AVPlayer remains only as a fallback if VLC fails to open.
 final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     let player = VLCMediaPlayer()
     /// VLCKit 4 owns the AVPictureInPictureController; it hands us
@@ -130,6 +85,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var avFrozenSeekDone = false
     // Latest sync parameters, so the async cookie fetch loads
     // with the freshest clock/playing/rate instead of stale ones.
+    /// Decoded-PCM box fed by the sout FIFO tail reader; the
+    /// subtitle controller consumes it in single-engine mode.
+    let subtitleAudioBox = TapBox()
+    private var audioFIFOPath: String?
+    private var audioTapGeneration = 0
     private var pendingTime: Double = 0
     private var pendingPlaying = false
     private var pendingRate: Float = 1
@@ -147,6 +107,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             loadingURL = url
             retries = 0
             failedNotified = false
+            // New video: drop any PCM from the previous one and
+            // buffer opening audio until the recognizer attaches.
+            subtitleAudioBox.clearPending()
+            subtitleAudioBox.buffering = true
             if isHoldingAV { avSetPlaying?(true, rate) }
             isHoldingAV = false
             lastAvTime = -1
@@ -174,18 +138,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func setUserPlaying(_ playing: Bool) {
         userPlaying = playing
         pendingPlaying = playing
+        isHoldingAV = false
         if playing {
-            if isHoldingAV {
-                // Tapping play while held = manual override:
-                // release AV and don't re-hold for a while.
-                isHoldingAV = false
-                holdDisabledUntil = Date().addingTimeInterval(15)
-                AppLog.write("player", "vlc hold released by manual play")
-            }
             if !player.isPlaying { player.play() }
-            avSetPlaying?(true, pendingRate)
         } else {
-            isHoldingAV = false
             player.pause()
         }
     }
@@ -291,14 +247,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pendingPlaying = false
         isHoldingAV = false
         player.pause()
-        avSetPlaying?(false, pendingRate)
         pipController?.invalidatePlaybackState()
         AppLog.write("player", "vlc pip pause")
     }
     func pipSeek(by offsetMs: Int64, completion: @escaping () -> Void) {
         let target = max(Double(player.time.intValue) / 1000 + Double(offsetMs) / 1000, 0)
         seek(to: target)
-        avSeekTo?(target)
         pipController?.invalidatePlaybackState()
         AppLog.write("player", "vlc pip seek offsetMs=\(offsetMs) target=\(String(format: "%.1f", target))")
         completion()
@@ -505,6 +459,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             media.addOption(":file-caching=\(cacheMs)")
             media.addOption(":live-caching=\(cacheMs)")
             media.addOption(":avcodec-hw=any")
+            // Single-engine subtitle PCM: duplicate the decoded
+            // stream -- display (picture+sound) plus a transcode
+            // branch writing 16kHz mono s16le to a FIFO that the
+            // tail reader feeds to the recognizer. Same decode,
+            // same clock as the heard audio.
+            if let fifo = self.makeAudioFIFO() {
+                media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
+                media.addOption(":sout-keep")
+                self.startAudioTail(path: fifo)
+            } else {
+                AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
+            }
             if self.pendingTime > 1 {
                 media.addOption(":start-time=\(Int(self.pendingTime))")
             }
@@ -541,7 +507,64 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return Array(byName.values)
     }
 
+    // MARK: Subtitle PCM FIFO (sout duplicate branch)
+    private func makeAudioFIFO() -> String? {
+        // Retire the previous FIFO; its reader ends on EOF when
+        // the old sout writer closes.
+        audioTapGeneration += 1
+        if let old = audioFIFOPath { unlink(old) }
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yuanku-vlc-pcm-\(UUID().uuidString).fifo").path
+        guard mkfifo(path, 0o600) == 0 else { return nil }
+        audioFIFOPath = path
+        return path
+    }
+    private func startAudioTail(path: String) {
+        let gen = audioTapGeneration
+        let box = subtitleAudioBox
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Opening a FIFO for reading blocks until VLC's sout
+            // writer opens it; that is expected and off-main.
+            let fd = open(path, O_RDONLY)
+            guard fd >= 0 else {
+                AppLog.write("player", "vlc audio tap open failed errno=\(errno)")
+                return
+            }
+            AppLog.write("player", "vlc audio tap open (single-engine pcm)")
+            var pending = Data()
+            var chunk = [UInt8](repeating: 0, count: 16384)
+            var total = 0
+            while true {
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    total += n
+                    pending.append(contentsOf: chunk[..<n])
+                    // Emit ~0.2s units (6400 bytes @16kHz s16 mono)
+                    // so recognition latency stays low.
+                    while pending.count >= 6400 {
+                        let unit = pending.prefix(6400)
+                        pending.removeFirst(6400)
+                        box.emitPCM16(Data(unit))
+                    }
+                } else if n == 0 {
+                    break // writer closed (stop / new media / EOF)
+                } else if errno != EINTR {
+                    break
+                }
+            }
+            if pending.count >= 2 {
+                box.emitPCM16(Data(pending.prefix(pending.count - pending.count % 2)))
+            }
+            close(fd)
+            unlink(path)
+            AppLog.write("player", "vlc audio tap closed bytes=\(total) gen=\(gen)")
+        }
+    }
+
     func stop() {
+        audioTapGeneration += 1
+        if let path = audioFIFOPath { unlink(path); audioFIFOPath = nil }
+        subtitleAudioBox.clearPending()
         stopPiP()
         pipController = nil
         timer?.invalidate()

@@ -1034,8 +1034,16 @@ struct SMBSettingsView: View {
         NavigationStack {
             List {
                 if store.servers.isEmpty {
-                    Text("还没有 SMB 服务器。添加后，底部导航栏会自动出现 SMB 页签。")
-                        .font(.footnote).foregroundColor(.secondary)
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("还没有 SMB 服务器", systemImage: "server.rack")
+                                .font(.subheadline.weight(.semibold))
+                            Text("添加后，底部导航栏会自动出现 SMB 页签，可直接浏览共享文件夹播放。")
+                                .font(.footnote).foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 4)
+                    }
                 }
                 ForEach(store.servers) { server in
                     HStack(spacing: 12) {
@@ -1060,12 +1068,13 @@ struct SMBSettingsView: View {
                         }
                     }
                 }
-                Button { adding = true } label: {
-                    Label("添加 SMB 服务器", systemImage: "plus.circle.fill")
-                }
                 Section {
+                    Button { adding = true } label: {
+                        Label("添加 SMB 服务器", systemImage: "plus.circle.fill")
+                    }
+                } footer: {
                     Text("支持 SMB2/3。共享名称留空时先列出服务器上的共享文件夹；填写后直接打开。密码只保存在本机钥匙串，不写入设置文件。")
-                        .font(.footnote).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .navigationTitle("SMB 连接")

@@ -15,7 +15,6 @@ struct AddStorageView: View {
     @ObservedObject private var folderStore = LocalFolderStore.shared
     @AppStorage("serverURL") private var serverURL: String = ""
     @State private var note: String?
-    @State private var pickingFolder = false
 
     var body: some View {
         NavigationStack {
@@ -45,23 +44,19 @@ struct AddStorageView: View {
                     }
                 }
                 Section("本机") {
+                    // Merged (v1.0.4): one 本机 entry -- the detail
+                    // page holds 相册/文件/文件夹页签/已存视频, so
+                    // the duplicate folder row here is gone.
                     NavigationLink { LocalFilesView(onPlay: play) } label: {
-                        mediaRow("新增本机档案", "相册 / 文件 App / 本机视频") {
+                        mediaRow("本机档案",
+                                 folderStore.folders.isEmpty
+                                     ? "相册 / 文件 App / 本机文件夹"
+                                     : "相册 / 文件 / 已添加 \(folderStore.folders.count) 个文件夹页签") {
                             badge(bg: .blue) {
                                 Image(systemName: "iphone").foregroundColor(.white)
                             }
                         }
                     }
-                    Button { pickingFolder = true } label: {
-                        mediaRow("添加本机文件夹",
-                                 folderStore.folders.isEmpty ? "选整个文件夹，底部出现页签"
-                                                             : "已添加 \(folderStore.folders.count) 个文件夹页签") {
-                            badge(bg: .yellow) {
-                                Image(systemName: "folder.fill").foregroundColor(.white)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
                     NavigationLink { WiFiTransferView(onPlay: play) } label: {
                         mediaRow("Wi-Fi 传输", "浏览器上传到本机") {
                             badge(bg: Color(red: 0.10, green: 0.55, blue: 0.95)) {
@@ -74,11 +69,6 @@ struct AddStorageView: View {
             .navigationTitle("新增网络储存")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder],
-                          allowsMultipleSelection: false) { r in
-                guard case .success(let urls) = r, let u = urls.first else { return }
-                if folderStore.add(url: u) { dismiss() }
-            }
             .alert("媒体服务器", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
                 Button("知道了", role: .cancel) { note = nil }
             } message: { Text(note ?? "") }

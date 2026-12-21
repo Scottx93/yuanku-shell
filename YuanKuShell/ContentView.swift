@@ -384,7 +384,7 @@ struct SettingsTabView: View {
                             Text("系统播放器（AI 字幕）").tag("avplayer")
                             Text("VLC / FFmpeg（广格式）").tag("vlc")
                         }
-                        Text("系统播放器支持实时 AI 字幕、预生成字幕、小窗和 SMB；VLC（VLCKit 4，内含 FFmpeg 解码）可播 MKV/WMV/AVI 等更多格式（网页视频），同样支持小窗，实时 AI 字幕照常（静音同步音频喂识别器，字幕管线不变）；SMB 视频自动用系统播放器。选系统播放器时，WMV/MKV/TS 等系统打不开的格式会自动改用 VLC 播放，不用手动切换。")
+                        Text("系统播放器支持实时 AI 字幕、预生成字幕、小窗和 SMB；VLC（VLCKit 4，内含 FFmpeg 解码）可播 MKV/WMV/AVI 等更多格式（网页视频），同样支持小窗，实时 AI 字幕照常（单引擎：VLC 解码的音频直接喂识别器，保留预热）；SMB 视频自动用系统播放器。选系统播放器时，WMV/MKV/TS 等系统打不开的格式会自动改用 VLC 播放，不用手动切换。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()

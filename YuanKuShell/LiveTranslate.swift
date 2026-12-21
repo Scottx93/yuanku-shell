@@ -59,6 +59,13 @@ final class LiveTranslateController: ObservableObject {
     private var stallWatchdogTask: Task<Void, Never>?
     @Published var audioEnergyDetected = false
     private weak var lastPlayer: AVPlayer?
+    /// Single-engine VLC mode (v1.0.4): audio comes from the VLC
+    /// engine's own decoded PCM (sout duplicate -> 16kHz mono),
+    /// not from a second muted AVPlayer streaming the same file.
+    /// The box is owned by VLCEngine and reused across restarts;
+    /// prewarm (warmUp) is unchanged.
+    private var externalBox: TapBox?
+    private var externalMode = false
     /// Recognizer pipeline ready (tap attached, analyzer/recognition
     /// task running) — not waiting for the first sentence. Drives
     /// 字幕就绪再播放 together with translation-session readiness.
@@ -134,7 +141,8 @@ final class LiveTranslateController: ObservableObject {
     /// rebuilds fresh, matching the v4.5 baseline fast path.
     /// Hint shows briefly, then auto-hides via ready/first-result.
     private func autoRecover(reason: String) {
-        guard enabled, let player = lastPlayer else { return }
+        guard enabled, externalMode || lastPlayer != nil else { return }
+        let player = lastPlayer
         // Cooldown only: recovery itself is unlimited, but the
         // interval between restarts backs off exponentially while
         // no result arrives (see autoRecoverCooldown), so a dead
@@ -188,6 +196,9 @@ final class LiveTranslateController: ObservableObject {
         let lang = sourceLang
         AppLog.write("subtitle", "auto-recover reason=\(reason) count=\(autoRecoverCount) consecutive=\(consecutiveAutoRecovers) nextCooldownSec=\(Int(autoRecoverCooldown)) lang=\(lang) ready=\(isReady) audio=\(audioReceived) energy=\(audioEnergyDetected) speech=\(speechDetected) sinceResultMs=\(Int(Date().timeIntervalSince(max(lastResultAt, startedAt)) * 1000))")
         stop()
+        // Keep buffering VLC audio during the restart pause so
+        // speech in the gap is replayed, not lost.
+        if externalMode { externalBox?.buffering = true }
         discardPreparedAnalyzers()
         sourceLang = lang
         // Brief pause so the old analyzer cancel finishes before
@@ -196,7 +207,9 @@ final class LiveTranslateController: ObservableObject {
             try? await Task.sleep(nanoseconds: 800_000_000)
             await MainActor.run {
                 guard let self, !self.enabled else { return }
-                self.start(player: player, autoRecoverRestart: true)
+                self.start(player: player,
+                           externalBox: self.externalMode ? self.externalBox : nil,
+                           autoRecoverRestart: true)
                 self.startupStage = "字幕自动恢复中…"
             }
         }
@@ -588,12 +601,22 @@ final class LiveTranslateController: ObservableObject {
         legacyRecognizers.removeAll()
         recognizer = nil
         lastPlayer = nil
+        externalMode = false
+        externalBox = nil
         autoRecoverCount = 0
         consecutiveAutoRecovers = 0
         lastAutoRecoverAt = .distantPast
     }
 
-    func start(player: AVPlayer, autoRecoverRestart: Bool = false) {
+    func start(player: AVPlayer?, externalBox: TapBox? = nil,
+               autoRecoverRestart: Bool = false) {
+        if let externalBox {
+            self.externalBox = externalBox
+            externalMode = true
+            // Buffer from now: analyzer preparation must not lose
+            // opening speech (same ~12s opening buffer as the tap).
+            externalBox.buffering = true
+        }
         guard !enabled else { return }
         generation += 1
         if !autoRecoverRestart { autoRecoverCount = 0; consecutiveAutoRecovers = 0; lastAutoRecoverAt = .distantPast; autoRetried = false }
@@ -605,7 +628,7 @@ final class LiveTranslateController: ObservableObject {
         audioReceived = false
         speechDetected = false
         startupStage = "启动端侧识别…"
-        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) model=\(WhisperModel.selected.rawValue) realtimeModel=\(WhisperRecognizer.realtimeModel.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
+        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) source=\(externalMode ? "vlc-single" : "avplayer-tap") model=\(WhisperModel.selected.rawValue) realtimeModel=\(WhisperRecognizer.realtimeModel.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
         clearSubtitles()
         // Single recognizer: any remnant from a previous session
         // (stream not yet cancelled) is cleaned before claiming
@@ -669,7 +692,7 @@ final class LiveTranslateController: ObservableObject {
         lastPlayer?.currentItem?.audioMix = nil
         status = ""
     }
-    private func begin(player: AVPlayer) {
+    private func begin(player: AVPlayer?) {
         // Apple streaming only (v4.5 baseline). Whisper segment
         // model is pre-generation only; sherpa-onnx integration
         // was removed at the user's direction.
@@ -741,15 +764,23 @@ final class LiveTranslateController: ObservableObject {
     /// SpeechTranscriber, assets via AssetInventory, volatile results
     /// replace (never accumulate), final results are the latest utterance.
     @available(iOS 26, *)
-    private func beginAnalyzer(player: AVPlayer, retriedTrackLoad: Bool = false) {
+    private func beginAnalyzer(player: AVPlayer?, retriedTrackLoad: Bool = false) {
         let gen = generation
         let lang = sourceLang
-        guard let item = player.currentItem else {
-            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+        // Single-engine VLC: reuse the engine's audio box (already
+        // buffering decoded PCM); no AVPlayer item / tap involved.
+        // Otherwise attach the tap first and buffer audio while the
+        // analyzer is prepared, so speech during startup is not lost.
+        let box: TapBox
+        if externalMode, let externalBox {
+            box = externalBox; box.buffering = true; tapStorage = box
+        } else {
+            guard player?.currentItem != nil else {
+                status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+            }
+            box = TapBox(); box.buffering = true; tapStorage = box
         }
-        // Attach the tap first and buffer audio while the analyzer is
-        // prepared, so speech during startup is not lost.
-        let box = TapBox(); box.buffering = true; tapStorage = box
+        let item = player?.currentItem
         box.onSpeechEnergy = { [weak self] in
             Task { @MainActor in self?.noteAudioEnergy() }
         }
@@ -764,7 +795,8 @@ final class LiveTranslateController: ObservableObject {
                 }
             }
         }
-        guard attachTap(item: item, box: box) else {
+        if !externalMode {
+        guard let item, attachTap(item: item, box: box) else {
             // Audio track may simply not be loaded yet at player
             // open (opening speech was lost this way): load tracks
             // and retry once instead of giving up.
@@ -783,6 +815,7 @@ final class LiveTranslateController: ObservableObject {
             }
             AppLog.write("subtitle", "attach tap failed after track load")
             status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        }
         }
         Task { [weak self] in
             guard let self else { return }
@@ -968,7 +1001,7 @@ final class LiveTranslateController: ObservableObject {
     }
 
     /// Fallback for older iOS / unsupported hardware only.
-    private func beginLegacy(player: AVPlayer) {
+    private func beginLegacy(player: AVPlayer?) {
         let localeId = Self.localeId(for: sourceLang)
         let cached = legacyRecognizers[sourceLang]
         guard let rec = cached ?? SFSpeechRecognizer(locale: Locale(identifier: localeId)),
@@ -976,10 +1009,15 @@ final class LiveTranslateController: ObservableObject {
             status = "此设备不支持该语言本地转录"; enabled = false; isReady = false; isStarting = false; return
         }
         recognizer = rec
-        guard let item = player.currentItem else {
-            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+        let box: TapBox
+        if externalMode, let externalBox {
+            box = externalBox; box.buffering = true; tapStorage = box
+        } else {
+            guard player?.currentItem != nil else {
+                status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+            }
+            box = TapBox(); box.buffering = true; tapStorage = box
         }
-        let box = TapBox(); box.buffering = true; tapStorage = box
         box.onSpeechEnergy = { [weak self] in
             Task { @MainActor in self?.noteAudioEnergy() }
         }
@@ -994,8 +1032,10 @@ final class LiveTranslateController: ObservableObject {
                 }
             }
         }
-        guard attachTap(item: item, box: box) else {
-            status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        if !externalMode {
+            guard let item = player?.currentItem, attachTap(item: item, box: box) else {
+                status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+            }
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -1137,6 +1177,28 @@ final class TapBox {
                 memcpy(d, s, min(Int(src[i].mDataByteSize), Int(dst[i].mDataByteSize)))
             }
         }
+        emit(buffer: buffer)
+    }
+    /// Single-engine VLC audio: raw 16kHz mono s16le PCM decoded
+    /// by the same VLC instance that renders picture+sound.
+    func emitPCM16(_ data: Data) {
+        let frames = data.count / 2
+        guard frames > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                      sampleRate: 16000, channels: 1,
+                                      interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: fmt,
+                                            frameCapacity: AVAudioFrameCount(frames)),
+              let dst = buffer.int16ChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(dst, base, frames * 2)
+            }
+        }
+        emit(buffer: buffer)
+    }
+    func emit(buffer: AVAudioPCMBuffer) {
         if !sawBuffer {
             sawBuffer = true
             onFirstBuffer?()
@@ -1673,8 +1735,12 @@ struct LivePlayerView: View {
             && (playerEngine == "vlc" || avUnsupportedFormat) && item.smbServerID == nil
             && (item.url.scheme == "http" || item.url.scheme == "https")
     }
-    /// VLC alone: AVPlayer has no audio to tap, so no realtime
-    /// subtitles and no alignment holds; UI clock comes from VLC.
+    /// VLC single-engine (v1.0.4): VLC alone decodes picture,
+    /// sound AND the PCM fed to the recognizer (sout duplicate);
+    /// AVPlayer is not played/streamed at all in VLC mode, so
+    /// there is no second clock to align and no dual-stream
+    /// contention. UI clock comes from VLC. vlcOnly now only
+    /// marks formats AVPlayer could not open as a fallback.
     private var vlcOnly: Bool { useVLC && avUnsupportedFormat }
     var body: some View {
         ZStack {
@@ -1687,8 +1753,7 @@ struct LivePlayerView: View {
                     }
                 })
             if useVLC {
-                // VLC/FFmpeg picture+sound; AVPlayer muted in sync
-                // underneath feeding the v5.6 subtitle tap.
+                // VLC single engine: picture + sound + subtitle PCM.
                 VLCDrawableView(engine: vlcEngine).ignoresSafeArea()
                     .allowsHitTesting(false)
             } else if let player {
@@ -1899,7 +1964,7 @@ struct LivePlayerView: View {
                             Button("选集") { showEpisodes = true }
                             Menu {
                                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { r in
-                                    Button(String(format: "%g×", r)) { speed = r; player?.rate = isPlaying ? r : 0; if useVLC { vlcEngine.setRate(r) } }
+                                    Button(String(format: "%g×", r)) { speed = r; if useVLC { vlcEngine.setRate(r) } else { player?.rate = isPlaying ? r : 0 } }
                                 }
                             } label: { Text(String(format: "%g×", speed)) }
                         }
@@ -2573,7 +2638,7 @@ struct LivePlayerView: View {
         // cue at the real position would not show until a scrub.
         let playerTime = player?.currentTime().seconds
         let t = scrubbing ? scrubValue
-            : (vlcOnly ? current
+            : (useVLC ? current
                : (playerTime?.isFinite == true ? playerTime! : current))
         return pregenCues.first { t >= $0.start && t < $0.end + 0.3 }
     }
@@ -2584,7 +2649,7 @@ struct LivePlayerView: View {
         // VLC-only: `current` is the VLC clock (onClock); the dead
         // AVPlayer clock (~0) must not overwrite it or the cue at
         // the real position never shows.
-        if !vlcOnly, let t = player?.currentTime().seconds, t.isFinite {
+        if !useVLC, let t = player?.currentTime().seconds, t.isFinite {
             current = t
             if !scrubbing { scrubValue = t }
         }
@@ -2643,9 +2708,9 @@ struct LivePlayerView: View {
         pregenHoldPlayback = hold
         if hold {
             player?.pause(); isPlaying = false
-            // VLC-only playback is not driven by AVPlayer: pause
-            // VLC explicitly or it keeps playing during generation.
-            if vlcOnly { vlcEngine.setUserPlaying(false) }
+            // VLC playback is not driven by AVPlayer: pause VLC
+            // explicitly or it keeps playing during generation.
+            if useVLC { vlcEngine.setUserPlaying(false) }
         }
         pregenGenerating = true
         pregenProgress = 0
@@ -2779,15 +2844,15 @@ struct LivePlayerView: View {
         AppLog.write("player", "resume playback")
         pregenHoldPlayback = false
         waitingForSubtitles = false
-        player?.play(); if speed != 1 { player?.rate = speed }
-        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        if useVLC { vlcEngine.setUserPlaying(true) }
+        else { player?.play(); if speed != 1 { player?.rate = speed } }
         isPlaying = true
     }
     private func fallbackLiveAndPlay() {
         pregenHoldPlayback = false
         if !manualOff && defaultTranslateEnabled { applyTranslation() }
-        player?.play(); if speed != 1 { player?.rate = speed }
-        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        if useVLC { vlcEngine.setUserPlaying(true) }
+        else { player?.play(); if speed != 1 { player?.rate = speed } }
         isPlaying = true
     }
     /// 先播放: generation keeps running ahead; when the track is
@@ -2795,8 +2860,8 @@ struct LivePlayerView: View {
     private func playWhilePregen() {
         pregenHoldPlayback = false
         if !manualOff && defaultTranslateEnabled { applyTranslation() }
-        player?.play(); if speed != 1 { player?.rate = speed }
-        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        if useVLC { vlcEngine.setUserPlaying(true) }
+        else { player?.play(); if speed != 1 { player?.rate = speed } }
         isPlaying = true
     }
     private func cancelPregen(fallbackToLive: Bool) {
@@ -2825,34 +2890,11 @@ struct LivePlayerView: View {
     /// (Re)start translation for the current video unless the user
     /// turned it off this session or disabled the default in Settings.
     private func applyTranslation(force: Bool = false) {
-        if vlcOnly {
-            // No AVPlayer audio track to tap (WMV/TS/...): the
-            // realtime recognizer cannot run, but subtitles are
-            // still allowed -- generate them in the background
-            // (VLC extracts audio -> Whisper -> translated cues,
-            // saved local) while VLC keeps playing; cues display
-            // by VLC clock as soon as the track lands, and on
-            // reopen the local track loads instantly. No more
-            // "此格式实时字幕不可用" dead end (user 2026-12-21).
-            if controller.enabled { controller.stop() }
-            guard pregenCues.isEmpty, !pregenGenerating,
-                  !manualOff, defaultTranslateEnabled || force else { return }
-            let attemptKey = pregenVideoID + "|" + effectiveLang
-            guard !vlcAutoPregenAttempted.contains(attemptKey) else { return }
-            vlcAutoPregenAttempted.insert(attemptKey)
-            guard WhisperModelManager.isDownloaded(WhisperModel.selected) else {
-                waitHint = "字幕生成需先到设置 › AI 字幕下载 Whisper 模型"
-                let gen = waitGeneration + 1; waitGeneration = gen
-                Task { [self] in
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    await MainActor.run { if waitGeneration == gen { waitHint = "" } }
-                }
-                return
-            }
-            AppLog.write("pregen", "vlc-only format auto background generation ext=\(item.url.pathExtension.lowercased())")
-            startPregen(hold: false, force: false)
-            return
-        }
+        // v1.0.4 single-engine: even VLC-only formats (WMV/TS/...)
+        // get realtime subtitles now -- VLC's own decoded PCM
+        // feeds the recognizer, no AVPlayer tap and no background
+        // pregeneration needed. Existing local pregenerated
+        // tracks still take priority (checked by callers).
         if !pregenCues.isEmpty && !manualOff {
             controller.stop()
             if waitingForSubtitles { finishSubtitleWait(hint: nil) }
@@ -2861,7 +2903,8 @@ struct LivePlayerView: View {
         translateGeneration += 1
         controller.clearSubtitles()
         lastSent = ""; pendingTranslationText = ""
-        guard defaultTranslateEnabled || force, !manualOff, let player else {
+        guard defaultTranslateEnabled || force, !manualOff,
+              useVLC || player != nil else {
             if controller.enabled { controller.stop() }
             if waitingForSubtitles { finishSubtitleWait(hint: nil) }
             return
@@ -2897,8 +2940,14 @@ struct LivePlayerView: View {
         // here): the tap attaches now and buffers audio while the
         // analyzer finishes preparing, and the waiting pill shows
         // until the first subtitle lands.
-        controller.warmUp(lang: lang) // prewarm recognizer first
-        controller.start(player: player)
+        controller.warmUp(lang: lang) // prewarm recognizer first (kept)
+        if useVLC {
+            // VLC decoded PCM -> recognizer; AVPlayer stays paused.
+            controller.start(player: nil,
+                             externalBox: vlcEngine.subtitleAudioBox)
+        } else {
+            controller.start(player: player)
+        }
         prewarmTranslation(lang: lang)
         if items.indices.contains(index + 1) {
             prewarmTranslation(lang: autoLang(for: items[index + 1]))
@@ -2949,7 +2998,8 @@ struct LivePlayerView: View {
                 }
             }
         }
-        player?.play(); if speed != 1 { player?.rate = speed }
+        if useVLC { vlcEngine.setUserPlaying(true) }
+        else { player?.play(); if speed != 1 { player?.rate = speed } }
         isPlaying = true
     }
 
@@ -2967,16 +3017,13 @@ struct LivePlayerView: View {
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
         p.volume = useVLC ? 0 : 1
-        // VLC alignment (v6.1): engine reads the AVPlayer clock
-        // and holds/resumes this muted subtitle source so
-        // subtitles never run ahead of VLC's audible sound.
-        vlcEngine.avTimeProvider = { [weak p] in p?.currentTime().seconds }
-        vlcEngine.avSetPlaying = { [weak p] play, rate in
-            guard let p else { return }
-            if play { p.play(); if rate != 1 { p.rate = rate } }
-            else { p.pause() }
-        }
-        vlcEngine.avUnsupported = vlcOnly
+        // Single-engine VLC (v1.0.4): AVPlayer is never played in
+        // VLC mode (kept only as a fallback if VLC fails to open);
+        // no alignment wiring, VLC clock is the only clock.
+        vlcEngine.avTimeProvider = nil
+        vlcEngine.avSetPlaying = nil
+        vlcEngine.avSeekTo = nil
+        vlcEngine.avUnsupported = useVLC
         // Capture the engine, not self: referencing vlcOnly here
         // captures the view struct and makes @State assignments
         // below illegal in this escaping closure.
@@ -2986,7 +3033,8 @@ struct LivePlayerView: View {
             // muted AVPlayer cannot load (4K), its duration stayed
             // 0 and the UI showed 00:00 / -00:00.
             if vlcDuration.isFinite, vlcDuration > 0 { duration = vlcDuration }
-            guard engine?.avUnsupported == true, !scrubbing else { return }
+            guard engine?.avUnsupported == true, !scrubbing,
+                  !vlcFallbackToAV else { return }
             if vlcTime.isFinite { current = vlcTime }
             isPlaying = vlcPlaying
         }
@@ -2999,18 +3047,14 @@ struct LivePlayerView: View {
                 playbackError = "VLC 无法打开这个视频，已切换系统播放器；仍无法播放请把 App 日志发给我"
             }
         }
-        vlcEngine.avSeekTo = { [weak p] seconds in
-            p?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                    toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
-        }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
+            // Single-engine VLC: AVPlayer is paused; its clock must
+            // never overwrite the VLC clock.
+            if useVLC && !vlcFallbackToAV { return }
             // Never fight the slider while scrubbing.
             if !scrubbing {
                 current = t.seconds
-                // Alignment hold pauses the muted AVPlayer only;
-                // playback (VLC) is still playing for the user.
-                isPlaying = p.rate > 0 || (useVLC && vlcEngine.isHoldingAV)
+                isPlaying = p.rate > 0
             }
             if let d = p.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
             if let currentItem = p.currentItem {
@@ -3025,11 +3069,6 @@ struct LivePlayerView: View {
                     }
                 }
             }
-            if useVLC && !vlcOnly {
-                p.volume = 0
-                vlcEngine.sync(url: item.url, time: t.seconds,
-                               playing: p.rate > 0, rate: speed)
-            }
         }
         loadResolution(item.url)
         schedulePrecache()
@@ -3042,12 +3081,14 @@ struct LivePlayerView: View {
             vlcEngine.sync(url: item.url, time: 0, playing: true, rate: speed)
         }
         if loadLocalPregenIfExists() {
-            p.play(); isPlaying = true
+            if !useVLC { p.play() }
+            isPlaying = true
             loadRating()
             return
         }
         applyTranslation() // prewarms recognizer + translation
-        p.play(); isPlaying = true // play immediately; subtitles follow
+        if !useVLC { p.play() } // VLC already playing via sync above
+        isPlaying = true // play immediately; subtitles follow
         loadRating()
     }
     private func load(_ it: PlaylistItem) {
@@ -3072,21 +3113,22 @@ struct LivePlayerView: View {
         }
         loadResolution(it.url)
         showControls = true
-        vlcEngine.avUnsupported = vlcOnly
+        vlcEngine.avUnsupported = useVLC
         if useVLC {
+            player?.pause() // single engine: AVPlayer never streams
             vlcEngine.sync(url: it.url, time: resume, playing: true, rate: speed)
         }
         schedulePrecache()
         pregenCues = []; pregenTrackModel = ""
         if loadLocalPregenIfExists() {
             isPlaying = true
-            player?.play(); if speed != 1 { player?.rate = speed }
+            if !useVLC { player?.play(); if speed != 1 { player?.rate = speed } }
             loadRating()
             return
         }
         applyTranslation() // prewarms recognizer + translation
         isPlaying = true
-        player?.play(); if speed != 1 { player?.rate = speed } // play immediately; subtitles follow
+        if !useVLC { player?.play(); if speed != 1 { player?.rate = speed } } // play immediately; subtitles follow
         loadRating()
     }
     /// Pre-cache next head + previous stop point; evict outside the
@@ -3112,7 +3154,7 @@ struct LivePlayerView: View {
         // Pre-warm recognition + translation for this video and the
         // next in order, before either starts playing.
         if defaultTranslateEnabled && !manualOff {
-            if !vlcOnly { controller.warmUp(lang: effectiveLang) }
+            controller.warmUp(lang: effectiveLang) // prewarm kept in VLC mode too
             prewarmTranslation(lang: effectiveLang)
             if items.indices.contains(index + 1) {
                 prewarmTranslation(lang: autoLang(for: items[index + 1]))
@@ -3125,9 +3167,10 @@ struct LivePlayerView: View {
         scrubbing = true
         vlcEngine.alignmentSuspended = true
         scrubValue = current
-        wasPlayingBeforeScrub = vlcOnly ? isPlaying : (player?.rate ?? 0) > 0
+        wasPlayingBeforeScrub = useVLC ? isPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
         player?.pause()
+        if useVLC { vlcEngine.setUserPlaying(false) }
         // The subtitle wait (no timeout) stays held while
         // scrubbing; endScrub re-checks it. Clearing subtitles
         // bumps the generation, so
@@ -3139,6 +3182,7 @@ struct LivePlayerView: View {
     }
     private func previewSeek(to seconds: Double) {
         guard scrubbing else { return }
+        if useVLC { current = seconds; return } // VLC seeks once on release
         let now = Date()
         guard now.timeIntervalSince(lastPreviewSeek) > 0.25 else { return }
         lastPreviewSeek = now
@@ -3154,9 +3198,20 @@ struct LivePlayerView: View {
     private func endScrub() {
         scrubbing = false
         vlcEngine.alignmentSuspended = false
-        if vlcOnly {
+        if useVLC {
             current = scrubValue
+            seekSubtitleStartAt = Date()
+            seekSubtitleTarget = scrubValue
+            translateSeq += 1; translateDebounce?.cancel()
+            controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
             vlcEngine.seek(to: scrubValue)
+            // Restart recognition at the new position: pre-seek PCM
+            // in the box is cleared by applyTranslation's stop().
+            if pregenCues.isEmpty,
+               !manualOff,
+               wasSubtitleEnabledBeforeScrub || defaultTranslateEnabled {
+                applyTranslation(force: wasSubtitleEnabledBeforeScrub)
+            }
             if wasPlayingBeforeScrub { vlcEngine.setUserPlaying(true) }
             isPlaying = wasPlayingBeforeScrub
             return
@@ -3234,7 +3289,7 @@ struct LivePlayerView: View {
         guard let player else { return }
         PlayerPrecacheManager.shared.remember(
             item: player.currentItem, url: item.url,
-            position: player.currentTime().seconds)
+            position: useVLC ? current : player.currentTime().seconds)
     }
     /// Enter the subtitle-generation PiP: pause the video (both
     /// engines) and make sure no video PiP is floating — only the
@@ -3257,20 +3312,17 @@ struct LivePlayerView: View {
             AppLog.write("subtitle", "wait released: manual play")
             finishSubtitleWait(hint: nil); return
         }
-        if vlcOnly {
+        if useVLC {
+            // Single engine: only VLC plays/pauses.
             let target = !isPlaying
             isPlaying = target
             vlcEngine.setUserPlaying(target)
-            if target { player.play() } else { player.pause() }
             return
         }
-        if player.rate > 0 || (useVLC && vlcEngine.isHoldingAV) {
+        if player.rate > 0 {
             player.pause(); isPlaying = false
-            if useVLC { vlcEngine.setUserPlaying(false) }
         } else {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
-            // Also releases an alignment hold (manual override).
-            if useVLC { vlcEngine.setUserPlaying(true) }
         }
     }
     private func close() { PregenPiPManager.shared.stop(); PiPManager.shared.stopIfActive(); pregenGeneration += 1; pregenTask?.cancel(); pregenGenerating = false; waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
