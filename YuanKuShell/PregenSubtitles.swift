@@ -450,19 +450,51 @@ enum PregenTranscriber {
     private static func downloadFile(from url: URL, to temp: URL,
                                      isCancelled: @escaping () -> Bool,
                                      progress: @escaping (Double) -> Void) async throws {
-        AppLog.write("pregen", "download start")
-        let delegate = PregenDownloadDelegate(destination: temp, isCancelled: isCancelled,
-                                             progress: progress)
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            delegate.continuation = cont
-            delegate.task = session.downloadTask(with: url)
-            delegate.task?.resume()
+        // Build 28: a dropped connection (-1005, e.g. PiP flash /
+        // app suspended mid-download) retries automatically,
+        // resuming from NSURLSessionDownloadTaskResumeData when
+        // the system provides it, instead of failing generation.
+        var resumeData: Data?
+        var lastError: Error?
+        for attempt in 1...5 {
+            if isCancelled() { throw PregenError.cancelled }
+            AppLog.write("pregen", "download start attempt=\(attempt) resume=\(resumeData != nil)")
+            let delegate = PregenDownloadDelegate(destination: temp, isCancelled: isCancelled,
+                                                 progress: progress)
+            let config = URLSessionConfiguration.default
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 3600
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            do {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    delegate.continuation = cont
+                    if let resumeData {
+                        delegate.task = session.downloadTask(withResumeData: resumeData)
+                    } else {
+                        delegate.task = session.downloadTask(with: url)
+                    }
+                    delegate.task?.resume()
+                }
+                session.finishTasksAndInvalidate()
+                let bytes = (try? FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? Int) ?? 0
+                AppLog.write("pregen", "download done bytes=\(bytes) attempts=\(attempt)")
+                guard bytes > 0 else { throw PregenError.readerFailed("下载文件为空") }
+                return
+            } catch {
+                session.finishTasksAndInvalidate()
+                if isCancelled() { throw PregenError.cancelled }
+                if let e = error as? PregenError, e == .cancelled { throw e }
+                lastError = error
+                resumeData = delegate.resumeData
+                    ?? (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+                let ns = error as NSError
+                AppLog.write("pregen", "download attempt=\(attempt) failed domain=\(ns.domain) code=\(ns.code) resumeData=\(resumeData?.count ?? 0) \(error.localizedDescription)")
+                guard attempt < 5 else { break }
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
+            }
         }
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? Int) ?? 0
-        AppLog.write("pregen", "download done bytes=\(bytes)")
-        guard bytes > 0 else { throw PregenError.readerFailed("下载文件为空") }
+        throw lastError ?? PregenError.readerFailed("下载失败")
     }
 
     private static func transcribeOnce(asset: AVAsset, attempt: Int, lang: String,
@@ -639,6 +671,7 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     var continuation: CheckedContinuation<Void, Error>?
     var task: URLSessionDownloadTask?
     private var moveError: Error?
+    private(set) var resumeData: Data?
     private var finished = false
     private let lock = NSLock()
 
@@ -687,6 +720,10 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
+        if let error {
+            resumeData = (error as NSError)
+                .userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        }
         if isCancelled() { finish(.failure(PregenError.cancelled)); return }
         if let moveError { finish(.failure(moveError)); return }
         if let error { finish(.failure(error)); return }

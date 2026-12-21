@@ -1285,6 +1285,7 @@ final class TapBox {
     /// recognizer only ever got audio 2s ahead, so the first
     /// post-seek sentence took realtime + translation to land.
     private var pacingBase: Double?
+    private var pacingBaseAt = Date.distantPast
     private var seekBoostUntil = Date.distantPast
     /// Hard bound on held audio; beyond it the oldest is dropped
     /// (picture stalled far longer than any cache).
@@ -1297,6 +1298,7 @@ final class TapBox {
         pacingQueue = []
         pacingNextContent = baseTime
         pacingBase = baseTime
+        pacingBaseAt = Date()
         // Boost (8s lead) only after a seek; initial load uses
         // the normal 2s lead or subtitles race ahead of a
         // still-buffering picture (build 18).
@@ -1397,7 +1399,14 @@ final class TapBox {
         -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
         var clock = clockProvider?() ?? .infinity
         let boosting = Date() < seekBoostUntil
-        if boosting, let pacingBase { clock = max(clock, pacingBase) }
+        if boosting, let pacingBase {
+            // Drag point is the new start baseline (build 28):
+            // estimate the clock as target + elapsed wall time
+            // instead of a static floor, so post-seek audio is
+            // released/displayed immediately even while VLC's
+            // reported clock is still travelling/buffering.
+            clock = max(clock, pacingBase + Date().timeIntervalSince(pacingBaseAt))
+        }
         // Boost lead 3s (was 8s): 8s-ahead audio produced
         // translations held so long the next seek superseded
         // them and no subtitle ever showed (log 2026-12-22).
@@ -1701,13 +1710,26 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var timebase: CMTimebase?
     private var possibleObservation: NSKeyValueObservation?
     private var pendingStart = false
+    private var startRequested = false
     private var startAttempts = 0
     var isActive: Bool { controller?.isPictureInPictureActive == true }
+    var isStartingOrActive: Bool { pendingStart || startRequested || isActive }
 
     func start(percent: Int, title: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         self.percent = percent
-        self.title = title
+        if !title.isEmpty { self.title = title }
+        // Build 28: start exactly once. Scene-phase + manual +
+        // progress callbacks can all ask again while the first
+        // PiP is starting/floating; recreating the controller
+        // (build 27 log: will-start, then a second start ->
+        // -1001) killed the floating window and suspended the
+        // download (-1005). Repeat calls only refresh content.
+        if isStartingOrActive {
+            enqueueFrame()
+            AppLog.write("pregen", "pregen pip start ignored: already starting/active percent=\(percent)")
+            return
+        }
         stopTimerOnly()
         let display = AVSampleBufferDisplayLayer()
         display.videoGravity = .resizeAspect
@@ -1768,7 +1790,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // startPictureInPicture before isPictureInPicturePossible
         // turns true is dropped by the system. Wait for possible
         // (KVO) and also retry from the frame timer for ~10s.
-        pendingStart = true; startAttempts = 0
+        pendingStart = true; startRequested = false; startAttempts = 0
         possibleObservation?.invalidate()
         possibleObservation = controller?.observe(\.isPictureInPicturePossible,
                                                   options: [.initial, .new]) { [weak self] _, _ in
@@ -1785,11 +1807,12 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     }
     func update(percent: Int) { self.percent = percent; if isActive { enqueueFrame() } }
     private func tryStart() {
-        guard pendingStart, let controller, !controller.isPictureInPictureActive else { return }
+        guard pendingStart, !startRequested, let controller,
+              !controller.isPictureInPictureActive else { return }
         guard controller.isPictureInPicturePossible else {
             startAttempts += 1
             if startAttempts == 20 {
-                pendingStart = false
+                pendingStart = false; startRequested = false
                 AppLog.write("pregen", "pregen pip failed: never possible layerStatus=\(layer?.status.rawValue ?? -1) layerError=\(String(describing: layer?.error))")
                 // Never leave the host parked in the window.
                 stop()
@@ -1797,12 +1820,13 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             return
         }
         pendingStart = false
+        startRequested = true
         controller.startPictureInPicture()
         AppLog.write("pregen", "pregen pip startPictureInPicture called attempts=\(startAttempts)")
     }
     func stop() {
         stopTimerOnly()
-        pendingStart = false
+        pendingStart = false; startRequested = false
         possibleObservation?.invalidate(); possibleObservation = nil
         if isActive { controller?.stopPictureInPicture() }
         controller = nil; layer = nil; timebase = nil
@@ -1811,6 +1835,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            guard pictureInPictureController === self.controller else { return }
             // Never fade the host: PiP mirrors its alpha and
             // the floating window goes black.
             self.hostView?.alpha = 1
@@ -1821,6 +1846,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            guard pictureInPictureController === self.controller else { return }
             AppLog.write("pregen", "pregen pip did stop")
             // Generation itself continues in PregenManager;
             // only the floating window/host goes away.
@@ -1832,7 +1858,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         failedToStartPictureInPictureWithError error: Error) {
         let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
         Task { @MainActor in
-            AppLog.write("pregen", "pregen pip failed to start \(desc)")
+            guard pictureInPictureController === self.controller else { return }
+            // PiP failure never cancels generation (build 28):
+            // only the floating window goes away; PregenManager
+            // + its background task + download retries continue.
+            AppLog.write("pregen", "pregen pip failed to start \(desc); generation continues")
             self.stop()
         }
     }
@@ -1980,6 +2010,22 @@ final class PregenManager: ObservableObject {
     private var pendingTarget = ""
     private var pendingModel: WhisperModel = .base
     private var pendingItem: PlaylistItem?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// Keep generation (esp. its download) alive briefly in the
+    /// background even if PiP fails to float (build 28); PiP is
+    /// the long-lived keeper, this covers the transition.
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "yuanku-pregen") { [weak self] in
+            Task { @MainActor in self?.endBackgroundTask() }
+        }
+    }
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
 
     private struct RetainedTask: Codable {
         var url: String; var title: String; var region: String?
@@ -2088,6 +2134,7 @@ final class PregenManager: ObservableObject {
         // the task is retained for continue/regenerate/cancel.
         retainedFailed = false
         persistRetained(error: "")
+        beginBackgroundTask()
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
         task = Task { [weak self] in
             guard let self else { return }
@@ -2198,6 +2245,7 @@ final class PregenManager: ObservableObject {
         translationConfig = nil
         #endif
         PregenPiPManager.shared.stop()
+        endBackgroundTask()
         completedRevision += 1
         AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
     }
@@ -2214,6 +2262,7 @@ final class PregenManager: ObservableObject {
         translationConfig = nil
         #endif
         PregenPiPManager.shared.stop()
+        endBackgroundTask()
     }
 
     func cancel() {
@@ -2226,6 +2275,7 @@ final class PregenManager: ObservableObject {
         translationConfig = nil
         #endif
         PregenPiPManager.shared.stop()
+        endBackgroundTask()
         AppLog.write("pregen", "background generation cancelled by user")
     }
 
@@ -2238,6 +2288,11 @@ final class PregenManager: ObservableObject {
         guard generating,
               UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true
         else { return }
+        if PregenPiPManager.shared.isStartingOrActive {
+            AppLog.write("pregen", "pregen pip enter ignored: already starting/active")
+            return
+        }
+        beginBackgroundTask()
         if auto && (PiPManager.shared.isActive || VLCEngine.anyPiPActive) {
             AppLog.write("pregen", "auto pregen pip skipped: manual video pip active")
             return
@@ -2347,6 +2402,12 @@ struct LivePlayerView: View {
     /// Seek -> first translated subtitle recovery timing.
     @State private var seekSubtitleStartAt: Date? = nil
     @State private var seekSubtitleTarget: Double = 0
+    /// Build 28: drag point = subtitle start baseline. For a
+    /// short window after a seek the display clock is estimated
+    /// as target + elapsed wall time, so the first post-seek
+    /// subtitles show directly instead of sitting in the
+    /// future-subtitle hold while VLC's clock catches up.
+    @State private var seekBaselineAt: Date? = nil
     @State private var waitHint = ""
     @State private var translationReadyLangs: Set<String> = []
     @Environment(\.scenePhase) private var scenePhase
@@ -2965,7 +3026,15 @@ struct LivePlayerView: View {
         return current
     }
     private func presentTranslated(_ text: String, source: String) {
-        let current = playbackClock()
+        var current = playbackClock()
+        if let at = seekBaselineAt {
+            let elapsed = Date().timeIntervalSince(at)
+            if elapsed < 20 {
+                current = max(current, seekSubtitleTarget + elapsed)
+            } else {
+                seekBaselineAt = nil
+            }
+        }
         let audioEnd = controller.originalAudioEnd
         if audioEnd >= 0, current - audioEnd > 6 {
             AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
@@ -3873,6 +3942,7 @@ struct LivePlayerView: View {
     // MARK: Scrubbing (throttled preview seeks, no slider fighting)
     private func beginScrub() {
         scrubbing = true
+        seekBaselineAt = nil
         vlcEngine.alignmentSuspended = true
         scrubValue = current
         wasPlayingBeforeScrub = useVLC ? isPlaying : (player?.rate ?? 0) > 0
@@ -3934,6 +4004,7 @@ struct LivePlayerView: View {
             current = scrubValue
             seekSubtitleStartAt = Date()
             seekSubtitleTarget = scrubValue
+            seekBaselineAt = Date()
             translateSeq += 1; translateDebounce?.cancel()
             controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
             AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) wasPlaying=\(wasPlayingBeforeScrub)")
@@ -3958,6 +4029,7 @@ struct LivePlayerView: View {
         // pregenerated tracks log immediately below).
         seekSubtitleStartAt = Date()
         seekSubtitleTarget = scrubValue
+        seekBaselineAt = Date()
         AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) waiting first translated subtitle")
         translateSeq += 1; translateDebounce?.cancel()
         controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
