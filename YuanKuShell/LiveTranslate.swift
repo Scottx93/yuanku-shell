@@ -3889,9 +3889,9 @@ struct LivePlayerView: View {
         if useVLC {
             // Single engine: only VLC plays/pauses; AV stays
             // paused+muted so the two never sound together.
-            player?.pause(); player?.isMuted = true; player?.volume = 0
+            player.pause(); player.isMuted = true; player.volume = 0
             let target = !isPlaying
-            isPlaying = target
+            _isPlaying.wrappedValue = target
             vlcEngine.setUserPlaying(target)
             return
         }
