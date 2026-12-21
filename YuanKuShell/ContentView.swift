@@ -72,15 +72,12 @@ struct ContentView: View {
                            : Color(red: 0.957, green: 0.961, blue: 0.969)
     }
 
-    /// Official tab bar (v7.9): built with Xcode 27 / iOS 27 SDK on
-    /// the xcode-27 runner, so TabRole.prominent exists. The + tab
-    /// gets the system separated glass circle and the bar adapts to
-    /// iPhone Duo fold/unfold automatically. On iOS < 27 the role is
-    /// nil and + is an ordinary tab (no custom bar, no overlap).
-    private var addTabRole: TabRole? {
-        if #available(iOS 27.0, *) { return .prominent }
-        return nil
-    }
+    /// Official tab bar, built with the iOS 26 SDK (Xcode 26 on
+    /// macos-latest). The + entry is an
+    /// ordinary bottom tab labelled 新增; tapping it is intercepted
+    /// below to present AddStorageView and restore the previous
+    /// tab, so it behaves as an action, not a page. No custom bar,
+    /// so nothing overlaps the system tab bar.
     @State private var lastTab: ShellTab = .library
 
     var body: some View {
@@ -166,7 +163,7 @@ struct ContentView: View {
                 selectedTab = .library
             }
             }
-            Tab("新增", systemImage: "plus", value: ShellTab.add, role: addTabRole) {
+            Tab("新增", systemImage: "plus", value: ShellTab.add) {
                 Color.clear
             }
         }
