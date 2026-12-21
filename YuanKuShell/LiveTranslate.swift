@@ -1292,14 +1292,16 @@ final class TapBox {
 
     /// Re-anchor the content timeline (new video / seek target)
     /// and drop everything queued from the old position.
-    func resetPacing(baseTime: Double?) {
+    func resetPacing(baseTime: Double?, seekBoost: Bool = false) {
         pacingLock.lock()
         pacingQueue = []
         pacingNextContent = baseTime
         pacingBase = baseTime
-        if baseTime != nil {
-            seekBoostUntil = Date().addingTimeInterval(12)
-        }
+        // Boost (8s lead) only after a seek; initial load uses
+        // the normal 2s lead or subtitles race ahead of a
+        // still-buffering picture (build 18).
+        seekBoostUntil = seekBoost
+            ? Date().addingTimeInterval(12) : .distantPast
         pacingReceived = 0
         pacingDropped = 0
         sawBuffer = false
@@ -2849,7 +2851,19 @@ struct LivePlayerView: View {
     /// dropped, future (>1.5s ahead of picture) is held until
     /// the picture catches up -- subtitles must never run ahead
     /// of the sound the user hears (v1.0.7 log: lagSec -6..-11).
+    /// Gate clock: VLC engine time directly, never the UI
+    /// `current` state -- a false fallback froze `current`
+    /// while VLC kept playing, so every subtitle looked
+    /// 80s in the future and was held (log 2026-12-22 07:28).
+    private func playbackClock() -> Double {
+        if useVLC && !vlcFallbackToAV {
+            let t = Double(vlcEngine.player.time.intValue) / 1000
+            if t > 0 { return t }
+        }
+        return current
+    }
     private func presentTranslated(_ text: String, source: String) {
+        let current = playbackClock()
         let audioEnd = controller.originalAudioEnd
         if audioEnd >= 0, current - audioEnd > 6 {
             AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
@@ -2879,16 +2893,16 @@ struct LivePlayerView: View {
                             futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
                             return true
                         }
-                        if current >= futureSubtitleAudioEnd - 1.5 {
+                        if playbackClock() >= futureSubtitleAudioEnd - 1.5 {
                             let held = futureSubtitleText
                             let end = futureSubtitleAudioEnd
                             futureSubtitleText = ""; futureSubtitleSource = ""
                             futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
-                            AppLog.write("subtitle", "released future subtitle audioEnd=\(String(format: "%.1f", end)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - end))")
+                            AppLog.write("subtitle", "released future subtitle audioEnd=\(String(format: "%.1f", end)) vlc=\(String(format: "%.1f", playbackClock())) lagSec=\(String(format: "%.1f", playbackClock() - end))")
                             controller.translated = held
                             return true
                         }
-                        if current - futureSubtitleAudioEnd > 6 {
+                        if playbackClock() - futureSubtitleAudioEnd > 6 {
                             AppLog.write("subtitle", "dropped held subtitle audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd)) vlc=\(String(format: "%.1f", current))")
                             futureSubtitleText = ""; futureSubtitleSource = ""
                             futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
@@ -3609,16 +3623,15 @@ struct LivePlayerView: View {
                 }
             }
         }
-        loadResolution(item.url)
-        schedulePrecache()
-        // Existing local pregenerated track first; otherwise
-        // Apple streaming realtime. Generation is manual.
+        // Parallel startup (build 18, dd-style): VLC picture+
+        // sound FIRST, before resolution/precache/pregen/
+        // recognizer work; FFmpeg + recognition follow in the
+        // background and subtitles catch up.
         if useVLC {
-            // Load VLC directly, not via the AVPlayer time
-            // observer: for .ts etc. that observer never ticks
-            // (item failed), so VLC never even loaded.
             vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item))
         }
+        loadResolution(item.url)
+        schedulePrecache()
         if loadLocalPregenIfExists() {
             if !useVLC { p.play() }
             isPlaying = true
@@ -3651,7 +3664,6 @@ struct LivePlayerView: View {
                          toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
                          toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
         }
-        loadResolution(it.url)
         showControls = true
         vlcEngine.avUnsupported = useVLC
         if useVLC {
@@ -3660,6 +3672,7 @@ struct LivePlayerView: View {
             player?.volume = 0
             vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it))
         }
+        loadResolution(it.url)
         schedulePrecache()
         pregenCues = []; pregenTrackModel = ""
         if loadLocalPregenIfExists() {

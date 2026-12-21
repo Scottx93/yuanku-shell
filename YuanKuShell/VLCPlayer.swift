@@ -219,7 +219,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // Re-anchor PCM pacing at the target and buffer from now:
         // sout will race ahead into its cache, pacing holds that
         // audio until the picture clock advances from here.
-        subtitleAudioBox.resetPacing(baseTime: max(seconds, 0))
+        subtitleAudioBox.resetPacing(baseTime: max(seconds, 0), seekBoost: true)
         subtitleAudioBox.buffering = true
         seekTarget = max(seconds, 0)
         seekArmedAt = Date()
@@ -569,24 +569,42 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
+    /// Web-cookie cache by host: parallel startup (build 18)
+    /// must not await the WK cookie store before first picture.
+    /// First HTTP play of a session may still await (auth cookie
+    /// required, 2s cap); every later play starts instantly and
+    /// refreshes the cache in the background.
+    private static var cookieCache: [String: [HTTPCookie]] = [:]
     private func load(url: URL) {
         Task { @MainActor in
-            // Cookies only for HTTP(S), with a hard 2s cap:
-            // SMB/local never waited on the web cookie store,
-            // and a slow store must not delay first picture
-            // (black screen, build 17).
             let isHTTP = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
             var cookies: [HTTPCookie] = []
             if isHTTP {
-                cookies = await withTaskGroup(of: [HTTPCookie].self) { group in
-                    group.addTask { await Self.cookies(for: url) }
-                    group.addTask {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        return []
+                // Synchronous sources first: cache + shared storage.
+                cookies = Self.cookieCache[url.host ?? ""]
+                    ?? HTTPCookieStorage.shared.cookies(for: url) ?? []
+                if cookies.isEmpty {
+                    cookies = await withTaskGroup(of: [HTTPCookie].self) { group in
+                        group.addTask { await Self.cookies(for: url) }
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                            return []
+                        }
+                        let first = await group.next() ?? []
+                        group.cancelAll()
+                        return first
                     }
-                    let first = await group.next() ?? []
-                    group.cancelAll()
-                    return first
+                }
+                if !cookies.isEmpty, let host = url.host {
+                    Self.cookieCache[host] = cookies
+                }
+                // Background refresh for the next video; never
+                // blocks this play (dd-style parallel startup).
+                Task.detached {
+                    let fresh = await Self.cookies(for: url)
+                    if !fresh.isEmpty, let host = url.host {
+                        await MainActor.run { Self.cookieCache[host] = fresh }
+                    }
                 }
             }
             guard self.loadingURL == url else { return }
