@@ -3554,6 +3554,14 @@ struct LivePlayerView: View {
             isPlaying = vlcPlaying
         }
         vlcEngine.onFailed = {
+            // AVPlayer cannot open this format at all: falling
+            // back would only swap VLC for a black screen.
+            // Keep VLC (it may still recover) and say so plainly.
+            if avUnsupportedFormat {
+                AppLog.write("player", "vlc failed but AVPlayer cannot open format, no fallback name=\(item.title)")
+                playbackError = "这个视频暂时打不开，请把 App 日志发给我"
+                return
+            }
             AppLog.write("player", "fallback to AVPlayer picture name=\(item.title)")
             // Single audio: stop+mute VLC BEFORE AVPlayer makes
             // any sound; watchdog/PiP cannot restart it.
@@ -3574,9 +3582,9 @@ struct LivePlayerView: View {
             if pregenCues.isEmpty && !manualOff && defaultTranslateEnabled {
                 applyTranslation(force: true)
             }
-            if duration <= 0 {
-                playbackError = "VLC 无法打开这个视频，已用备用方式重试；仍无法播放请把 App 日志发给我"
-            }
+            // No "VLC 无法打开" claim here: that was a false
+            // report while the fallback was still opening. The
+            // AV item status handler reports a real failure.
         }
         timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
             // Single-engine VLC: AVPlayer is paused; its clock must

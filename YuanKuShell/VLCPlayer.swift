@@ -41,9 +41,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// screen (called from VLCDrawableView make/update).
     func attachDrawableHost(_ host: UIView) {
         pipDrawable.engine = self
-        if pipDrawable.hostView !== host {
-            pipDrawable.hostView = host
-        }
+        // Always assign: didSet re-attaches the retained video
+        // view and re-frames it to the host's current bounds.
+        pipDrawable.hostView = host
         if (player.drawable as? VLCPiPDrawable) !== pipDrawable {
             player.drawable = pipDrawable
         }
@@ -402,17 +402,25 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // never hold/seek against the dead AVPlayer clock.
             guard userPlaying, !alignmentSuspended else { return }
             let sinceLoad = Date().timeIntervalSince(loadedAt)
-            if currentURL == url && vlcNow < 0.5 && sinceLoad > 8 && retries < 2
-                && player.state != .playing {
+            // False-failure guard (build 17): opening/buffering,
+            // a known length, or an advancing clock all mean VLC
+            // IS opening the file (SMB/4K can take >8s) -- never
+            // reload or declare failure then. Only a dead state
+            // (error/stopped, no length, clock frozen) counts.
+            let deadState = player.state == .error || player.state == .stopped
+            let clockFrozen = Date().timeIntervalSince(lastClockAdvanceAt) > 10
+            if currentURL == url && deadState && vlcDuration <= 0
+                && clockFrozen && sinceLoad > 12 && retries < 2 {
                 retries += 1
-                AppLog.write("player", "vlc-only watchdog reload \(retries) state=\(player.state.rawValue)")
+                AppLog.write("player", "vlc-only watchdog reload \(retries) state=\(Self.stateName(player.state)) length=\(Int(vlcDuration))")
                 loadingURL = url
                 currentURL = nil
                 load(url: url)
-            } else if currentURL == url && vlcNow < 0.5 && sinceLoad > 25 && retries >= 2
+            } else if currentURL == url && deadState && vlcDuration <= 0
+                        && clockFrozen && sinceLoad > 30 && retries >= 2
                         && !failedNotified {
                 failedNotified = true
-                AppLog.write("player", "vlc-only failed to start state=\(player.state.rawValue)")
+                AppLog.write("player", "vlc-only failed to start state=\(Self.stateName(player.state)) length=\(Int(vlcDuration)) sinceLoad=\(Int(sinceLoad))")
                 onFailed?()
             }
             return
@@ -475,8 +483,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             }
             // Watchdog: still not started 8s after load -> reload
             // (fresh cookies + start-time at the AV clock).
-            if currentURL == url && vlcTime < 0.5 && sinceLoad > 8
-                && retries < 2 {
+            if currentURL == url && (player.state == .error || player.state == .stopped)
+                && vlcDuration <= 0
+                && Date().timeIntervalSince(lastClockAdvanceAt) > 10
+                && sinceLoad > 12 && retries < 2 {
                 retries += 1
                 AppLog.write("player", "vlc watchdog reload \(retries) state=\(player.state.rawValue) vlc=\(String(format: "%.1f", vlcTime)) av=\(String(format: "%.1f", av))")
                 loadingURL = url
@@ -486,7 +496,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             }
             // VLC never came up even after reloads: release the
             // hold so playback/subtitles are not frozen forever.
-            if sinceLoad > 25 && retries >= 2 {
+            if sinceLoad > 30 && retries >= 2
+                && (player.state == .error || player.state == .stopped)
+                && vlcDuration <= 0
+                && Date().timeIntervalSince(lastClockAdvanceAt) > 10 {
                 if !failedNotified {
                     failedNotified = true
                     AppLog.write("player", "vlc failed to start, falling back to AVPlayer picture")
@@ -792,27 +805,38 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
     weak var hostView: UIView? {
         didSet { attachPendingVideoView() }
     }
-    /// Video view libVLC handed us before a host existed (or
-    /// between hosts on swipe/rebuild); attached as soon as a
-    /// host is set. Strong so libVLC's view is never dropped.
-    private var pendingVideoView: UIView?
+    /// Video view libVLC handed us. Retained for the engine's
+    /// life and re-attached whenever the host changes (swipe /
+    /// SwiftUI rebuild / rotation): dropping the reference
+    /// after first attach left the picture in a dead host =
+    /// black screen with sound (build 17 fix).
+    private var videoView: UIView?
 
     func addSubview(_ view: UIView) {
-        pendingVideoView = view
+        videoView = view
         attachPendingVideoView()
     }
 
     private func attachPendingVideoView() {
-        guard let hostView, let view = pendingVideoView else { return }
+        guard let hostView, let view = videoView else { return }
         if view.superview !== hostView {
-            view.frame = hostView.bounds
-            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             hostView.addSubview(view)
         }
-        pendingVideoView = nil
+        view.frame = hostView.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.isHidden = false
+        view.alpha = 1
     }
 
-    func bounds() -> CGRect { hostView?.bounds ?? .zero }
+    func bounds() -> CGRect {
+        // Keep the video view filling the host even when the
+        // first attach happened at zero bounds.
+        if let hostView, let videoView, videoView.superview === hostView,
+           videoView.frame != hostView.bounds {
+            videoView.frame = hostView.bounds
+        }
+        return hostView?.bounds ?? .zero
+    }
 
     func mediaController() -> VLCPictureInPictureMediaControlling { self }
 
@@ -856,5 +880,8 @@ struct VLCDrawableView: UIViewRepresentable {
     }
     func updateUIView(_ uiView: UIView, context: Context) {
         engine.attachDrawableHost(uiView)
+        // Re-attach after layout so a zero-bounds first attach
+        // cannot leave a black picture.
+        DispatchQueue.main.async { engine.attachDrawableHost(uiView) }
     }
 }
