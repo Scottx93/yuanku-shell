@@ -27,7 +27,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Strong: player.drawable is untyped id; the wrapper must
     /// outlive every host view. It weakly references us back.
     let pipDrawable = VLCPiPDrawable()
-    @Published private(set) var isPiPActive = false
+    /// Any VLC video PiP currently floating (build 27): the
+    /// generation PiP must never steal/conflict with a manually
+    /// started video PiP when the app backgrounds.
+    nonisolated(unsafe) static var anyPiPActive = false
+    @Published private(set) var isPiPActive = false {
+        didSet { Self.anyPiPActive = isPiPActive }
+    }
     private var lastPiPInvalidateAt = Date.distantPast
 
     override init() {

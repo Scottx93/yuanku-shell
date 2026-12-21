@@ -192,10 +192,23 @@ struct ContentView: View {
         }
         .preferredColorScheme(preferredScheme)
         .onChange(of: scenePhase) { _, phase in
-            // Leaving the app mid-generation: float the PiP so
-            // iOS does not suspend the job (if enabled).
+            // Leaving the app mid-generation: by default float
+            // the generation PiP so iOS does not suspend the
+            // job (changeable in 设置 › 生成字幕). Auto float
+            // never steals a manually started video PiP.
             if phase == .background && pregenManager.generating {
-                pregenManager.enterPiP()
+                pregenManager.enterPiP(auto: true)
+            }
+        }
+        // Browsing progress capsule above the tab bar (build
+        // 27, restored): generation progress / retained failed
+        // task while browsing; the player cover hides it, so it
+        // never overlays playback.
+        .overlay(alignment: .bottom) {
+            if pregenManager.generating || pregenManager.retainedFailed {
+                PregenCapsuleView()
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 86)
             }
         }
         #if canImport(Translation)
@@ -208,6 +221,61 @@ struct ContentView: View {
     }
 }
 
+
+/// Browsing capsule: generation progress, or a retained
+/// failed task with 继续 / 重新生成 / 取消 (build 27).
+struct PregenCapsuleView: View {
+    @ObservedObject private var pregenManager = PregenManager.shared
+    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: pregenManager.retainedFailed
+                      ? "exclamationmark.triangle.fill" : "captions.bubble.fill")
+                    .foregroundColor(pregenManager.retainedFailed ? .orange : .accentColor)
+                Text(pregenManager.retainedFailed ? "字幕生成未完成" : "生成字幕中")
+                    .font(.footnote.weight(.semibold))
+                Text("\(Int(pregenManager.progress * 100))%")
+                    .font(.caption).foregroundColor(.secondary)
+                Spacer()
+                if pregenManager.generating && pregenPiPEnabled {
+                    Button { pregenManager.enterPiP() } label: {
+                        Image(systemName: "pip.enter")
+                    }
+                    .accessibilityLabel("字幕生成小窗")
+                }
+            }
+            Text(pregenManager.title).font(.caption).lineLimit(1)
+            if pregenManager.retainedFailed {
+                if !pregenManager.errorText.isEmpty {
+                    Text(pregenManager.errorText)
+                        .font(.caption).foregroundColor(.secondary).lineLimit(2)
+                }
+                HStack(spacing: 16) {
+                    Button("继续生成") { pregenManager.continueRetained() }
+                        .font(.footnote.weight(.semibold))
+                    Button("重新生成") { pregenManager.regenerateRetained() }
+                        .font(.footnote.weight(.semibold))
+                    Spacer()
+                    Button("取消任务") { pregenManager.dismissRetained() }
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            } else {
+                ProgressView(value: pregenManager.progress)
+                HStack {
+                    Text(pregenManager.phase.isEmpty ? "生成中…" : pregenManager.phase)
+                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    Spacer()
+                    Button("取消") { pregenManager.cancel() }
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+    }
+}
 
 // MARK: - 设置 (web settings integrated, web saving unchanged)
 
@@ -389,6 +457,30 @@ struct SettingsTabView: View {
                                 }
                             }
                         }
+                        if pregenManager.retainedFailed {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("字幕生成未完成（任务已保留）")
+                                    .font(.footnote.weight(.semibold))
+                                Text(pregenManager.title)
+                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                if !pregenManager.errorText.isEmpty {
+                                    Text(pregenManager.errorText)
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(2)
+                                }
+                                HStack(spacing: 16) {
+                                    Button("继续生成") { pregenManager.continueRetained() }
+                                        .font(.footnote.weight(.semibold))
+                                    Button("重新生成") { pregenManager.regenerateRetained() }
+                                        .font(.footnote.weight(.semibold))
+                                    Spacer()
+                                    Button("取消任务") { pregenManager.dismissRetained() }
+                                        .font(.footnote).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
+                        Text("默认开启：生成字幕时切到其他 App，自动浮出字幕生成小窗继续生成；关掉则只在 App 内生成，切后台可能被系统暂停。视频小窗始终只能手动点小窗图标开启，不会被自动开启或抢占。")
+                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
@@ -422,8 +514,8 @@ struct SettingsTabView: View {
 
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
-                        Toggle("字幕生成小窗模式", isOn: $pregenPiPEnabled)
-                        Text("视频小窗：播放时手动点小窗图标进入小窗并切到其他 App（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：生成字幕时点小窗图标进入加高小窗，显示 App 图标、标题和生成百分比，进入时视频暂停、只显示字幕小窗不开视频小窗，可切到其他 App 继续生成。生成进度在设置和播放页字幕菜单里都能看。")
+                        Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
+                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：默认生成时切到后台自动浮出（可在上方 AI 字幕里改），也可手动点小窗图标；显示标题和生成百分比，不会抢占手动开启的视频小窗。生成进度在浏览页胶囊、设置和播放页字幕菜单里都能看；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()

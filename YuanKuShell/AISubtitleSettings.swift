@@ -163,6 +163,7 @@ struct AISubtitleSettingsView: View {
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("whisperModel") private var whisperModelRaw: String = "base"
     @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
+    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
     @State private var pregenCacheText = PregenSubtitleCache.usageText
     @ObservedObject private var whisperModel = WhisperModelManager.shared
     @State private var states: [String: AIModelState] = [:]
@@ -269,6 +270,9 @@ struct AISubtitleSettingsView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
                                 Text("Whisper 所选模型只用于预生成字幕，不参与播放实时字幕。")
+                                    .font(.footnote).foregroundColor(.secondary)
+                                Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
+                                Text("默认开启：生成字幕时切到其他 App 自动浮出生成小窗继续生成；关掉则切后台可能被系统暂停。视频小窗始终只能手动开启。")
                                     .font(.footnote).foregroundColor(.secondary)
                                 Picker("预生成引擎", selection: $pregenEngine) {
                                     Text("Whisper.cpp").tag("whispercpp")

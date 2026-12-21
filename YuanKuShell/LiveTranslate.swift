@@ -1964,6 +1964,11 @@ final class PregenManager: ObservableObject {
     @Published private(set) var videoID = ""
     @Published private(set) var completedRevision = 0
     @Published private(set) var errorText = ""
+    /// Failed/interrupted generation retained for the user to
+    /// continue / regenerate / cancel (build 27). Persisted, so
+    /// an unexpected end (app killed mid-generation) also comes
+    /// back as a retained task instead of vanishing.
+    @Published private(set) var retainedFailed = false
     #if canImport(Translation)
     @Published var translationConfig: TranslationSession.Configuration?
     #endif
@@ -1975,6 +1980,76 @@ final class PregenManager: ObservableObject {
     private var pendingTarget = ""
     private var pendingModel: WhisperModel = .base
     private var pendingItem: PlaylistItem?
+
+    private struct RetainedTask: Codable {
+        var url: String; var title: String; var region: String?
+        var studio: String?; var actors: [String]
+        var smbServerID: String?; var smbShare: String?
+        var smbPath: String?; var smbSize: Int64; var rel: String?
+        var videoID: String; var lang: String; var target: String
+        var model: String; var progress: Double; var error: String
+    }
+    private static let retainedKey = "pregenRetainedTask"
+
+    init() {
+        // A persisted task at launch means generation ended
+        // unexpectedly (or failed earlier): retain it for the
+        // user to continue / regenerate / cancel.
+        guard let data = UserDefaults.standard.data(forKey: Self.retainedKey),
+              let saved = try? JSONDecoder().decode(RetainedTask.self, from: data),
+              let url = URL(string: saved.url) else { return }
+        var item = PlaylistItem(url: url, title: saved.title)
+        item.region = saved.region; item.studio = saved.studio
+        item.actors = saved.actors
+        item.smbServerID = saved.smbServerID.flatMap(UUID.init(uuidString:))
+        item.smbShare = saved.smbShare; item.smbPath = saved.smbPath
+        item.smbSize = saved.smbSize; item.rel = saved.rel
+        pendingItem = item; pendingLang = saved.lang
+        pendingTarget = saved.target
+        pendingModel = WhisperModel(rawValue: saved.model) ?? .base
+        videoID = saved.videoID; title = saved.title
+        progress = saved.progress
+        errorText = saved.error.isEmpty ? "生成意外结束，任务已保留" : saved.error
+        phase = "生成未完成"
+        retainedFailed = true
+        AppLog.write("pregen", "retained task restored title=\(saved.title)")
+    }
+
+    private func persistRetained(error: String) {
+        guard let item = pendingItem else { return }
+        let saved = RetainedTask(
+            url: item.url.absoluteString, title: item.title,
+            region: item.region, studio: item.studio, actors: item.actors,
+            smbServerID: item.smbServerID?.uuidString,
+            smbShare: item.smbShare, smbPath: item.smbPath,
+            smbSize: item.smbSize, rel: item.rel,
+            videoID: videoID, lang: pendingLang, target: pendingTarget,
+            model: pendingModel.rawValue, progress: progress, error: error)
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: Self.retainedKey)
+        }
+    }
+    private func clearRetained() {
+        retainedFailed = false
+        UserDefaults.standard.removeObject(forKey: Self.retainedKey)
+    }
+
+    /// Continue the retained task (retry, reusing any local
+    /// track) / regenerate from scratch (force overwrite) /
+    /// cancel and drop it. User chooses (build 27).
+    func continueRetained() { restartRetained(force: false) }
+    func regenerateRetained() { restartRetained(force: true) }
+    private func restartRetained(force: Bool) {
+        guard retainedFailed, !generating, let item = pendingItem else { return }
+        AppLog.write("pregen", "retained task \(force ? "regenerate" : "continue") title=\(title)")
+        _ = start(item: item, videoID: videoID, lang: pendingLang,
+                  target: pendingTarget, model: pendingModel, force: force)
+    }
+    func dismissRetained() {
+        guard retainedFailed, !generating else { return }
+        clearRetained(); errorText = ""; phase = ""; progress = 0
+        AppLog.write("pregen", "retained task cancelled by user")
+    }
 
     /// Returns false (with errorText set) when another video is
     /// already generating or the model is missing. A local-track
@@ -1992,6 +2067,7 @@ final class PregenManager: ObservableObject {
         let cacheKey = PregenSubtitleCache.key(
             videoID: videoID, lang: lang, target: target, model: model)
         if !force, PregenSubtitleCache.load(key: cacheKey) != nil {
+            clearRetained()
             self.videoID = videoID; title = item.title
             completedRevision += 1
             AppLog.write("pregen", "local track hit (background manager) title=\(item.title)")
@@ -2008,6 +2084,10 @@ final class PregenManager: ObservableObject {
         title = item.title; self.videoID = videoID
         pendingLang = lang; pendingTarget = target
         pendingModel = model; pendingItem = item
+        // Persist from the start: if the app dies mid-generation
+        // the task is retained for continue/regenerate/cancel.
+        retainedFailed = false
+        persistRetained(error: "")
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
         task = Task { [weak self] in
             guard let self else { return }
@@ -2113,6 +2193,7 @@ final class PregenManager: ObservableObject {
                         cues: cues.count,
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
+        clearRetained()
         #if canImport(Translation)
         translationConfig = nil
         #endif
@@ -2123,7 +2204,12 @@ final class PregenManager: ObservableObject {
 
     private func fail(_ message: String, gen: Int) {
         guard gen == generation else { return }
-        generating = false; phase = ""; errorText = message
+        // Retain the task: user chooses continue / regenerate /
+        // cancel (build 27), it never just disappears.
+        generating = false; phase = "生成未完成"; errorText = message
+        retainedFailed = true
+        persistRetained(error: message)
+        AppLog.write("pregen", "task retained after failure: \(message)")
         #if canImport(Translation)
         translationConfig = nil
         #endif
@@ -2135,6 +2221,7 @@ final class PregenManager: ObservableObject {
         task?.cancel(); task = nil
         pendingCues = []
         generating = false; phase = ""
+        clearRetained()
         #if canImport(Translation)
         translationConfig = nil
         #endif
@@ -2143,11 +2230,18 @@ final class PregenManager: ObservableObject {
     }
 
     /// Float the generation PiP (keeps the app alive in other
-    /// apps). Never pauses whatever is playing.
-    func enterPiP() {
+    /// apps). Manual tap always floats it. The automatic
+    /// background float (default on, changeable in 设置 ›
+    /// 生成字幕) must never steal a manually started video
+    /// PiP: video PiP is manual-only and wins (build 27).
+    func enterPiP(auto: Bool = false) {
         guard generating,
               UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true
         else { return }
+        if auto && (PiPManager.shared.isActive || VLCEngine.anyPiPActive) {
+            AppLog.write("pregen", "auto pregen pip skipped: manual video pip active")
+            return
+        }
         PiPManager.shared.stopIfActive()
         PregenPiPManager.shared.start(
             percent: Int(progress * 100), title: title,
@@ -3146,6 +3240,27 @@ struct LivePlayerView: View {
                             }
                             Button("取消") { cancelPregen(fallbackToLive: true) }
                                 .font(.footnote.weight(.semibold))
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                } else if pregenManager.retainedFailed {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("字幕生成未完成（任务已保留）")
+                            .font(.footnote.weight(.semibold))
+                        Text(pregenManager.title)
+                            .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        if !pregenManager.errorText.isEmpty {
+                            Text(pregenManager.errorText)
+                                .font(.caption).foregroundColor(.secondary).lineLimit(2)
+                        }
+                        HStack(spacing: 16) {
+                            Button("继续生成") { pregenManager.continueRetained() }
+                                .font(.footnote.weight(.semibold))
+                            Button("重新生成") { pregenManager.regenerateRetained() }
+                                .font(.footnote.weight(.semibold))
+                            Spacer()
+                            Button("取消任务") { pregenManager.dismissRetained() }
+                                .font(.footnote).foregroundColor(.secondary)
                         }
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
