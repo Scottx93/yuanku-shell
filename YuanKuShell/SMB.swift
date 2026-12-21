@@ -375,6 +375,56 @@ final class SMBResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         lock.lock(); let task = tasks.removeValue(forKey: id); lock.unlock()
         task?.cancel()
     }
+    func cancelAll() {
+        lock.lock(); let all = Array(tasks.values); tasks.removeAll(); lock.unlock()
+        all.forEach { $0.cancel() }
+    }
+}
+
+/// Everything needed to open one SMB file directly: VLC gets
+/// `vlcURL` (real smb://, percent-encoded, credentials in
+/// memory only), FFmpeg gets the descriptor itself and reads
+/// by range over AMSMB2 (its build has no network stack, and
+/// re-parsing credentials out of a URL was fragile).
+struct SMBMediaDescriptor {
+    let config: SMBServerConfig
+    let password: String
+    let share: String
+    let path: String
+    let size: Int64
+    var vlcURL: URL? {
+        var host = config.address.trimmingCharacters(in: .whitespaces)
+        if host.lowercased().hasPrefix("smb://") { host = String(host.dropFirst(6)) }
+        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        var port = config.port
+        // Address typed as host:port: split it out, a colon in
+        // URLComponents.host makes the whole URL nil.
+        if !host.hasPrefix("["), let colon = host.lastIndex(of: ":"),
+           let p = Int(host[host.index(after: colon)...]) {
+            if port == 445 { port = p }
+            host = String(host[..<colon])
+        }
+        guard !host.isEmpty else { return nil }
+        // Manual percent-encoding: URLComponents with a space /
+        // backslash in path or user silently produced nil, so
+        // VLC received the yuanku-smb:// placeholder and errored
+        // instantly (build 16 log 2026-12-22).
+        let allowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~"))
+        func enc(_ s: String) -> String {
+            s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+        }
+        let user = config.username.trimmingCharacters(in: .whitespaces)
+        let domain = config.domain.trimmingCharacters(in: .whitespaces)
+        let login = user.isEmpty ? "guest"
+            : (domain.isEmpty ? user : domain + "\\" + user)
+        var auth = enc(login)
+        if !password.isEmpty { auth += ":" + enc(password) }
+        let portPart = (port > 0 && port != 445) ? ":\(port)" : ""
+        let pathPart = ([share] + path.split(separator: "/").map(String.init))
+            .map(enc).joined(separator: "/")
+        return URL(string: "smb://\(auth)@\(host)\(portPart)/\(pathPart)")
+    }
 }
 
 enum SMBStreaming {
@@ -402,32 +452,35 @@ enum SMBStreaming {
         return asset
     }
 
-    /// Real smb:// URL for the VLC engine (v1.0.5 VLC-only):
-    /// libVLC's smb2 access module opens it directly, credentials
-    /// from Keychain embedded in the URL (memory only, never
-    /// logged). Returns nil for non-SMB items / bad config, in
-    /// which case the caller keeps the placeholder URL and the
-    /// AVPlayer fallback can still play via the resource loader.
-    static func vlcURL(for item: PlaylistItem) -> URL? {
+    static func descriptor(for item: PlaylistItem) -> SMBMediaDescriptor? {
         guard let serverID = item.smbServerID,
               let share = item.smbShare, let path = item.smbPath,
-              let config = SMBStore.configFromDefaults(id: serverID) else { return nil }
-        var host = config.address.trimmingCharacters(in: .whitespaces)
-        if host.lowercased().hasPrefix("smb://") { host = String(host.dropFirst(6)) }
-        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard !host.isEmpty else { return nil }
-        var comps = URLComponents()
-        comps.scheme = "smb"
-        comps.host = host
-        if config.port != 445, config.port > 0 { comps.port = config.port }
-        let user = config.username.trimmingCharacters(in: .whitespaces)
-        let domain = config.domain.trimmingCharacters(in: .whitespaces)
-        comps.user = user.isEmpty ? "guest"
-            : (domain.isEmpty ? user : domain + "\\" + user)
-        let pw = SMBKeychain.password(for: serverID)
-        if !pw.isEmpty { comps.password = pw }
-        comps.path = "/" + share + "/" + path
-        return comps.url
+              let config = SMBStore.configFromDefaults(id: serverID) else {
+            if item.smbServerID != nil {
+                AppLog.write("player", "smb descriptor failed: config/share/path missing name=\(item.title)")
+            }
+            return nil
+        }
+        return SMBMediaDescriptor(
+            config: config, password: SMBKeychain.password(for: serverID),
+            share: share, path: path, size: item.smbSize)
+    }
+
+    /// Real smb:// URL for the VLC engine: libVLC's smb2 access
+    /// module opens it directly, credentials from Keychain
+    /// embedded percent-encoded (memory only, never logged).
+    static func vlcURL(for item: PlaylistItem) -> URL? {
+        guard let d = descriptor(for: item) else { return nil }
+        let url = d.vlcURL
+        AppLog.write("player", "smb vlc url scheme=\(url?.scheme ?? "nil") host=\(url?.host ?? "-") share=\(d.share) name=\(item.title)")
+        return url
+    }
+
+    /// Drop thumbnail/preview range loaders so they cannot
+    /// compete with VLC + FFmpeg for the SMB session on play.
+    static func cancelLoaders() {
+        lock.lock(); let all = Array(loaders.values); loaders.removeAll(); lock.unlock()
+        all.forEach { $0.cancelAll() }
     }
 
     static func makeItem(for item: PlaylistItem) -> AVPlayerItem? {
@@ -1035,6 +1088,7 @@ struct SMBBrowseView: View {
     private func play(_ entry: SMBEntry) {
         guard let share else { return }
         SMBThumbnails.cancelAll()
+        SMBStreaming.cancelLoaders()
         AppLog.write("player", "smb play name=\(entry.name) size=\(entry.size)")
         playlist = videos.map { video in
             let videoPath = SMBClient.join(path, video.name)

@@ -1,5 +1,8 @@
 import SwiftUI
 import WebKit
+#if canImport(Translation)
+import Translation
+#endif
 import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
@@ -50,6 +53,8 @@ struct ContentView: View {
         }
     }
     @StateObject private var bridge = WebBridge()
+    @ObservedObject private var pregenManager = PregenManager.shared
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var smbStore = SMBStore.shared
     @StateObject private var folderStore = LocalFolderStore.shared
     @State private var playerURL: URL?
@@ -183,6 +188,46 @@ struct ContentView: View {
             AddStorageView { url, list in playlist = list; playerURL = url }
         }
         .preferredColorScheme(preferredScheme)
+        // Background pregeneration progress while browsing
+        // (player closed): generation continues, cancel here.
+        .overlay(alignment: .bottom) {
+            if pregenManager.generating && playerURL == nil {
+                HStack(spacing: 10) {
+                    ProgressView(value: pregenManager.progress)
+                        .frame(width: 70)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("后台生成字幕 \(Int(pregenManager.progress * 100))%")
+                            .font(.footnote.weight(.semibold))
+                        Text(pregenManager.title)
+                            .font(.caption).foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Button { pregenManager.enterPiP() } label: {
+                        Image(systemName: "pip.enter")
+                    }
+                    .accessibilityLabel("字幕生成小窗")
+                    Button("取消") { pregenManager.cancel() }
+                        .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.horizontal, 16).padding(.bottom, 96)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Leaving the app mid-generation: float the PiP so
+            // iOS does not suspend the job (if enabled).
+            if phase == .background && pregenManager.generating {
+                pregenManager.enterPiP()
+            }
+        }
+        #if canImport(Translation)
+        // Separate session for background cue translation; the
+        // playing video's realtime session is untouched.
+        .translationTask(pregenManager.translationConfig) { session in
+            await PregenManager.shared.translatePending(session)
+        }
+        #endif
     }
 }
 

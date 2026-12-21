@@ -1277,6 +1277,15 @@ final class TapBox {
     /// Release audio whose content end is at most this far ahead
     /// of the picture clock.
     private let pacingLeadSec = 2.0
+    /// Seek boost (build 17, 拖动后字幕慢): for ~12s after a
+    /// seek, release up to 8s ahead of the picture (display is
+    /// still gated by the future-subtitle hold) and treat the
+    /// seek target as the clock floor while VLC's clock is
+    /// still travelling from the old position. Without this the
+    /// recognizer only ever got audio 2s ahead, so the first
+    /// post-seek sentence took realtime + translation to land.
+    private var pacingBase: Double?
+    private var seekBoostUntil = Date.distantPast
     /// Hard bound on held audio; beyond it the oldest is dropped
     /// (picture stalled far longer than any cache).
     private let pacingCapSec = 15.0
@@ -1287,6 +1296,10 @@ final class TapBox {
         pacingLock.lock()
         pacingQueue = []
         pacingNextContent = baseTime
+        pacingBase = baseTime
+        if baseTime != nil {
+            seekBoostUntil = Date().addingTimeInterval(12)
+        }
         pacingReceived = 0
         pacingDropped = 0
         sawBuffer = false
@@ -1324,14 +1337,14 @@ final class TapBox {
         pendingFrames = 0
         onBuffer = handler
         pendingLock.unlock()
-        // Replay only the freshest ~2s of buffered audio (v1.0.6):
-        // replaying the whole opening buffer after a restart made
-        // the recognizer transcribe speech from seconds ago while
-        // live audio queued behind it.
+        // Replay the freshest ~6s of buffered audio (build 17):
+        // FFmpeg decodes ahead after a seek while the recognizer
+        // restarts; trimming to 2s threw away the first post-seek
+        // sentence. Display stays gated by the future hold.
         let rate = queued.first?.format.sampleRate ?? 0
         if rate > 0 {
             var total = queued.reduce(0) { $0 + Int($1.frameLength) }
-            let keep = Int(rate * 2.0)
+            let keep = Int(rate * 6.0) // seek/startup burst: future-hold gates display
             var dropped = 0
             while total > keep, queued.count > 1 {
                 total -= Int(queued.removeFirst().frameLength)
@@ -1380,9 +1393,12 @@ final class TapBox {
     /// Caller holds pacingLock.
     private func collectReleasableLocked()
         -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
-        let clock = clockProvider?() ?? .infinity
+        var clock = clockProvider?() ?? .infinity
+        let boosting = Date() < seekBoostUntil
+        if boosting, let pacingBase { clock = max(clock, pacingBase) }
+        let lead = boosting ? 8.0 : pacingLeadSec
         var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
-        while let head = pacingQueue.first, head.end <= clock + pacingLeadSec {
+        while let head = pacingQueue.first, head.end <= clock + lead {
             out.append(head)
             pacingQueue.removeFirst()
         }
@@ -1692,10 +1708,16 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         let host = UIView(frame: display.frame)
         host.backgroundColor = .black
         host.layer.addSublayer(display)
-        // PiP content layer must be in the view hierarchy.
+        // PiP content layer must be in the view hierarchy, but
+        // the host itself must never be visible in-app: build 16
+        // parked a 320x88 black frame at the bottom of the
+        // window and it stayed there when PiP did not float
+        // (user screenshot 2026-12-22). Tiny + near-transparent
+        // host; the PiP window renders from the sample buffers.
+        host.isUserInteractionEnabled = false
         if let window {
-            host.frame = CGRect(x: 0, y: window.bounds.height - 88, width: 320, height: 88)
-            host.alpha = 1
+            host.frame = CGRect(x: 0, y: window.bounds.height - 2, width: 2, height: 2)
+            host.alpha = 0.01
             window.addSubview(host)
         }
         // Sample-buffer PiP needs a running control timebase whose
@@ -1750,6 +1772,8 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             if startAttempts == 20 {
                 pendingStart = false
                 AppLog.write("pregen", "pregen pip failed: never possible layerStatus=\(layer?.status.rawValue ?? -1) layerError=\(String(describing: layer?.error))")
+                // Never leave the host parked in the window.
+                stop()
             }
             return
         }
@@ -1767,17 +1791,28 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     }
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in AppLog.write("pregen", "pregen pip will start") }
+        Task { @MainActor in
+            self.hostView?.alpha = 0
+            AppLog.write("pregen", "pregen pip will start")
+        }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in AppLog.write("pregen", "pregen pip did stop") }
+        Task { @MainActor in
+            AppLog.write("pregen", "pregen pip did stop")
+            // Generation itself continues in PregenManager;
+            // only the floating window/host goes away.
+            self.stop()
+        }
     }
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
         let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
-        Task { @MainActor in AppLog.write("pregen", "pregen pip failed to start \(desc)") }
+        Task { @MainActor in
+            AppLog.write("pregen", "pregen pip failed to start \(desc)")
+            self.stop()
+        }
     }
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
@@ -1887,6 +1922,219 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                                                 completion completionHandler: @escaping () -> Void) { completionHandler() }
 }
 
+/// Background pregeneration (build 17, user 2026-12-22):
+/// generation lives in this singleton, not in the player view,
+/// so leaving the player / playing another video with realtime
+/// subtitles does not cancel it. Whisper transcription runs in
+/// its task; cue translation runs on a SEPARATE translationTask
+/// attached at the app root (ContentView), never hijacking the
+/// playing video's realtime translation session. One job at a
+/// time; the finished track is saved to the local cache and
+/// any open player for that video picks it up via
+/// completedRevision.
+@MainActor
+final class PregenManager: ObservableObject {
+    static let shared = PregenManager()
+    @Published private(set) var generating = false
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var phase = ""
+    @Published private(set) var title = ""
+    @Published private(set) var videoID = ""
+    @Published private(set) var completedRevision = 0
+    @Published private(set) var errorText = ""
+    #if canImport(Translation)
+    @Published var translationConfig: TranslationSession.Configuration?
+    #endif
+    private var task: Task<Void, Never>?
+    // Read from transcription threads via isCancelled.
+    nonisolated(unsafe) private var generation = 0
+    private var pendingCues: [PregenCue] = []
+    private var pendingLang = ""
+    private var pendingTarget = ""
+    private var pendingModel: WhisperModel = .base
+    private var pendingItem: PlaylistItem?
+
+    /// Returns false (with errorText set) when another video is
+    /// already generating or the model is missing. A local-track
+    /// hit completes immediately via completedRevision.
+    @discardableResult
+    func start(item: PlaylistItem, videoID: String, lang: String,
+               target: String, model: WhisperModel, force: Bool) -> Bool {
+        if generating {
+            errorText = videoID == self.videoID
+                ? "这部视频正在后台生成字幕"
+                : "已有视频在后台生成字幕：\(title)"
+            return false
+        }
+        errorText = ""
+        let cacheKey = PregenSubtitleCache.key(
+            videoID: videoID, lang: lang, target: target, model: model)
+        if !force, PregenSubtitleCache.load(key: cacheKey) != nil {
+            self.videoID = videoID; title = item.title
+            completedRevision += 1
+            AppLog.write("pregen", "local track hit (background manager) title=\(item.title)")
+            return true
+        }
+        let useKit = UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit"
+        guard useKit || WhisperModelManager.isDownloaded(model) else {
+            errorText = "Whisper \(model.displayName) 模型未下载，请到设置 › AI 字幕下载"
+            return false
+        }
+        generation += 1
+        let gen = generation
+        generating = true; progress = 0; phase = "准备生成字幕"
+        title = item.title; self.videoID = videoID
+        pendingLang = lang; pendingTarget = target
+        pendingModel = model; pendingItem = item
+        AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                var cues = try await PregenTranscriber.transcribe(
+                    sourceURL: item.url,
+                    makeAsset: { SMBStreaming.makeAsset(for: item) ?? AVURLAsset(url: item.url) },
+                    lang: lang, model: model,
+                    isCancelled: { [weak self] in
+                        guard let self else { return true }
+                        return gen != self.generation
+                    },
+                    progress: { p in
+                        Task { @MainActor [weak self] in
+                            guard let self, gen == self.generation else { return }
+                            self.progress = p
+                            PregenPiPManager.shared.update(percent: Int(p * 100))
+                        }
+                    },
+                    phase: { text in
+                        Task { @MainActor [weak self] in
+                            guard let self, gen == self.generation else { return }
+                            self.phase = text
+                        }
+                    })
+                guard gen == generation, !Task.isCancelled else { return }
+                if cues.isEmpty { fail("未识别到语音", gen: gen); return }
+                if AIModelStatus.translationSourceId(for: lang) == target {
+                    for i in cues.indices { cues[i].translated = cues[i].original }
+                    finish(cues: cues, gen: gen)
+                    return
+                }
+                #if canImport(Translation)
+                pendingCues = cues
+                phase = "翻译字幕中 0/\(cues.count)"
+                progress = 0.85
+                AppLog.write("pregen", "whisper done cues=\(cues.count), translating (background session)")
+                translationConfig = TranslationSession.Configuration(
+                    source: Locale.Language(
+                        identifier: AIModelStatus.translationSourceId(for: lang)),
+                    target: Locale.Language(identifier: target))
+                #else
+                for i in cues.indices { cues[i].translated = cues[i].original }
+                finish(cues: cues, gen: gen)
+                #endif
+            } catch {
+                guard gen == generation else { return }
+                if (error as? PregenError) == .cancelled { return }
+                fail("预生成失败：\(error.localizedDescription)", gen: gen)
+                AppLog.write("pregen", "background failed domain=\((error as NSError).domain) code=\((error as NSError).code) \(error.localizedDescription)")
+            }
+        }
+        return true
+    }
+
+    #if canImport(Translation)
+    /// Root-view translationTask handler: translates pending
+    /// cues on its own session while realtime subtitles of
+    /// whatever is playing use the player's session.
+    nonisolated func translatePending(_ session: TranslationSession) async {
+        let snapshot = await MainActor.run {
+            (gen: generation, cues: pendingCues, active: generating)
+        }
+        guard snapshot.active, !snapshot.cues.isEmpty else { return }
+        let gen = snapshot.gen
+        try? await session.prepareTranslation()
+        var out = snapshot.cues
+        for i in out.indices {
+            let still = await MainActor.run { gen == generation && generating }
+            guard still else { return }
+            if let response = try? await session.translate(out[i].original) {
+                out[i].translated = response.targetText
+            } else {
+                out[i].translated = out[i].original
+            }
+            // Yield between cues so a realtime session on the
+            // same device is never starved by the batch.
+            await Task.yield()
+            let done = i + 1
+            await MainActor.run {
+                guard gen == generation else { return }
+                progress = 0.85 + 0.15 * Double(done) / Double(out.count)
+                phase = "翻译字幕中 \(done)/\(out.count)"
+                PregenPiPManager.shared.update(percent: Int(progress * 100))
+            }
+        }
+        await MainActor.run {
+            guard gen == generation else { return }
+            pendingCues = []
+            finish(cues: out, gen: gen)
+        }
+    }
+    #endif
+
+    private func finish(cues: [PregenCue], gen: Int) {
+        guard gen == generation else { return }
+        PregenSubtitleCache.save(
+            cues,
+            key: PregenSubtitleCache.key(videoID: videoID, lang: pendingLang,
+                                         target: pendingTarget, model: pendingModel),
+            meta: .init(title: title, videoID: videoID, lang: pendingLang,
+                        target: pendingTarget, model: pendingModel.rawValue,
+                        cues: cues.count,
+                        updatedAt: Date().timeIntervalSince1970))
+        generating = false; progress = 1; phase = "生成完成"
+        #if canImport(Translation)
+        translationConfig = nil
+        #endif
+        PregenPiPManager.shared.stop()
+        completedRevision += 1
+        AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
+    }
+
+    private func fail(_ message: String, gen: Int) {
+        guard gen == generation else { return }
+        generating = false; phase = ""; errorText = message
+        #if canImport(Translation)
+        translationConfig = nil
+        #endif
+        PregenPiPManager.shared.stop()
+    }
+
+    func cancel() {
+        generation += 1
+        task?.cancel(); task = nil
+        pendingCues = []
+        generating = false; phase = ""
+        #if canImport(Translation)
+        translationConfig = nil
+        #endif
+        PregenPiPManager.shared.stop()
+        AppLog.write("pregen", "background generation cancelled by user")
+    }
+
+    /// Float the generation PiP (keeps the app alive in other
+    /// apps). Never pauses whatever is playing.
+    func enterPiP() {
+        guard generating,
+              UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true
+        else { return }
+        PiPManager.shared.stopIfActive()
+        PregenPiPManager.shared.start(
+            percent: Int(progress * 100), title: title,
+            in: UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
+        AppLog.write("pregen", "pregen pip enter (background generation, playback untouched)")
+    }
+}
+
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     func makeUIView(context: Context) -> PlayerUIView {
@@ -1960,14 +2208,12 @@ struct LivePlayerView: View {
     /// taps 生成字幕. Normal playback always uses Apple streaming
     /// realtime subtitles; nothing auto-generates on open.
     @State private var pregenCues: [PregenCue] = []
-    @State private var pregenGenerating = false
-    @State private var pregenProgress: Double = 0
-    @State private var pregenPhase = ""
-    @State private var pregenHoldPlayback = false
-    @State private var pregenGeneration = 0
-    @State private var pregenTask: Task<Void, Never>?
-    @State private var pregenTranslateCues: [PregenCue] = []
-    @State private var pregenTranslateGen = -1
+    /// Background generation (build 17): owned by PregenManager,
+    /// survives leaving this player / watching another video.
+    @ObservedObject private var pregenManager = PregenManager.shared
+    private var pregenGenerating: Bool { pregenManager.generating }
+    private var pregenProgress: Double { pregenManager.progress }
+    private var pregenPhase: String { pregenManager.phase }
     @State private var pregenTrackModel = ""
     /// Bumped when a generated/local track lands so the overlay
     /// re-evaluates immediately, without waiting for a scrub.
@@ -2072,7 +2318,11 @@ struct LivePlayerView: View {
     /// URL handed to VLC: SMB items carry a yuanku-smb://
     /// placeholder, translated to a real smb:// URL here.
     private func vlcURL(for it: PlaylistItem) -> URL {
-        SMBStreaming.vlcURL(for: it) ?? it.url
+        if let url = SMBStreaming.vlcURL(for: it) { return url }
+        if it.smbServerID != nil {
+            AppLog.write("player", "smb vlc url FAILED, placeholder would error name=\(it.title)")
+        }
+        return it.url
     }
     /// VLC single-engine (v1.0.4): VLC alone decodes picture,
     /// sound AND the PCM fed to the recognizer (sout duplicate);
@@ -2144,12 +2394,16 @@ struct LivePlayerView: View {
                 VStack {
                     Spacer()
                     VStack(spacing: 10) {
-                        Text(pregenPhase.isEmpty ? "生成字幕中" : pregenPhase)
+                        Text(pregenManager.videoID == pregenVideoID
+                             ? (pregenPhase.isEmpty ? "后台生成字幕中" : pregenPhase)
+                             : "后台生成：\(pregenManager.title)")
                             .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
                         ProgressView(value: pregenProgress).frame(width: 220)
                         Text("\(Int(pregenProgress * 100))%").font(.caption)
-                        // Generation pauses playback and shows
-                        // progress; only cancel (resumes playback).
+                        // Background generation: playback (this
+                        // or another video, realtime subtitles)
+                        // continues; cancel stops the job.
                         HStack(spacing: 18) {
                             if pregenPiPEnabled {
                                 Button { enterPregenPiP() } label: {
@@ -2169,8 +2423,15 @@ struct LivePlayerView: View {
                     .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
                     .padding(.bottom, showControls ? 150 : 70)
                 }
-                .onChange(of: pregenProgress) { _, p in
-                    PregenPiPManager.shared.update(percent: Int(p * 100))
+                .onChange(of: pregenManager.completedRevision) { _, _ in
+                    // Finished (maybe while another video was
+                    // playing): pick the track up if it is ours.
+                    if pregenManager.videoID == pregenVideoID, !manualOff {
+                        _ = loadLocalPregenIfExists()
+                    }
+                }
+                .onChange(of: pregenManager.errorText) { _, msg in
+                    if !msg.isEmpty { waitHint = msg }
                 }
             }
             // subtitle overlay (pre-generated cue wins over live)
@@ -2316,7 +2577,7 @@ struct LivePlayerView: View {
             }
         }
         .onAppear { start() }
-        .onDisappear { pregenGeneration += 1; pregenTask?.cancel(); pregenGenerating = false; waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
+        .onDisappear { waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }
             if controller.originalIsFinal {
@@ -2491,38 +2752,6 @@ struct LivePlayerView: View {
         }
         #if canImport(Translation)
         .translationTask(translationConfig) { session in
-            // Pre-generated track: translate every cue sequentially
-            // with this session, then hand back to finishPregen.
-            let pregenWork = await MainActor.run {
-                (cues: pregenTranslateCues, gen: pregenTranslateGen)
-            }
-            if !pregenWork.cues.isEmpty {
-                try? await session.prepareTranslation()
-                var out = pregenWork.cues
-                for i in out.indices {
-                    let stillCurrent = await MainActor.run {
-                        pregenTranslateGen == pregenWork.gen && pregenGeneration == pregenWork.gen
-                    }
-                    guard stillCurrent else { return }
-                    if let response = try? await session.translate(out[i].original) {
-                        out[i].translated = response.targetText
-                    } else {
-                        out[i].translated = out[i].original
-                    }
-                    let done = i + 1
-                    await MainActor.run {
-                        guard pregenGeneration == pregenWork.gen else { return }
-                        pregenProgress = 0.85 + 0.15 * Double(done) / Double(out.count)
-                        pregenPhase = "翻译字幕中 \(done)/\(out.count)"
-                    }
-                }
-                await MainActor.run {
-                    guard pregenGeneration == pregenWork.gen else { return }
-                    pregenTranslateCues = []
-                    finishPregen(cues: out, gen: pregenWork.gen)
-                }
-                return
-            }
             // Tapping a 未下载 language asks the system to download the
             // translation model (prepareTranslation shows its prompt).
             let prepareLang = await MainActor.run { prepareTranslationLang }
@@ -2793,7 +3022,7 @@ struct LivePlayerView: View {
                         manualOff = true
                         translateGeneration += 1
                         controller.stop()
-                        if pregenGenerating { cancelPregen(fallbackToLive: false) }
+                        // Background generation keeps running.
                         if waitingForSubtitles { finishSubtitleWait(hint: nil) }
                     } else {
                         manualOff = false
@@ -2877,7 +3106,7 @@ struct LivePlayerView: View {
                     Button {
                         showSubtitleMenu = false
                         manualOff = false
-                        startPregen(hold: true, force: !pregenCues.isEmpty)
+                        startPregen(hold: false, force: !pregenCues.isEmpty)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "captions.bubble").frame(width: 24)
@@ -3119,193 +3348,34 @@ struct LivePlayerView: View {
         }
         return false
     }
-    /// Local-only pregenerated subtitles: load the on-device track
-    /// on reopen, else generate and save on device. Never uploaded
-    /// to or loaded from the server.
+    /// Start background pregeneration (build 17): playback is
+    /// NOT paused and realtime subtitles keep running; leaving
+    /// the player or watching another video does not cancel it.
+    /// When the track lands, completedRevision loads it here if
+    /// this video is still open.
     private func startPregen(hold: Bool, force: Bool) {
-        pregenGeneration += 1
-        let gen = pregenGeneration
-        pregenTask?.cancel()
-        controller.stop()
-        waitingForSubtitles = false
-        let lang = effectiveLang
-        let target = targetLanguage
-        let model = WhisperModel.selected
-        let videoID = pregenVideoID
-        // Fresh dedicated asset for generation, never the player's
-        // item asset (its loading is owned/cancelled by the player,
-        // which failed every generation with 操作停止).
-        let pregenItem = item
-        pregenHoldPlayback = hold
-        if hold {
-            player?.pause(); isPlaying = false
-            // VLC playback is not driven by AVPlayer: pause VLC
-            // explicitly or it keeps playing during generation.
-            if useVLC { vlcEngine.setUserPlaying(false) }
+        let ok = pregenManager.start(
+            item: item, videoID: pregenVideoID, lang: effectiveLang,
+            target: targetLanguage, model: WhisperModel.selected,
+            force: force)
+        if !ok {
+            waitHint = pregenManager.errorText
+            return
         }
-        pregenGenerating = true
-        pregenProgress = 0
-        pregenPhase = "检查已有字幕"
-        AppLog.write("pregen", "start lang=\(lang) target=\(target) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu") localOnly=true force=\(force)")
-        pregenTask = Task { [self] in
-            func current() -> Bool { gen == pregenGeneration && !Task.isCancelled }
-            // 1) Local track first (primary store on device):
-            // reopening a video loads it instantly, no server needed.
-            let cacheKey = PregenSubtitleCache.key(videoID: videoID, lang: lang,
-                                                   target: target, model: model)
-            if !force, let cues = PregenSubtitleCache.load(key: cacheKey) {
-                await MainActor.run {
-                    guard current() else { return }
-                    pregenCues = cues
-                    pregenTrackModel = model.rawValue
-                    AppLog.write("pregen", "local track hit cues=\(cues.count)")
-                    pregenGenerating = false; pregenPhase = ""
-                    refreshPregenCueNow()
-                    if pregenHoldPlayback { resumePlayback() }
-                }
-                return
-            }
-            guard current() else { return }
-            // 2) Generate (local only, never uploaded).
-            guard WhisperModelManager.isDownloaded(model) else {
-                await MainActor.run {
-                    guard current() else { return }
-                    pregenGenerating = false
-                    waitHint = "Whisper \(model.displayName) 模型未下载，请到设置 › AI 字幕下载"
-                    fallbackLiveAndPlay()
-                }
-                return
-            }
-            await MainActor.run {
-                guard current() else { return }
-                pregenPhase = "准备生成字幕"
-            }
-            do {
-                var cues = try await PregenTranscriber.transcribe(
-                    sourceURL: pregenItem.url,
-                    makeAsset: { SMBStreaming.makeAsset(for: pregenItem) ?? AVURLAsset(url: pregenItem.url) },
-                    lang: lang, model: model,
-                    isCancelled: { gen != pregenGeneration },
-                    progress: { p in
-                        Task { @MainActor in
-                            guard gen == pregenGeneration else { return }
-                            pregenProgress = p
-                        }
-                    },
-                    phase: { text in
-                        Task { @MainActor in
-                            guard gen == pregenGeneration else { return }
-                            pregenPhase = text
-                        }
-                    })
-                guard current() else { return }
-                if cues.isEmpty {
-                    await MainActor.run {
-                        guard current() else { return }
-                        pregenGenerating = false
-                        waitHint = "未识别到语音，先播放"
-                        fallbackLiveAndPlay()
-                    }
-                    return
-                }
-                if !needsTranslation(lang) {
-                    for i in cues.indices { cues[i].translated = cues[i].original }
-                    await MainActor.run {
-                        guard current() else { return }
-                        finishPregen(cues: cues, gen: gen)
-                    }
-                    return
-                }
-                #if canImport(Translation)
-                AppLog.write("pregen", "whisper done cues=\(cues.count), translating")
-                await MainActor.run {
-                    guard current() else { return }
-                    pregenPhase = "翻译字幕中 0/\(cues.count)"
-                    pregenProgress = 0.85
-                    pregenTranslateCues = cues
-                    pregenTranslateGen = gen
-                    translationLang = lang
-                    if translationConfig == nil {
-                        translationConfig = makeTranslationConfig(lang: lang)
-                    } else {
-                        translationConfig?.invalidate()
-                    }
-                }
-                #else
-                for i in cues.indices { cues[i].translated = cues[i].original }
-                await MainActor.run {
-                    guard current() else { return }
-                    finishPregen(cues: cues, gen: gen)
-                }
-                #endif
-            } catch {
-                await MainActor.run {
-                    guard current() else { return }
-                    pregenGenerating = false
-                    if !(error is PregenError) || (error as? PregenError) != .cancelled {
-                        waitHint = "预生成失败：\(error.localizedDescription)"; AppLog.write("pregen", "failed domain=\((error as NSError).domain) code=\((error as NSError).code) \(error.localizedDescription)")
-                    }
-                    fallbackLiveAndPlay()
-                }
-            }
+        if !pregenManager.generating {
+            // Local-track hit: load it now.
+            _ = loadLocalPregenIfExists()
+        } else {
+            waitHint = "后台生成字幕中，可继续看其他视频"
         }
-    }
-    private func finishPregen(cues: [PregenCue], gen: Int) {
-        PregenPiPManager.shared.stop()
-        guard gen == pregenGeneration else { return }
-        let lang = effectiveLang
-        let target = targetLanguage
-        let model = WhisperModel.selected
-        PregenSubtitleCache.save(cues, key: PregenSubtitleCache.key(
-            videoID: pregenVideoID, lang: lang, target: target, model: model),
-            meta: .init(title: item.title, videoID: pregenVideoID, lang: lang, target: target,
-                        model: model.rawValue, cues: cues.count,
-                        updatedAt: Date().timeIntervalSince1970))
-        pregenCues = cues
-        pregenTrackModel = model.rawValue
-        AppLog.write("pregen", "generated cues=\(cues.count) saved local only")
-        pregenPhase = ""
-        pregenProgress = 1
-        pregenGenerating = false
-        controller.stop()
-        refreshPregenCueNow()
-        if pregenHoldPlayback { resumePlayback() }
-    }
-    private func resumePlayback() {
-        AppLog.write("player", "resume playback")
-        pregenHoldPlayback = false
-        waitingForSubtitles = false
-        if useVLC { vlcEngine.setUserPlaying(true) }
-        else { player?.play(); if speed != 1 { player?.rate = speed } }
-        isPlaying = true
-    }
-    private func fallbackLiveAndPlay() {
-        pregenHoldPlayback = false
-        if !manualOff && defaultTranslateEnabled { applyTranslation() }
-        if useVLC { vlcEngine.setUserPlaying(true) }
-        else { player?.play(); if speed != 1 { player?.rate = speed } }
-        isPlaying = true
-    }
-    /// 先播放: generation keeps running ahead; when the track is
-    /// ready it switches in and live recognition stops.
-    private func playWhilePregen() {
-        pregenHoldPlayback = false
-        if !manualOff && defaultTranslateEnabled { applyTranslation() }
-        if useVLC { vlcEngine.setUserPlaying(true) }
-        else { player?.play(); if speed != 1 { player?.rate = speed } }
-        isPlaying = true
     }
     private func cancelPregen(fallbackToLive: Bool) {
-        PregenPiPManager.shared.stop()
-        pregenGeneration += 1
-        pregenTask?.cancel(); pregenTask = nil
-        pregenTranslateCues = []
-        pregenGenerating = false
-        pregenPhase = ""
-        if fallbackToLive && pregenHoldPlayback {
-            fallbackLiveAndPlay()
+        let wasOurs = pregenManager.videoID == pregenVideoID
+        pregenManager.cancel()
+        if fallbackToLive && wasOurs && pregenCues.isEmpty
+            && !manualOff && defaultTranslateEnabled {
+            applyTranslation()
         }
-        pregenHoldPlayback = false
     }
     private func deletePregenTrack() {
         // Every local track for this video (all languages,
@@ -3529,7 +3599,7 @@ struct LivePlayerView: View {
             // Load VLC directly, not via the AVPlayer time
             // observer: for .ts etc. that observer never ticks
             // (item failed), so VLC never even loaded.
-            vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed)
+            vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item))
         }
         if loadLocalPregenIfExists() {
             if !useVLC { p.play() }
@@ -3568,7 +3638,7 @@ struct LivePlayerView: View {
         vlcEngine.avUnsupported = useVLC
         if useVLC {
             player?.pause() // single engine: AVPlayer never streams
-            vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed)
+            vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it))
         }
         schedulePrecache()
         pregenCues = []; pregenTrackModel = ""
@@ -3631,6 +3701,13 @@ struct LivePlayerView: View {
             // endScrub re-anchors pacing at the target and
             // restarts recognition there.
             if controller.enabled { controller.stop() }
+            // Prewarm while the user is still dragging so the
+            // recognizer + translation session are hot on release
+            // instead of cold-starting in endScrub.
+            if pregenCues.isEmpty && !manualOff {
+                controller.warmUp(lang: effectiveLang)
+                prewarmTranslation(lang: effectiveLang)
+            }
             vlcEngine.subtitleAudioBox.clearPending()
             futureSubtitleTask?.cancel(); futureSubtitleTask = nil
             futureSubtitleText = ""; futureSubtitleSource = ""
@@ -3713,8 +3790,10 @@ struct LivePlayerView: View {
                         seekSubtitleStartAt = nil
                     }
                     // Timestamped track: seek is exact, no restart.
-                    if wasPlayingBeforeScrub || pregenHoldPlayback {
-                        resumePlayback()
+                    if wasPlayingBeforeScrub {
+                        if useVLC { vlcEngine.setUserPlaying(true) }
+                        else { player?.play(); if speed != 1 { player?.rate = speed } }
+                        isPlaying = true
                     } else { isPlaying = false }
                     return
                 }
@@ -3762,20 +3841,11 @@ struct LivePlayerView: View {
             item: player.currentItem, url: item.url,
             position: useVLC ? current : player.currentTime().seconds)
     }
-    /// Enter the subtitle-generation PiP: pause the video (both
-    /// engines) and make sure no video PiP is floating — only the
-    /// generation PiP shows. Playback stays paused until the user
-    /// taps play again after returning.
+    /// Float the generation PiP without pausing playback
+    /// (background generation, build 17).
     private func enterPregenPiP() {
-        player?.pause()
-        isPlaying = false
-        if useVLC || vlcOnly { vlcEngine.setUserPlaying(false) }
-        PiPManager.shared.stopIfActive()
         vlcEngine.stopPiP()
-        PregenPiPManager.shared.start(percent: Int(pregenProgress * 100), title: item.title,
-                                      in: UIApplication.shared.connectedScenes
-                                        .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
-        AppLog.write("pregen", "pregen pip enter: video paused, video pip stopped")
+        pregenManager.enterPiP()
     }
     private func togglePlay() {
         guard let player else { return }
@@ -3796,7 +3866,7 @@ struct LivePlayerView: View {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
         }
     }
-    private func close() { PregenPiPManager.shared.stop(); PiPManager.shared.stopIfActive(); pregenGeneration += 1; pregenTask?.cancel(); pregenGenerating = false; waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func close() { PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
     private func rotate() {
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
         let target: UIInterfaceOrientationMask =

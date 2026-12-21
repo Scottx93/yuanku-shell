@@ -115,7 +115,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var pendingPlaying = false
     private var pendingRate: Float = 1
 
-    func sync(url: URL, time: Double, playing: Bool, rate: Float) {
+    private var pendingSMB: SMBMediaDescriptor?
+    func sync(url: URL, time: Double, playing: Bool, rate: Float,
+              smb: SMBMediaDescriptor? = nil) {
+        pendingSMB = smb
         pendingTime = time
         pendingPlaying = playing
         pendingRate = rate
@@ -596,7 +599,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 }
                 self.ffmpegAudio.start(
                     url: url, headers: headers,
-                    startTime: self.pendingTime) { ok in
+                    startTime: self.pendingTime,
+                    smb: self.pendingSMB) { ok in
                     resumeOnce(ok)
                 }
                 DispatchQueue.global().asyncAfter(
@@ -631,7 +635,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.lastVlcTime = 0
             self.lastVlcAdvanceAt = .distantPast
             if self.pendingPlaying { self.player.play() }
-            AppLog.write("player", "vlc sync load \(url.lastPathComponent) t=\(String(format: "%.1f", self.pendingTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil)")
+            AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", self.pendingTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil)")
         }
     }
 

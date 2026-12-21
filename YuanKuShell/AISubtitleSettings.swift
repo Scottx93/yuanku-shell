@@ -412,7 +412,10 @@ struct AISubtitleSettingsView: View {
             HStack(alignment: .top) {
                 Text(lang.name).font(.headline)
                 Spacer()
-                if state == .downloaded {
+                // Green check = downloaded AND enabled only
+                // (user 2026-12-22); installed-but-disabled
+                // shows no check.
+                if enabled && state == .downloaded {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green).font(.title3)
                 } else if enabled {

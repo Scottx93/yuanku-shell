@@ -263,6 +263,14 @@ final class SMBByteSource: MediaByteSource {
     private var cachedLength: Int64 = -2
     private var cancelled = false
 
+    init(descriptor: SMBMediaDescriptor) {
+        share = descriptor.share
+        path = "/" + descriptor.path
+        config = descriptor.config
+        password = descriptor.password
+        cachedLength = descriptor.size > 0 ? descriptor.size : -2
+    }
+
     init?(url: URL) {
         guard let host = url.host,
               let comps = URLComponents(url: url,
@@ -392,7 +400,7 @@ final class FFmpegAudioPipeline {
     /// with true when the audio stream is decoding, false when
     /// the caller should use the sout fallback instead.
     func start(url: URL, headers: [String: String],
-               startTime: Double,
+               startTime: Double, smb: SMBMediaDescriptor? = nil,
                ready: @escaping (Bool) -> Void) {
         stateLock.lock()
         generation += 1
@@ -402,7 +410,7 @@ final class FFmpegAudioPipeline {
         stateLock.unlock()
         queue.async { [weak self] in
             self?.run(url: url, headers: headers, gen: gen,
-                      ready: ready)
+                      smb: smb, ready: ready)
         }
     }
 
@@ -428,8 +436,13 @@ final class FFmpegAudioPipeline {
     }
 
     private func makeSource(url: URL,
-                            headers: [String: String])
+                            headers: [String: String],
+                            smb: SMBMediaDescriptor? = nil)
         -> MediaByteSource? {
+        // SMB: descriptor handed over directly (config/share/
+        // path/size from the playlist item), never re-parsed
+        // from the smb:// URL VLC received.
+        if let smb { return SMBByteSource(descriptor: smb) }
         switch url.scheme?.lowercased() {
         case "http", "https":
             return HTTPByteSource(url: url, headers: headers)
@@ -443,8 +456,10 @@ final class FFmpegAudioPipeline {
     }
 
     private func run(url: URL, headers: [String: String], gen: Int,
+                     smb: SMBMediaDescriptor? = nil,
                      ready: @escaping (Bool) -> Void) {
-        guard let source = makeSource(url: url, headers: headers) else {
+        guard let source = makeSource(url: url, headers: headers, smb: smb) else {
+            AppLog.write("player", "ffmpeg audio open failed no-source scheme=\(url.scheme ?? "?") file=\(url.lastPathComponent)")
             ready(false)
             return
         }
@@ -583,11 +598,16 @@ final class FFmpegAudioPipeline {
         }
 
         var eof = false
+        var discardBefore: Double?
         while !isStopped(gen: gen) {
             if let target = takePendingSeek() {
                 let ts = tb > 0 ? Int64((target + startOffset) / tb) : 0
                 let r = av_seek_frame(ctx2, streamIndex, ts, 1)
                 avcodec_flush_buffers(codecCtx)
+                // Backward seek lands on a keyframe before the
+                // target; drop decoded audio before it instead of
+                // feeding pre-seek speech to the recognizer.
+                discardBefore = target
                 pcmAccum.removeAll()
                 pcmStartPTS = nil
                 eof = false
@@ -613,10 +633,12 @@ final class FFmpegAudioPipeline {
                 if !eof {
                     eof = true
                     _ = avcodec_send_packet(codecCtx, nil)
+                    var noDiscard: Double? = nil
                     drain(codecCtx: codecCtx, frame: frame!, tb: tb,
                           startOffset: startOffset, swr: &swr,
                           outLayout: &outLayout,
-                          accum: &pcmAccum, startPTS: &pcmStartPTS)
+                          accum: &pcmAccum, startPTS: &pcmStartPTS,
+                          discardBefore: &noDiscard)
                     flushPCM(force: true)
                 }
                 continue
@@ -633,7 +655,8 @@ final class FFmpegAudioPipeline {
             drain(codecCtx: codecCtx, frame: frame!, tb: tb,
                   startOffset: startOffset, swr: &swr,
                   outLayout: &outLayout,
-                  accum: &pcmAccum, startPTS: &pcmStartPTS)
+                  accum: &pcmAccum, startPTS: &pcmStartPTS,
+                  discardBefore: &discardBefore)
             flushPCM(force: false)
         }
     }
@@ -645,7 +668,8 @@ final class FFmpegAudioPipeline {
                        tb: Double, startOffset: Double,
                        swr: inout OpaquePointer?,
                        outLayout: inout AVChannelLayout,
-                       accum: inout Data, startPTS: inout Double?) {
+                       accum: inout Data, startPTS: inout Double?,
+                  discardBefore: inout Double?) {
         while true {
             let r = avcodec_receive_frame(codecCtx, frame)
             if r == -35 || r == -11 || r < 0 { break }
@@ -692,6 +716,14 @@ final class FFmpegAudioPipeline {
                                 outCapacity, inData, inSamples)
                         }
                 }
+            }
+            if let discardBefore, let framePTS,
+               framePTS + Double(inSamples) / Double(max(frame.pointee.sample_rate, 1)) < discardBefore - 0.05 {
+                av_frame_unref(frame)
+                continue
+            }
+            if discardBefore != nil, let framePTS, framePTS >= (discardBefore ?? 0) - 0.05 {
+                discardBefore = nil
             }
             if converted > 0 {
                 if accum.isEmpty, let framePTS {
