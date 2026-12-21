@@ -1619,6 +1619,8 @@ func convert(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCM
 final class PiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     static let shared = PiPManager()
     @Published var isActive = false
+    private var startRequested = false
+    var isStartingOrActive: Bool { startRequested || isActive || controller?.isPictureInPictureActive == true }
     private var controller: AVPictureInPictureController?
     private weak var playerView: PlayerUIView?
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
@@ -1643,13 +1645,23 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             AppLog.write("player", "pip toggle ignored: no controller supported=\(isSupported)")
             return
         }
-        if controller.isPictureInPictureActive {
+        if controller.isPictureInPictureActive || startRequested {
+            startRequested = false
             controller.stopPictureInPicture()
         } else {
-            // PiP needs the playback audio session category.
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
-            controller.startPictureInPicture()
+            // Manual video PiP wins (build 28): if the generation
+            // PiP is starting/floating it yields first, then the
+            // video PiP starts -- never two PiPs, never -1001.
+            PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
+                guard let self, let controller = self.controller,
+                      !controller.isPictureInPictureActive, !self.startRequested
+                else { return }
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                self.startRequested = true
+                controller.startPictureInPicture()
+                AppLog.write("player", "pip start requested (manual, priority)")
+            }
         }
         AppLog.write("player", "pip toggle active=\(controller.isPictureInPictureActive)")
     }
@@ -1668,7 +1680,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            self.isActive = false
+            self.isActive = false; self.startRequested = false
             AppLog.write("player", "pip did stop")
         }
     }
@@ -1677,7 +1689,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         failedToStartPictureInPictureWithError error: Error) {
         let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
         Task { @MainActor in
-            self.isActive = false
+            self.isActive = false; self.startRequested = false
             AppLog.write("player", "pip failed to start \(desc)")
         }
     }
@@ -1776,8 +1788,8 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         }
         timebase = tb
         layer = display; hostView = host
-        // Only one PiP at a time: stop video PiP if it is floating.
-        PiPManager.shared.stopIfActive()
+        // Only one PiP at a time and manual video PiP wins:
+        // callers check first; never stop video PiP from here.
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: display, playbackDelegate: self)
         controller = AVPictureInPictureController(contentSource: source)
@@ -1831,6 +1843,18 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         if isActive { controller?.stopPictureInPicture() }
         controller = nil; layer = nil; timebase = nil
         hostView?.removeFromSuperview(); hostView = nil
+    }
+    /// Manual video PiP takeover: stop the generation PiP and
+    /// run `startVideo` once the system has had a beat to
+    /// release the single PiP slot. Generation itself is
+    /// untouched (background task + download retries keep it).
+    func yieldToVideoPiP(_ startVideo: @escaping () -> Void) {
+        guard isStartingOrActive else { startVideo(); return }
+        AppLog.write("pregen", "pregen pip yielding to manual video pip")
+        stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            startVideo()
+        }
     }
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
@@ -2293,11 +2317,10 @@ final class PregenManager: ObservableObject {
             return
         }
         beginBackgroundTask()
-        if auto && (PiPManager.shared.isActive || VLCEngine.anyPiPActive) {
-            AppLog.write("pregen", "auto pregen pip skipped: manual video pip active")
+        if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+            AppLog.write("pregen", "pregen pip skipped: manual video pip active (priority)")
             return
         }
-        PiPManager.shared.stopIfActive()
         PregenPiPManager.shared.start(
             percent: Int(progress * 100), title: title,
             in: UIApplication.shared.connectedScenes
@@ -2664,8 +2687,7 @@ struct LivePlayerView: View {
                                 // the generation PiP: pause the
                                 // video, no video PiP (user
                                 // 2026-12-21).
-                                if pregenGenerating { enterPregenPiP() }
-                                else if useVLC { vlcEngine.togglePiP() }
+                                if useVLC { vlcEngine.togglePiP() }
                                 else { PiPManager.shared.toggle() }
                             } label: {
                                 Image(systemName: "pip.enter")

@@ -308,16 +308,22 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             AppLog.write("player", "vlc pip toggle ignored: controller not ready state=\(player.state.rawValue) drawable=\(player.drawable != nil)")
             return
         }
-        // PiP needs the playback audio session category.
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        pipController.invalidatePlaybackState()
-        // Set BEFORE start: the state-change handler is async,
-        // and any SwiftUI update in between re-attached the
-        // video view to the in-app host -> black PiP (build 25).
-        isPiPActive = true
-        pipController.startPictureInPicture()
-        AppLog.write("player", "vlc pip start requested")
+        // Manual video PiP wins (build 28): generation PiP
+        // yields first; only then start, so the two never
+        // collide (-1001 / flash-and-die).
+        PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
+            guard let self, let pipController = self.pipController,
+                  !self.isPiPActive else { return }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            pipController.invalidatePlaybackState()
+            // Set BEFORE start: the state-change handler is async,
+            // and any SwiftUI update in between re-attached the
+            // video view to the in-app host -> black PiP (build 25).
+            self.isPiPActive = true
+            pipController.startPictureInPicture()
+            AppLog.write("player", "vlc pip start requested (manual, priority)")
+        }
     }
 
     func stopPiP() {
