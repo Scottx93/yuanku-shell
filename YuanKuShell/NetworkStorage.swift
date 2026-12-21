@@ -3,79 +3,156 @@ import PhotosUI
 import Network
 import UniformTypeIdentifiers
 
-// 新增网络储存 (user 2026-12-21): nav-bar + opens this page.
-// SMB reuses existing store/form; FTP/local/Wi-Fi/link functional;
-// cloud drives need OAuth app registration, shown with说明 for now.
+// 新增网络储存 (v1.01, user 2026-12-21): grouped like the reference
+// layout — 媒体服务器 (源库 first, then Emby/Jellyfin/Plex/飞牛
+// placeholders with designed icon badges) / 局域网存储 (SMB) / 本机.
+// 云端储存, FTP and 开启连结 entries are closed (removed from this
+// page; their views stay in the file for possible later use).
 struct AddStorageView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var folderStore = LocalFolderStore.shared
-    @State private var cloudNote: String?
+    @AppStorage("serverURL") private var serverURL: String = ""
+    @State private var note: String?
     @State private var pickingFolder = false
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                Section("媒体服务器") {
+                    NavigationLink { YuanKuAddView { dismiss() } } label: {
+                        mediaRow("源库", serverURL.isEmpty ? "添加源库媒体服务器" : serverURL) {
+                            badge(bg: .black) {
+                                Text("Y").font(.system(size: 22, weight: .bold)).foregroundColor(.white)
+                            }
+                        }
+                    }
+                    placeholderRow("Emby") {
+                        badge(bg: Color(red: 0.20, green: 0.68, blue: 0.30)) {
+                            Image(systemName: "play.fill").foregroundColor(.white)
+                        }
+                    }
+                    placeholderRow("Jellyfin") {
+                        badge(bg: LinearGradient(colors: [.purple, .blue],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing)) {
+                            Image(systemName: "triangle.fill").foregroundColor(.white)
+                        }
+                    }
+                    placeholderRow("Plex") {
+                        badge(bg: .black) {
+                            Text("plex").font(.system(size: 13, weight: .bold)).foregroundColor(.white)
+                        }
+                    }
+                    placeholderRow("飞牛") {
+                        badge(bg: Color(red: 0.10, green: 0.35, blue: 0.95)) {
+                            Image(systemName: "bolt.fill").foregroundColor(.white)
+                        }
+                    }
+                }
+                Section("局域网存储") {
                     NavigationLink { SMBSettingsView(store: smbStore) } label: {
-                        row("SMB", "server.rack", .teal,
-                            smbStore.servers.isEmpty ? "未添加" : "\(smbStore.servers.count) 台服务器")
+                        mediaRow("SMB", smbStore.servers.isEmpty ? "未添加" : "\(smbStore.servers.count) 台服务器") {
+                            badge(bg: .teal) {
+                                Image(systemName: "server.rack").foregroundColor(.white)
+                            }
+                        }
                     }
-                    NavigationLink { FTPView(onPlay: play) } label: {
-                        row("FTP", "arrow.up.arrow.down.circle.fill", .orange, "浏览并播放")
-                    }
+                }
+                Section("本机") {
                     NavigationLink { LocalFilesView(onPlay: play) } label: {
-                        row("本机档案", "iphone", .blue, "相册 / 文件 App / 本机视频")
+                        mediaRow("新增本机档案", "相册 / 文件 App / 本机视频") {
+                            badge(bg: .blue) {
+                                Image(systemName: "iphone").foregroundColor(.white)
+                            }
+                        }
                     }
                     Button { pickingFolder = true } label: {
-                        row("添加本机文件夹", "folder.fill", .yellow,
-                            folderStore.folders.isEmpty
-                                ? "选整个文件夹，底部出现页签"
-                                : "已添加 \(folderStore.folders.count) 个文件夹页签")
+                        mediaRow("添加本机文件夹",
+                                 folderStore.folders.isEmpty ? "选整个文件夹，底部出现页签"
+                                                             : "已添加 \(folderStore.folders.count) 个文件夹页签") {
+                            badge(bg: .yellow) {
+                                Image(systemName: "folder.fill").foregroundColor(.white)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
                     NavigationLink { WiFiTransferView(onPlay: play) } label: {
-                        row("Wi-Fi 传输", "wifi", .green, "浏览器上传到本机")
+                        mediaRow("Wi-Fi 传输", "浏览器上传到本机") {
+                            badge(bg: Color(red: 0.10, green: 0.55, blue: 0.95)) {
+                                Image(systemName: "wifi").foregroundColor(.white)
+                            }
+                        }
                     }
-                    NavigationLink { OpenLinkView(onPlay: play) } label: {
-                        row("开启连结", "link.circle.fill", .purple, "输入视频网址播放")
-                    }
-                }
-                Section("云端储存") {
-                    cloudRow("OneDrive", "cloud.fill", .blue)
-                    cloudRow("Google Drive", "triangle.fill", .yellow)
-                    cloudRow("Dropbox", "shippingbox.fill", .indigo)
                 }
             }
             .navigationTitle("新增网络储存")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
             .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder],
                           allowsMultipleSelection: false) { r in
                 guard case .success(let urls) = r, let u = urls.first else { return }
                 if folderStore.add(url: u) { dismiss() }
             }
-            .alert("云端储存", isPresented: Binding(get: { cloudNote != nil }, set: { if !$0 { cloudNote = nil } })) {
-                Button("知道了", role: .cancel) { cloudNote = nil }
-            } message: { Text(cloudNote ?? "") }
+            .alert("媒体服务器", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
+                Button("知道了", role: .cancel) { note = nil }
+            } message: { Text(note ?? "") }
         }
     }
     private func play(_ url: URL, _ list: [PlaylistItem]) { dismiss(); onPlay(url, list) }
-    private func row(_ t: String, _ icon: String, _ c: Color, _ sub: String) -> some View {
+    private func badge<Content: View>(bg: Color, @ViewBuilder _ content: () -> Content) -> some View {
+        content().frame(width: 44, height: 44)
+            .background(bg, in: RoundedRectangle(cornerRadius: 10))
+    }
+    private func badge<Content: View>(bg: LinearGradient, @ViewBuilder _ content: () -> Content) -> some View {
+        content().frame(width: 44, height: 44)
+            .background(bg, in: RoundedRectangle(cornerRadius: 10))
+    }
+    private func mediaRow<B: View>(_ t: String, _ sub: String, @ViewBuilder _ icon: () -> B) -> some View {
         HStack(spacing: 14) {
-            Image(systemName: icon).font(.title3).foregroundColor(c).frame(width: 30)
+            icon()
             VStack(alignment: .leading, spacing: 2) {
                 Text(t)
-                Text(sub).font(.caption).foregroundColor(.secondary)
+                Text(sub).font(.caption).foregroundColor(.secondary).lineLimit(1)
             }
         }.padding(.vertical, 4)
     }
-    private func cloudRow(_ t: String, _ icon: String, _ c: Color) -> some View {
-        Button {
-            cloudNote = "\(t) 需要先在 \(t) 开发者后台注册 OAuth 应用（Client ID/回调地址）才能登录授权，目前尚未接入。可先用 SMB、FTP、Wi-Fi 传输或开启连结播放。"
-        } label: { row(t, icon, c, "尚未接入 · 点看说明") }
+    private func placeholderRow<B: View>(_ t: String, @ViewBuilder _ icon: () -> B) -> some View {
+        Button { note = "\(t) 尚未接入，后续版本开放。当前可添加源库媒体服务器或 SMB。" } label: {
+            mediaRow(t, "尚未接入", icon)
+        }
         .buttonStyle(.plain)
+    }
+}
+
+// 添加源库媒体服务器: address saved to the same serverURL the
+// 资源库 tab loads; saving closes the add sheet.
+struct YuanKuAddView: View {
+    var onSaved: () -> Void
+    @AppStorage("serverURL") private var serverURL: String = ""
+    @State private var draft: String = ""
+    var body: some View {
+        Form {
+            Section("源库服务器地址") {
+                TextField("如 192.168.1.10:8765", text: $draft)
+                    .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
+                Text("填你自己源库服务器的 IP:端口（如 192.168.1.10:8765）或完整网址，手机与服务器需在同一局域网。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Section {
+                Button("保存并打开资源库") {
+                    serverURL = ServerSettingsView.normalize(draft)
+                    onSaved()
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                if !serverURL.isEmpty {
+                    Button("清除已保存地址", role: .destructive) { serverURL = ""; draft = "" }
+                }
+            }
+        }
+        .navigationTitle("源库")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { draft = serverURL }
     }
 }
 

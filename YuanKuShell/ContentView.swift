@@ -87,10 +87,11 @@ struct ContentView: View {
                 if serverURL.isEmpty {
                     VStack(spacing: 14) {
                         Image(systemName: "server.rack").font(.system(size: 34))
-                        Text("尚未设置源库服务器").font(.headline)
-                        Text("到设置里填你自己服务器的地址（如 192.168.1.10:8765），或直接用 SMB 浏览播放。")
+                        Text("尚未添加媒体来源").font(.headline)
+                        Text("点击右下角 + 添加源库媒体服务器、SMB 或本机档案。")
                             .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                        Button("去设置") { selectedTab = .settings }.font(.body.weight(.semibold))
+                        Button("点 + 添加") { showAddStorage = true }.font(.body.weight(.semibold))
+                        Button("去设置") { selectedTab = .settings }
                     }.padding(24)
                 } else {
                 WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme)
@@ -264,6 +265,7 @@ struct SettingsTabView: View {
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
+    @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
     @Environment(\.colorScheme) private var colorScheme
 
@@ -280,7 +282,7 @@ struct SettingsTabView: View {
 - 你可以通过 SSH / 远程桌面 / 已登录的浏览器操作这台电脑；需要密码时走安全入口，不要让我把密码发在聊天里，也不要保存或复述密码。
 
 二、系统结构
-- 页面颜色跟随系统外观：网页端按浏览器/系统的浅色/夜间（prefers-color-scheme）自动切换，App 设置里的外观（跟随系统/浅色/夜间）同时作用于内嵌网页（给 html 设置 data-theme），改外观不要写死深色、黄色强调保留。网页端和 App 共用同一服务端；评分、标签、评价、观看次数、地区分类、照片覆盖都存在服务端 userdata.json，不要只改浏览器 localStorage。演员分类在「演员设置」里选自动/亚洲/欧美后要点「保存」才锁定（保存自动会把系统判断结果写成 actorRegionOverrides 手动覆盖，重新扫描/文件夹变化不会改）；没保存就关闭会丢弃选择。自动判断顺序：公开信息出生地/国家 → 名字文字（假名/谚文/汉字）→ 亚洲厂牌 → 视频文件夹多数，文件夹只是兜底（例如出生日本神户的 Zen Goken 即使视频在欧美文件夹也判亚洲）；已锁定的手动分类永远优先，不要覆盖。 厂牌页签（演员右边）：厂牌按视频文件夹第二级自动识别（悠斗/KAKA/ZEN 是演员名文件夹不是厂牌，永不列为厂牌，其视频按番号归属如 OND/XIK→G@MES，识别不了归未识别；通用文件夹用文件名前缀兜底，识别不了只归「亚洲未识别厂牌」/「欧美未识别厂牌」两组）；未识别演员的视频同样只分「亚洲未识别演员」/「欧美未识别演员」两组（按顶层文件夹分，不按厂牌拆组，rescan.py 生成、前端也会合并旧数据），分亚洲/欧美（按顶层文件夹自动判断）；厂牌 logo 在 logos/、简介在 index.html 的 STUDIO_INFO（只填官方可靠来源，缺失显示暂无公开资料+首字母头像，不要猜）；管理员点厂牌详情的 logo 可手动上传并自由裁切（拖动+滑杆缩放），经 POST /api/studio-logo?id=<asia:厂牌名|west:厂牌名>（JPEG 原始字节 ≤5MB，普通用户 403）写入 logos/custom-*.jpg，覆盖路径存 userdata.json 的 studioLogoOverrides（键同 studioTags），重新扫描/部署不丢失，备份 zip 含 logos/ 与 userdata.json；厂牌标签显示在详情亚洲/欧美徽标旁，列表卡片同样；厂牌详情影片默认按清晰度逆序（高→低），可切换按文件大小或按日期，排序旁有正序/逆序切换（正序为低→高/小→大/旧→新，逆序反之，默认逆序保持原方向），演员详情视频排序含按文件大小、同样有正序/逆序，播放顺序跟随显示顺序；「未评分」页签保留全部/亚洲/欧美选项，排序一行（「视频排序」小标识在这一排左上方）：排序下拉（按分辨率/按文件大小/按日期）+ 正序/逆序 + 厂牌下拉（默认项就叫「厂牌」/已有厂牌不带部数、按首字母 A-Z 排序（中文名按拼音排在字母名后，未分类最后）且选项不再显示亚洲/欧美后缀，地区由上方全部/亚洲/欧美大分类决定/亚洲与欧美未分类厂牌保留区分，这是唯一额外筛选）+ 部数，不要再加清晰度/演员状态/搜索等筛选栏，播放顺序跟随筛选后的显示顺序；筛选/排序按钮宽度随选中文字动态变化（两字标签小框、长厂牌名才变宽；装得下时完整显示，只有整排会超出容器时才截断：未评分筛选行永不换行、无横向滚动（排序+正序/逆序+厂牌+部数同一排，框宽=文字实测宽×1.03+内边距（含自绘箭头区，appearance:none 去掉 iOS 原生 select 额外内边距）+边框+8px 缓冲；超宽时先缩厂牌框、再缩排序框，省略号截断）），演员/厂牌详情排序行同样按文字定宽；厂牌分类和演员一样在「厂牌设置」弹窗里可选自动/亚洲/欧美（厂牌详情顶部设置旁的「厂牌设置」按钮，无齿轮；详情页不再有内嵌分类卡），点保存才锁定，没保存关闭丢弃选择，存 userdata.json 的 studioRegionOverrides（键为厂牌稳定 id「asia:厂牌名」/「west:厂牌名」，id 不随分类改变，所以厂牌标签/logo 自动跟随，徽标和亚洲/欧美筛选按锁定分类，重新扫描不回退；未识别厂牌两组不设分类）；App 播放器 AI 字幕默认开启翻译并跟随视频地区自动辨识（欧美英语→简体中文、亚洲日语→简体中文，演员锁定分类优先，如 Zen Goken 按亚洲；设置里「默认开启翻译」可关，播放器手动关闭本次播放有效，手动选语言只对当前视频有效、滑动后恢复自动）；字幕菜单按系统 AI 字幕样式（AI 字幕标题+当前语言→简体中文、红色关闭 AI 字幕、将字幕翻译为简体中文、影片原声识别模型：自动辨识/英语/日语/韩语/中文，模型未下载要标注，中文原声直接显示原文）；字幕语言判定必须按当前视频确定性解析（视频自身演员分类严格多数→所属页面演员→手动厂牌地区→厂牌→文件夹→页签，隐藏列表链接不进播放列表），切换/手动选语言只重启一次且迟到异步结果按 generation+视频 URL 丢弃；AI 字幕菜单勾选落在实际使用的语言（自动辨识解析出的英语/日语带「自动」标记，手动选择立即移动勾选）；字幕必须是滚动字幕：只显示最新一句（最近约3.5秒语音段、按标点切分取最后一句），中文最多2行+原文1行，新句替换旧句永不堆积，约2.5秒无新语音自动清屏，final 后更快清；端侧字幕遵循苹果官方规范：iOS 26+ 用 SpeechAnalyzer+SpeechTranscriber（volatile 结果替换、final 为最新句）、AssetInventory 查状态/预留/下载/释放预留、Translation LanguageAvailability+prepareTranslation，SFSpeechRecognizer 只作旧系统兜底，管理页用系统术语（已安装/可下载/释放预留），不造假模型状态；设置卡片只保留功能说明+默认开启翻译+管理端侧翻译选项入口；端侧设置可参考 LiveTranscriber（iamwilliamli，Source Available License 1.0，非 OSI；只借鉴 API 用法/模式如 installedLocales 快速检查、Automatic 优先 Apple Speech，不复制其代码，商业衍生需署名）和 KSPlayer（只参考 UI 行为，付费功能不复制）；字幕低延迟：SpeechTranscriber volatile+fastResults、音频 tap 直通、翻译 partial 约150ms 节流并取消过期任务（序号+原文校验丢弃迟到结果）、预热识别与翻译 session、停顿分段、拖动/倍速变化清屏重同步，目标延迟预算识别约0.3-0.8s+节流0.15s+翻译约0.1-0.4s；App 设置有「AI 字幕」页：将字幕翻译为简体中文、开启影片时自动启用 AI 字幕开关（默认开）、影片原声识别模型网格（英语/日语/韩语/中文/粤语/法语/德语/西班牙语等，点卡片启用/停用并持久化，播放器菜单只显示已启用语言；已下载绿勾+删除、未下载可下载，状态查系统真实接口 SFSpeechRecognizer 本地支持+Translation LanguageAvailability，iOS 26+ 另查/下载 AssetInventory 语音模型；模型由系统管理只在本机运行，删除只能释放 App 预留并说明、不要造假删除翻译模型）；App 设置分「客户端」（上，只存本机：外观/AI 字幕/播放/本机来源/App 日志/服务器地址/开源许可）与「服务端」（下，与网页同步：用户管理/语言/媒体来源/数据备份/Muse 说明）两大类；服务端「媒体来源」卡管来源文件夹与重新扫描，客户端「本机来源」提示 SMB 等连接：可添加多台 SMB2/3 服务器（地址/用户名/密码/名称，进阶设定端口默认 445、共享名称选填留空先列共享、路径、域；密码只存本机钥匙串，不要写进 UserDefaults/日志/备份），有服务器时底部导航自动出现 SMB 页签（资源库/SMB/设置），SMB 页多台服务器卡片网格、长按编辑/连接测试/删除，浏览共享和文件夹，视频用现有播放器按当前文件夹顺序上下滑播放、AI 字幕按路径/共享名推断地区，播放走 AMSMB2 字节范围流式读取可拖动、不整部下载；SMB 文件夹页右上角排序菜单：文件夹排序（名称/日期/大小/类型，勾选当前项，状态持久化）+ 文件夹降序/升序切换 + 刷新（下拉也可刷新），文件夹永远在前、组内按所选排序；顶部搜索当前文件夹只过滤当前列表；视频行左缩略图（AVAssetImageGenerator 经 SMB 资源加载器取约 10% 处帧，内存+磁盘缓存上限 200MB、并发 2、占位图）、文件名、大小 · 日期；播放列表跟随排序/搜索后的显示顺序；播放器底部控制上方左侧有「评分」玻璃胶囊五星：显示当前视频评分、点星评分、再点同星清除、上下滑更新；网页视频经 bridge 写服务端 userdata videoRatings 并刷新页面状态，SMB 视频评分按服务器+共享+路径存本机；经常观看页演员先显示 3 排（按当前网格列数算，点「更多」每次再加 3 排）、视频先显示 10 个（点「更多」每次再加 10 个），都按观看次数降序，播放顺序跟随显示顺序；每部视频行的「复制路径/修改/删除」按钮永远同一排成组，空间不够整组下移右对齐，永不拆开；厂牌标签存在 userdata.json 的 studioTags（键为「asia:厂牌名」/「west:厂牌名」），与演员标签 tags 是两个独立命名空间，筛选互不混合，不要把厂牌标签写进 tags。
+- 页面颜色跟随系统外观：网页端按浏览器/系统的浅色/夜间（prefers-color-scheme）自动切换，App 设置里的外观（跟随系统/浅色/夜间）同时作用于内嵌网页（给 html 设置 data-theme），改外观不要写死深色、黄色强调保留。网页端和 App 共用同一服务端；评分、标签、评价、观看次数、地区分类、照片覆盖都存在服务端 userdata.json，不要只改浏览器 localStorage。演员分类在「演员设置」里选自动/亚洲/欧美后要点「保存」才锁定（保存自动会把系统判断结果写成 actorRegionOverrides 手动覆盖，重新扫描/文件夹变化不会改）；没保存就关闭会丢弃选择。自动判断顺序：公开信息出生地/国家 → 名字文字（假名/谚文/汉字）→ 亚洲厂牌 → 视频文件夹多数，文件夹只是兜底（例如出生日本神户的 Zen Goken 即使视频在欧美文件夹也判亚洲）；已锁定的手动分类永远优先，不要覆盖。 厂牌页签（演员右边）：厂牌按视频文件夹第二级自动识别（悠斗/KAKA/ZEN 是演员名文件夹不是厂牌，永不列为厂牌，其视频按番号归属如 OND/XIK→G@MES，识别不了归未识别；通用文件夹用文件名前缀兜底，识别不了只归「亚洲未识别厂牌」/「欧美未识别厂牌」两组）；未识别演员的视频同样只分「亚洲未识别演员」/「欧美未识别演员」两组（按顶层文件夹分，不按厂牌拆组，rescan.py 生成、前端也会合并旧数据），分亚洲/欧美（按顶层文件夹自动判断）；厂牌 logo 在 logos/、简介在 index.html 的 STUDIO_INFO（只填官方可靠来源，缺失显示暂无公开资料+首字母头像，不要猜）；管理员点厂牌详情的 logo 可手动上传并自由裁切（拖动+滑杆缩放），经 POST /api/studio-logo?id=<asia:厂牌名|west:厂牌名>（JPEG 原始字节 ≤5MB，普通用户 403）写入 logos/custom-*.jpg，覆盖路径存 userdata.json 的 studioLogoOverrides（键同 studioTags），重新扫描/部署不丢失，备份 zip 含 logos/ 与 userdata.json；厂牌标签显示在详情亚洲/欧美徽标旁，列表卡片同样；厂牌详情影片默认按清晰度逆序（高→低），可切换按文件大小或按日期，排序旁有正序/逆序切换（正序为低→高/小→大/旧→新，逆序反之，默认逆序保持原方向），演员详情视频排序含按文件大小、同样有正序/逆序，播放顺序跟随显示顺序；「未评分」页签保留全部/亚洲/欧美选项，排序一行（「视频排序」小标识在这一排左上方）：排序下拉（按分辨率/按文件大小/按日期）+ 正序/逆序 + 厂牌下拉（默认项就叫「厂牌」/已有厂牌不带部数、按首字母 A-Z 排序（中文名按拼音排在字母名后，未分类最后）且选项不再显示亚洲/欧美后缀，地区由上方全部/亚洲/欧美大分类决定/亚洲与欧美未分类厂牌保留区分，这是唯一额外筛选）+ 部数，不要再加清晰度/演员状态/搜索等筛选栏，播放顺序跟随筛选后的显示顺序；筛选/排序按钮宽度随选中文字动态变化（两字标签小框、长厂牌名才变宽；装得下时完整显示，只有整排会超出容器时才截断：未评分筛选行永不换行、无横向滚动（排序+正序/逆序+厂牌+部数同一排，框宽=文字实测宽×1.03+内边距（含自绘箭头区，appearance:none 去掉 iOS 原生 select 额外内边距）+边框+8px 缓冲；超宽时先缩厂牌框、再缩排序框，省略号截断）），演员/厂牌详情排序行同样按文字定宽；厂牌分类和演员一样在「厂牌设置」弹窗里可选自动/亚洲/欧美（厂牌详情顶部设置旁的「厂牌设置」按钮，无齿轮；详情页不再有内嵌分类卡），点保存才锁定，没保存关闭丢弃选择，存 userdata.json 的 studioRegionOverrides（键为厂牌稳定 id「asia:厂牌名」/「west:厂牌名」，id 不随分类改变，所以厂牌标签/logo 自动跟随，徽标和亚洲/欧美筛选按锁定分类，重新扫描不回退；未识别厂牌两组不设分类）；App 播放器 AI 字幕默认开启翻译并跟随视频地区自动辨识（欧美英语→简体中文、亚洲日语→简体中文，演员锁定分类优先，如 Zen Goken 按亚洲；设置里「默认开启翻译」可关，播放器手动关闭本次播放有效，手动选语言只对当前视频有效、滑动后恢复自动）；字幕菜单按系统 AI 字幕样式（AI 字幕标题+当前语言→简体中文、红色关闭 AI 字幕、将字幕翻译为简体中文、影片原声识别模型：自动辨识/英语/日语/韩语/中文，模型未下载要标注，中文原声直接显示原文）；字幕语言判定必须按当前视频确定性解析（视频自身演员分类严格多数→所属页面演员→手动厂牌地区→厂牌→文件夹→页签，隐藏列表链接不进播放列表），切换/手动选语言只重启一次且迟到异步结果按 generation+视频 URL 丢弃；AI 字幕菜单勾选落在实际使用的语言（自动辨识解析出的英语/日语带「自动」标记，手动选择立即移动勾选）；字幕必须是滚动字幕：只显示最新一句（最近约3.5秒语音段、按标点切分取最后一句），中文最多2行+原文1行，新句替换旧句永不堆积，约2.5秒无新语音自动清屏，final 后更快清；端侧字幕遵循苹果官方规范：iOS 26+ 用 SpeechAnalyzer+SpeechTranscriber（volatile 结果替换、final 为最新句）、AssetInventory 查状态/预留/下载/释放预留、Translation LanguageAvailability+prepareTranslation，SFSpeechRecognizer 只作旧系统兜底，管理页用系统术语（已安装/可下载/释放预留），不造假模型状态；设置卡片只保留功能说明+默认开启翻译+管理端侧翻译选项入口；端侧设置可参考 LiveTranscriber（iamwilliamli，Source Available License 1.0，非 OSI；只借鉴 API 用法/模式如 installedLocales 快速检查、Automatic 优先 Apple Speech，不复制其代码，商业衍生需署名）和 KSPlayer（只参考 UI 行为，付费功能不复制）；字幕低延迟：SpeechTranscriber volatile+fastResults、音频 tap 直通、翻译 partial 约150ms 节流并取消过期任务（序号+原文校验丢弃迟到结果）、预热识别与翻译 session、停顿分段、拖动/倍速变化清屏重同步，目标延迟预算识别约0.3-0.8s+节流0.15s+翻译约0.1-0.4s；App 设置有「AI 字幕」页：将字幕翻译为简体中文、开启影片时自动启用 AI 字幕开关（默认开）、影片原声识别模型网格（英语/日语/韩语/中文/粤语/法语/德语/西班牙语等，点卡片启用/停用并持久化，播放器菜单只显示已启用语言；已下载绿勾+删除、未下载可下载，状态查系统真实接口 SFSpeechRecognizer 本地支持+Translation LanguageAvailability，iOS 26+ 另查/下载 AssetInventory 语音模型；模型由系统管理只在本机运行，删除只能释放 App 预留并说明、不要造假删除翻译模型）；App 设置分「客户端」（上，只存本机：外观/AI 字幕/播放/本机来源/App 日志/开源许可）与「媒体服务器」（下，点「源库」展开源库设置：服务器地址/用户管理/语言/媒体来源/数据备份/Muse 说明，与网页同步）；新增网络储存分媒体服务器（源库/Emby/Jellyfin/Plex/飞牛，后四者尚未接入）/局域网存储 SMB/本机，云端储存/FTP/开启连结入口已关闭；源库「媒体来源」卡管来源文件夹与重新扫描，客户端「本机来源」提示 SMB 等连接：可添加多台 SMB2/3 服务器（地址/用户名/密码/名称，进阶设定端口默认 445、共享名称选填留空先列共享、路径、域；密码只存本机钥匙串，不要写进 UserDefaults/日志/备份），有服务器时底部导航自动出现 SMB 页签（资源库/SMB/设置），SMB 页多台服务器卡片网格、长按编辑/连接测试/删除，浏览共享和文件夹，视频用现有播放器按当前文件夹顺序上下滑播放、AI 字幕按路径/共享名推断地区，播放走 AMSMB2 字节范围流式读取可拖动、不整部下载；SMB 文件夹页右上角排序菜单：文件夹排序（名称/日期/大小/类型，勾选当前项，状态持久化）+ 文件夹降序/升序切换 + 刷新（下拉也可刷新），文件夹永远在前、组内按所选排序；顶部搜索当前文件夹只过滤当前列表；视频行左缩略图（AVAssetImageGenerator 经 SMB 资源加载器取约 10% 处帧，内存+磁盘缓存上限 200MB、并发 2、占位图）、文件名、大小 · 日期；播放列表跟随排序/搜索后的显示顺序；播放器底部控制上方左侧有「评分」玻璃胶囊五星：显示当前视频评分、点星评分、再点同星清除、上下滑更新；网页视频经 bridge 写服务端 userdata videoRatings 并刷新页面状态，SMB 视频评分按服务器+共享+路径存本机；经常观看页演员先显示 3 排（按当前网格列数算，点「更多」每次再加 3 排）、视频先显示 10 个（点「更多」每次再加 10 个），都按观看次数降序，播放顺序跟随显示顺序；每部视频行的「复制路径/修改/删除」按钮永远同一排成组，空间不够整组下移右对齐，永不拆开；厂牌标签存在 userdata.json 的 studioTags（键为「asia:厂牌名」/「west:厂牌名」），与演员标签 tags 是两个独立命名空间，筛选互不混合，不要把厂牌标签写进 tags。
 - App 播放与小窗：设置「播放」卡含播放控制栏（视频小窗/字幕生成小窗开关，默认开）、播放引擎（系统播放器默认 / VLC 广格式）、播放缓存。系统播放器与 VLC 都支持视频小窗（顶栏小窗图标；小窗只显示画面、不显示字幕浮层，点小窗回 App，点关闭会先停小窗）。VLC 小窗靠官方 VLCKit 4（当前 4.0.0-b1，VideoLAN 官方 SPM，product 与 import 都是 VLCKit）的 VLCPictureInPictureDrawable：drawable 必须实现 mediaController 与 pictureInPictureReady，PiP 里的播放/暂停/快进退要同时驱动 VLC 与静音同步的 AVPlayer 字幕源；不要降回 MobileVLCKit 3.x（如 tylerjonesio 包），3.x 没有 PiP。VLC 模式双引擎：VLC 出画面+声音，AVPlayer 静音同步、音频 tap 喂苹果流式识别（v5.6 字幕基准不变，不要改管线）；选系统播放器时 AVPlayer 打不开的格式（WMV/TS/MKV 等）自动改用 VLC 独立播放、不用手动切换设置并后台自动生成字幕（libVLC sout 抽音频到本机、Whisper 识别、苹果翻译，存本机，生成完按 VLC 时钟显示，退出播放器会取消生成）；正常格式预生成仍只靠手动「生成字幕」，生成字幕只存本机并优先于实时字幕，正常播放始终苹果流式、Whisper 只做预生成（Base/Small，CoreML 加速）。字幕生成小窗是加高 PiP，显示半高 App 图标、视频标题、百分比和底部进度线，进入时视频暂停、只显示字幕小窗不开视频小窗，可切其他 App 继续生成；与视频小窗不能同时存在。LiveContainer 里 PiP 可能测不了，要正式签名安装后真机验证。资源库与设置都是顶部下拉刷新（切 tab 不自动刷新，设置底部没有刷新按钮）。数据备份卡：备份到本地/下载备份/分享备份带进度条；视频保护（ed2k）是开关，服务端计算保存、App 端不计算，完整备份含 ed2k.json；独立「备份 ed2k 链接」按真实厂牌拆分，未分类归亚洲未分类厂牌/欧美未分类厂牌；全部生成显示服务端真实进度；导出/导入已删除（与备份重复）。
 - <源库数据目录>\\index.html 网页；data.js 演员/视频数据（const DATA = {...}，actors[] 含 name/count/videos/photo/info，photo 为 null 表示没头像）；info.json 公开信息；reviews.json 网友评价；photos\\ 头像；backups\\ 本地备份；reports.json 播放问题报告队列。
 - 登录凭据在 C:\\Users\\<用户名>\\.actor-browser\\auth.txt（主管理员）和 users.json（其他用户，密码哈希）；备份不含凭据，不要把凭据写进备份或发给任何人。
@@ -342,7 +344,7 @@ struct SettingsTabView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("设置").font(.system(size: 40, weight: .bold)).padding(.top, 24)
-                    Text("客户端设置在本机 · 服务端设置与网页同步").font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
+                    Text("客户端设置在本机 · 媒体服务器设置点源库进入").font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
                     if !status.isEmpty {
                         Text(status).font(.footnote).foregroundColor(.secondary)
                     }
@@ -439,7 +441,7 @@ struct SettingsTabView: View {
 
                     card {
                         Label("本机来源", systemImage: "externaldrive").font(.headline)
-                        Text("SMB/FTP/本机档案/Wi-Fi 传输/开启连结：点底部导航栏右侧 + 新增网络储存。连接信息只保存在这台设备。")
+                        Text("媒体服务器/SMB/本机档案/Wi-Fi 传输：点底部导航栏右侧 + 新增网络储存。连接信息只保存在这台设备。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
 
@@ -460,6 +462,41 @@ struct SettingsTabView: View {
                     }
 
                     card {
+                        Button { showLicenses = true } label: {
+                            HStack(spacing: 12) {
+                                Label("开源许可", systemImage: "doc.text").font(.headline)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+
+                    categoryHeader("媒体服务器", "点源库查看源库媒体服务器的设置，与网页设置同步。")
+
+                    card {
+                        Button { withAnimation { showYuanKuSettings.toggle() } } label: {
+                            HStack(spacing: 12) {
+                                Text("Y").font(.system(size: 18, weight: .bold)).foregroundColor(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 9))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("源库").font(.headline).foregroundColor(.primary)
+                                    Text(serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL)
+                                        .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: showYuanKuSettings ? "chevron.down" : "chevron.right")
+                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if showYuanKuSettings {
+                    card {
                         Label("源库服务器地址", systemImage: "server.rack").font(.headline)
                         TextField("如 192.168.1.10:8765", text: $draft)
                             .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
@@ -474,19 +511,6 @@ struct SettingsTabView: View {
                         }
                     }
 
-                    card {
-                        Button { showLicenses = true } label: {
-                            HStack(spacing: 12) {
-                                Label("开源许可", systemImage: "doc.text").font(.headline)
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-
-                    categoryHeader("服务端", "保存在源库服务器，与网页设置同步。")
 
                     card {
                         Label(meRole == "admin" ? "用户管理" : "账号", systemImage: "person.2").font(.headline)
@@ -619,6 +643,8 @@ struct SettingsTabView: View {
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                    }
+
                     }
 
                     Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
