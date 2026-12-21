@@ -1,0 +1,3412 @@
+import SwiftUI
+import UIKit
+import AVFoundation
+import AVKit
+import MediaToolbox
+import Speech
+#if canImport(Translation)
+import Translation
+#endif
+
+/// Live on-device speech translation: MTAudioProcessingTap -> SFSpeechRecognizer
+/// (on-device when supported) -> Translation framework -> subtitle overlay.
+@MainActor
+final class LiveTranslateController: ObservableObject {
+    @Published var original = ""
+    @Published var translated = ""
+    @Published var status = ""
+    @Published var enabled = false
+    /// True from the moment subtitles are requested until the first
+    /// recognised text arrives; drives the 字幕启动中… indicator.
+    @Published var isStarting = false
+    /// Startup exceeded the timeout with no first subtitle yet.
+    @Published var startupTimedOut = false
+    /// Specific startup stage/reason shown in the pill instead of a
+    /// generic 字幕启动较慢: authorization / model / tap / waiting
+    /// for audio / waiting for speech are different problems.
+    @Published var startupStage = ""
+    @Published var audioReceived = false
+    @Published var speechDetected = false
+    private var autoRetried = false
+    /// Auto self-correction: audio energy present but no result
+    /// for >12s -> restart analyzer/tap. Unlimited (user: keep
+    /// subtitles alive mid-video), but each restart tears down
+    /// the tap/audioMix and rebuilds the analyzer, which stutters
+    /// playback when it loops (log 2026-12-21 16:54: stream-ended
+    /// + startup/stall triggers restarted every ~10s, no result
+    /// ever arrived). So the cooldown backs off exponentially
+    /// while recoveries keep failing -- 12/24/48s, capped 60s --
+    /// and resets as soon as a result arrives: a pipeline that
+    /// recovers keeps the fast first retry, a dead one stops
+    /// hammering playback.
+    private var autoRecoverCount = 0
+    /// Recoveries since the last recognised result (drives the
+    /// exponential cooldown; autoRecoverCount stays cumulative
+    /// for log diagnostics).
+    private var consecutiveAutoRecovers = 0
+    private var lastAutoRecoverAt = Date.distantPast
+    /// At most one cooldown-deferred recovery may be pending;
+    /// startup/stall/stream-ended triggers used to each schedule
+    /// their own deferred restart for the same dead pipeline.
+    private var deferredRecoverTask: Task<Void, Never>?
+    private var deferredRecoverGeneration = -1
+    private var autoRecoverCooldown: TimeInterval {
+        min(12.0 * pow(2.0, Double(min(consecutiveAutoRecovers, 3))), 60.0)
+    }
+    private var lastResultAt = Date.distantPast
+    private var lastEnergyAt = Date.distantPast
+    private var startedAt = Date.distantPast
+    private var stallWatchdogTask: Task<Void, Never>?
+    @Published var audioEnergyDetected = false
+    private weak var lastPlayer: AVPlayer?
+    /// Recognizer pipeline ready (tap attached, analyzer/recognition
+    /// task running) — not waiting for the first sentence. Drives
+    /// 字幕就绪再播放 together with translation-session readiness.
+    @Published var isReady = false
+    @Published var sourceLang = "ja"
+    /// True when `original` is a complete sentence: recognizer final
+    /// result, terminal punctuation, or a ~0.8s pause in speech
+    /// (断句). Provisional (volatile/partial) text has this false;
+    /// the view translates provisionals throttled and re-translates
+    /// the completed sentence immediately, replacing the provisional.
+    @Published var originalIsFinal = false
+    /// Bumped on every original-text change and on finalisation;
+    /// stale provisional translations are discarded by revision.
+    private(set) var sentenceRevision = 0
+    /// Bumped on every start/stop/clear; stale recognition/translation
+    /// results from a previous video or seek position are ignored.
+    private(set) var generation = 0
+
+    func clearSubtitles() {
+        // NOTE: do NOT bump generation here. Clearing the overlay
+        // (seek preview, rate change) must not invalidate the live
+        // pipeline: the analyzer results loop and tap callbacks are
+        // generation-guarded, so bumping here silently killed all
+        // further results (analyzer ready + audio flowing +
+        // speech=false forever). Generation bumps in start()/stop().
+        // A ready/waiting hint must not outlive a clear (seek, rate
+        // change, swipe): its hide timer is generation-guarded.
+        hintHideTask?.cancel(); hintHideTask = nil
+        if startupStage.hasPrefix("字幕已就绪") {
+            startupStage = ""; isStarting = false; startupTimedOut = false
+        }
+        sentenceRevision += 1
+        pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
+        originalIsFinal = false
+        original = ""
+        translated = ""
+    }
+
+    private var startupTimeoutTask: Task<Void, Never>?
+    private var hintHideTask: Task<Void, Never>?
+    /// Pipeline ready + audio flowing but no speech yet (music /
+    /// silence): show 字幕已就绪，等待语音… only briefly, then hide
+    /// the capsule instead of leaving it on screen indefinitely.
+    /// Recognition keeps running; first speech shows subtitles
+    /// normally. Also ends the 字幕启动中… capsule in this case.
+    private func noteReadyWaitingForSpeech() {
+        // No ready/waiting hint is displayed (user): only actual
+        // translated subtitles appear on screen. Pipeline ready +
+        // audio flowing + no speech simply ends the startup pill;
+        // recognition keeps running and the first translated
+        // sentence shows normally.
+        guard enabled, isReady, audioReceived, !speechDetected,
+              original.isEmpty else { return }
+        startupStage = ""
+        isStarting = false
+        startupTimedOut = false
+        hintHideTask?.cancel(); hintHideTask = nil
+        AppLog.write("subtitle", "ready, waiting for speech (no hint shown)")
+    }
+    /// Tap reports audible energy (peak above threshold), throttled
+    /// by the box to ~1/s. Distinguishes real audio/speech from
+    /// silence so no-result recovery does not fire on quiet scenes.
+    func noteAudioEnergy() {
+        lastEnergyAt = Date()
+        if !audioEnergyDetected {
+            audioEnergyDetected = true
+            AppLog.write("subtitle", "audio energy detected")
+        }
+    }
+    /// Restart analyzer + tap once when audio is present but no
+    /// result arrives for >12s. Drops any prepared analyzer (stale
+    /// sessions after pregeneration produced no results) and
+    /// rebuilds fresh, matching the v4.5 baseline fast path.
+    /// Hint shows briefly, then auto-hides via ready/first-result.
+    private func autoRecover(reason: String) {
+        guard enabled, let player = lastPlayer else { return }
+        // Cooldown only: recovery itself is unlimited, but the
+        // interval between restarts backs off exponentially while
+        // no result arrives (see autoRecoverCooldown), so a dead
+        // pipeline cannot restart-loop against playback.
+        let cooldown = autoRecoverCooldown
+        let sinceRecover = Date().timeIntervalSince(lastAutoRecoverAt)
+        guard sinceRecover > cooldown else {
+            // v7.2 log: stream-ended right after a recover was
+            // suppressed by cooldown and NOTHING retried later --
+            // dead pipeline, subtitles gone until manual toggle.
+            // Schedule ONE recovery for when the cooldown expires.
+            let gen = generation
+            if deferredRecoverTask != nil, deferredRecoverGeneration == gen {
+                return // already scheduled; watchdog/startup/stream
+                       // triggers must not log-spam every poll
+            }
+            let retryIn = max(cooldown + 0.2 - sinceRecover, 0.2)
+            AppLog.write("subtitle", "auto-recover suppressed cooldown reason=\(reason) count=\(autoRecoverCount) consecutive=\(consecutiveAutoRecovers) cooldownSec=\(Int(cooldown)) retryIn=\(String(format: "%.1f", retryIn))s")
+            deferredRecoverTask?.cancel()
+            deferredRecoverGeneration = gen
+            // Hard errors (results/start/legacy) mean the stream
+            // is dead: retry unconditionally. No-result triggers
+            // must re-validate at fire time -- results may have
+            // resumed during the cooldown, and restarting a
+            // working pipeline is exactly the stutter to avoid.
+            let hardError = reason.contains("error")
+            deferredRecoverTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(retryIn * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.deferredRecoverTask = nil
+                    guard self.enabled, self.generation == gen else { return }
+                    if !hardError {
+                        let now = Date()
+                        let sinceResult = now.timeIntervalSince(max(self.lastResultAt, self.startedAt))
+                        let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
+                        guard sinceResult > 12, energyRecent else {
+                            AppLog.write("subtitle", "auto-recover deferred cancelled reason=\(reason) sinceResultSec=\(String(format: "%.1f", sinceResult)) energyRecent=\(energyRecent)")
+                            return
+                        }
+                    }
+                    self.autoRecover(reason: reason + "-deferred")
+                }
+            }
+            return
+        }
+        lastAutoRecoverAt = Date()
+        autoRecoverCount += 1
+        consecutiveAutoRecovers += 1
+        let lang = sourceLang
+        AppLog.write("subtitle", "auto-recover reason=\(reason) count=\(autoRecoverCount) consecutive=\(consecutiveAutoRecovers) nextCooldownSec=\(Int(autoRecoverCooldown)) lang=\(lang) ready=\(isReady) audio=\(audioReceived) energy=\(audioEnergyDetected) speech=\(speechDetected) sinceResultMs=\(Int(Date().timeIntervalSince(max(lastResultAt, startedAt)) * 1000))")
+        stop()
+        discardPreparedAnalyzers()
+        sourceLang = lang
+        // Brief pause so the old analyzer cancel finishes before
+        // the fresh session starts on the same language model.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            await MainActor.run {
+                guard let self, !self.enabled else { return }
+                self.start(player: player, autoRecoverRestart: true)
+                self.startupStage = "字幕自动恢复中…"
+            }
+        }
+    }
+    /// Mid-stream stall watchdog: energy flowing but no result
+    /// for >12s (initial startup is also covered by the 8s check,
+    /// but its recovery is cooldown-paced like this one).
+    private func armStallWatchdog() {
+        stallWatchdogTask?.cancel()
+        let gen = generation
+        stallWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { return }
+                let shouldRecover = await MainActor.run { () -> Bool in
+                    guard let self, self.enabled, self.generation == gen,
+                          self.isReady,
+                          self.audioEnergyDetected else { return false }
+                    let now = Date()
+                    let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
+                    let reference = max(self.lastResultAt, self.startedAt)
+                    return energyRecent && now.timeIntervalSince(reference) > 12
+                }
+                if shouldRecover {
+                    await MainActor.run { self?.autoRecover(reason: "stall-no-result") }
+                    // Keep watching: if that recovery was cooldown-
+                    // suppressed, a later pass must still fire.
+                    continue
+                }
+            }
+        }
+    }
+    /// Show the waiting indicator immediately and arm the timeout that
+    /// swaps it for a retry hint if no subtitle arrives in time.
+    private func beginStartupWait() {
+        isStarting = true
+        startupTimedOut = false
+        hintHideTask?.cancel(); hintHideTask = nil
+        startupTimeoutTask?.cancel()
+        let gen = generation
+        startupTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.enabled, self.generation == gen,
+                      self.original.isEmpty else { return }
+                AppLog.write("subtitle", "startup check ready=\(self.isReady) audio=\(self.audioReceived) speech=\(self.speechDetected) stage=\(self.startupStage)")
+                if self.isReady && self.audioReceived && !self.speechDetected {
+                    if self.audioEnergyDetected {
+                        // Audio energy is present but the analyzer
+                        // produced nothing in 8s: pipeline is stuck
+                        // (seen after pregeneration / stale prepared
+                        // analyzer), not silence. Restart (unlimited,
+                        // exponential-cooldown-paced: the first retry
+                        // is prompt, repeats back off to 60s).
+                        self.autoRecover(reason: "startup-no-result")
+                        return
+                    }
+                    // No speech energy yet (music/silence): not
+                    // a failure.
+                    // Show the ready hint ~3s, then auto-hide.
+                    self.noteReadyWaitingForSpeech()
+                    return
+                }
+                if !self.audioReceived {
+                    self.startupStage = "未收到音频（视频未播放或音轨未接入）"
+                } else if !self.isReady {
+                    self.startupStage = self.startupStage.isEmpty
+                        ? "识别管线未就绪" : self.startupStage
+                }
+                // Auto-retry once before asking the user to tap.
+                if !self.autoRetried, let player = self.lastPlayer {
+                    self.autoRetried = true
+                    self.startupStage = "字幕启动异常，自动重试中…"
+                    let lang = self.sourceLang
+                    self.stop()
+                    self.sourceLang = lang
+                    self.start(player: player)
+                    return
+                }
+                self.isStarting = false
+                self.startupTimedOut = true
+            }
+        }
+    }
+    /// First recognised text: waiting indicator disappears at once.
+    private func noteFirstSubtitle() {
+        lastResultAt = Date()
+        // Pipeline is producing results again: forget the failure
+        // streak so a later stall gets the fast first retry, and
+        // drop any cooldown-deferred restart -- firing it now
+        // would tear down a working pipeline.
+        consecutiveAutoRecovers = 0
+        if deferredRecoverTask != nil {
+            deferredRecoverTask?.cancel(); deferredRecoverTask = nil
+            AppLog.write("subtitle", "auto-recover deferred cancelled by result")
+        }
+        if !speechDetected {
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            AppLog.write("subtitle", "first result chars=\(original.count) latencyMs=\(ms)")
+        }
+        speechDetected = true
+        autoRetried = false
+        hintHideTask?.cancel(); hintHideTask = nil
+        startupStage = ""
+        if isStarting || startupTimedOut {
+            isStarting = false
+            startupTimedOut = false
+            startupTimeoutTask?.cancel(); startupTimeoutTask = nil
+        }
+    }
+
+    /// Sentence segmentation (断句): returns only the current
+    /// sentence — never accumulated history — plus whether it is
+    /// complete. A terminal punctuation mark at the end completes
+    /// the sentence; text after the last terminal mark is the next
+    /// (still provisional) sentence. "." between digits (3.5) is
+    /// not a sentence end. Capped so the overlay stays
+    /// subtitle-sized (complete sentences get a little more room).
+    static func currentSentence(_ raw: String) -> (text: String, isComplete: Bool) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return ("", false) }
+        let separators: Set<Character> = ["。", "！", "？", ".", "!", "?", "…", "\n"]
+        func isTerminal(_ idx: String.Index) -> Bool {
+            let ch = text[idx]
+            guard separators.contains(ch) else { return false }
+            if ch == "." {
+                let prev: Character = idx > text.startIndex ? text[text.index(before: idx)] : " "
+                let nextIdx = text.index(after: idx)
+                let next: Character = nextIdx < text.endIndex ? text[nextIdx] : " "
+                if prev.isNumber && next.isNumber { return false }
+            }
+            return true
+        }
+        let terminals = text.indices.filter(isTerminal)
+        guard let last = terminals.last else {
+            return (cap(text, 64), false)
+        }
+        if last == text.index(before: text.endIndex) {
+            // Ends with terminal punctuation: the last complete
+            // sentence (from the previous terminal mark, if any).
+            let start = terminals.count > 1
+                ? text.index(after: terminals[terminals.count - 2]) : text.startIndex
+            let sentence = String(text[start...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (cap(sentence, 96), true)
+        }
+        // New sentence already started after the last terminal mark.
+        let tail = String(text[text.index(after: last)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cap(tail, 64), false)
+    }
+    private static func cap(_ text: String, _ limit: Int) -> String {
+        text.count > limit ? String(text.suffix(limit)) : text
+    }
+    /// Last sentence chunk only (translation output side).
+    static func latestUtterance(_ raw: String) -> String {
+        currentSentence(raw).text
+    }
+
+    private var pauseFinalizeTask: Task<Void, Never>?
+    /// Single entry point for recognised text from both pipelines.
+    /// Volatile/partial updates replace the provisional sentence;
+    /// a recognizer-final result or terminal punctuation completes
+    /// it; otherwise a ~0.8s pause with no new speech finalises it
+    /// as a sentence (pause-based 断句 for languages/results that
+    /// rarely emit punctuation). The overlay only ever holds the
+    /// latest sentence — nothing accumulates.
+    func updateOriginal(raw: String, recognizerFinal: Bool) {
+        let (text, punctuated) = Self.currentSentence(raw)
+        guard !text.isEmpty else { return }
+        let complete = recognizerFinal || punctuated
+        // Same text re-reported as volatile after pause-finalising:
+        // keep it final, do not flip back to provisional.
+        if text == original && originalIsFinal && !complete { return }
+        noteFirstSubtitle()
+        // Repeated identical volatile text must not bump the
+        // revision, or the in-flight provisional translation of
+        // that same text would be discarded as stale.
+        let changed = text != original || complete != originalIsFinal
+        // Set final flag before text so onChange(of: original)
+        // already sees the correct provisional/final state.
+        originalIsFinal = complete
+        if text != original { original = text }
+        if changed { sentenceRevision += 1 }
+        pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
+        scheduleSilenceClear(after: 2.5)
+        if !complete {
+            let gen = generation
+            let shown = text
+            pauseFinalizeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.enabled, self.generation == gen,
+                          self.original == shown, !self.originalIsFinal else { return }
+                    self.originalIsFinal = true
+                    self.sentenceRevision += 1
+                    self.scheduleSilenceClear(after: 2.5)
+                }
+            }
+        }
+    }
+
+    /// Clear the overlay after ~2.5s without new speech.
+    private func scheduleSilenceClear(after seconds: Double = 2.5) {
+        clearTask?.cancel()
+        let gen = generation
+        let shown = original
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.generation == gen, self.original == shown else { return }
+                self.originalIsFinal = false
+                self.original = ""
+                self.translated = ""
+            }
+        }
+    }
+
+    nonisolated static func localeId(for lang: String) -> String {
+        switch lang {
+        case "ja": return "ja_JP"
+        case "ko": return "ko_KR"
+        case "zh": return "zh_CN"
+        case "yue": return "zh_HK"
+        case "fr": return "fr_FR"
+        case "de": return "de_DE"
+        case "es": return "es_ES"
+        case "it": return "it_IT"
+        case "pt": return "pt_BR"
+        case "ru": return "ru_RU"
+        default: return "en_US"
+        }
+    }
+
+    /// Legacy recognizers cached per language (old-iOS fallback path).
+    private var legacyRecognizers: [String: SFSpeechRecognizer] = [:]
+    /// Prepared iOS 26 analyzer sessions cached per language, built by
+    /// prewarm() before playback so start() skips locale lookup, asset
+    /// checks and prepareToAnalyze on the hot path. Stored as Any
+    /// because the wrapper type is iOS 26-only.
+    private var preparedAnalyzers: [String: Any] = [:]
+    private var prewarmingLangs: Set<String> = []
+    /// Code 16 (recognizer limit) backoff: after a prewarm/prepare
+    /// hits the limit, do not claim another slot for a while --
+    /// repeated immediate retries kept the limit saturated and
+    /// subtitles never recovered (log 2026-12-21 14:32).
+    private var recognizerBackoffUntil = Date.distantPast
+    /// When the last analyzer was stopped; a fresh one started
+    /// immediately can hit SFSpeechErrorDomain 16 (maximum
+    /// recognizers) while the old cancel is still in flight.
+    private var lastAnalyzerStopAt = Date.distantPast
+    /// Discard prepared analyzers WITH cancel: dropping them from
+    /// the dictionary alone leaked recognizer slots until every
+    /// start failed with code 16 and subtitles died (v6.2 log).
+    private func discardPreparedAnalyzers(except keep: String? = nil) {
+        for (lang, value) in preparedAnalyzers where lang != keep {
+            preparedAnalyzers.removeValue(forKey: lang)
+            if #available(iOS 26, *), let prepared = value as? PreparedAnalyzer {
+                Task { await prepared.analyzer.cancelAndFinishNow() }
+            }
+        }
+    }
+
+    /// Pre-warm recognition for a language (model load + analyzer
+    /// prepare) so enabling translation / swiping to the next video
+    /// starts without cold delay. Safe to call repeatedly.
+    func warmUp(lang: String? = nil) {
+        if AISubtitleEngine.current == .whisper { WhisperRecognizer.prewarm(); return }
+        let target = lang ?? sourceLang
+        // Already running this language: prewarming another
+        // analyzer for it only burns a recognizer slot (running +
+        // same-lang prepared + next-lang prepared hit the system
+        // maximum and killed subtitles, v6.2 log code 16).
+        // Any prewarm while running burns a second recognizer
+        // slot (running + prepared + still-cancelling = code 16).
+        if enabled { return }
+        if Date() < recognizerBackoffUntil {
+            AppLog.write("subtitle", "prewarm skipped code16 backoff lang=\(target)")
+            return
+        }
+        if legacyRecognizers[target] == nil {
+            let rec = SFSpeechRecognizer(locale: Locale(identifier: Self.localeId(for: target)))
+            _ = rec?.supportsOnDeviceRecognition
+            legacyRecognizers[target] = rec
+            if target == sourceLang { recognizer = rec }
+        }
+        if #available(iOS 26, *), SpeechTranscriber.isAvailable {
+            prewarmAnalyzer(lang: target)
+        }
+    }
+
+    @available(iOS 26, *)
+    private func prewarmAnalyzer(lang: String) {
+        if let existing = preparedAnalyzers[lang] as? PreparedAnalyzer,
+           Date().timeIntervalSince(existing.createdAt) > 60 {
+            preparedAnalyzers.removeValue(forKey: lang)
+            Task { await existing.analyzer.cancelAndFinishNow() }
+        }
+        // Keep at most one prepared analyzer (the next video's);
+        // each one holds a recognizer slot.
+        discardPreparedAnalyzers(except: lang)
+        guard preparedAnalyzers[lang] == nil, !prewarmingLangs.contains(lang) else { return }
+        prewarmingLangs.insert(lang)
+        Task { [weak self] in
+            defer { Task { @MainActor in self?.prewarmingLangs.remove(lang) } }
+            guard let locale = await SpeechTranscriber.supportedLocale(
+                equivalentTo: Locale(identifier: Self.localeId(for: lang))) else { return }
+            // Reserve off the hot path so the model is not evicted;
+            // never block subtitle startup on it.
+            _ = try? await AssetInventory.reserve(locale: locale)
+            let transcriber = SpeechTranscriber(
+                locale: locale, transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
+            let analyzer = SpeechAnalyzer(modules: [transcriber])
+            let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+            if let format {
+                do { try await analyzer.prepareToAnalyze(in: format) }
+                catch {
+                    // e.g. code 16 recognizer limit: never cache a
+                    // broken prepared analyzer for start() to trip on.
+                    let ns = error as NSError
+                    AppLog.write("subtitle", "prewarm prepare error domain=\(ns.domain) code=\(ns.code) lang=\(lang)")
+                    if ns.code == 16 {
+                        await MainActor.run {
+                            self?.recognizerBackoffUntil = Date().addingTimeInterval(10)
+                            self?.discardPreparedAnalyzers()
+                        }
+                    }
+                    await analyzer.cancelAndFinishNow()
+                    return
+                }
+            }
+            await MainActor.run {
+                guard let self else {
+                    Task { await analyzer.cancelAndFinishNow() }
+                    return
+                }
+                if self.preparedAnalyzers[lang] == nil, !self.enabled {
+                    self.preparedAnalyzers[lang] = PreparedAnalyzer(
+                        locale: locale, transcriber: transcriber,
+                        analyzer: analyzer, format: format)
+                } else {
+                    // Duplicate / playback already running: cancel
+                    // instead of leaking the recognizer slot.
+                    Task { await analyzer.cancelAndFinishNow() }
+                }
+            }
+        }
+    }
+
+    private var clearTask: Task<Void, Never>?
+    private var analyzerStop: (() -> Void)?
+    private var tapStorage: TapBox?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var recognizer: SFSpeechRecognizer?
+    private var whisperRecognizer: WhisperRecognizer?
+
+    /// Single-recognizer clean (user 2026-12-21): cancel the
+    /// active task, end its audio request, release the old
+    /// analyzer stream and drop buffered tap audio, so exactly
+    /// one recognizer ever holds a system slot. Prepared
+    /// analyzers for other languages are discarded (cancelled);
+    /// a same-language prepared analyzer may be reused.
+    func cleanRecognizer(reason: String, keepPreparedLang: String? = nil) {
+        AppLog.write("subtitle", "clean recognizer reason=\(reason) lang=\(sourceLang) keepPrepared=\(keepPreparedLang ?? "none")")
+        recognitionTask?.cancel(); recognitionTask = nil
+        recognitionRequest?.endAudio(); recognitionRequest = nil
+        if analyzerStop != nil { lastAnalyzerStopAt = Date() }
+        analyzerStop?(); analyzerStop = nil
+        tapStorage?.clearPending(); tapStorage = nil
+        lastPlayer?.currentItem?.audioMix = nil
+        discardPreparedAnalyzers(except: keepPreparedLang)
+        // Legacy recognizer objects are reused (single instance
+        // per language) but never with a live task attached.
+        recognizer = keepPreparedLang.flatMap { legacyRecognizers[$0] }
+    }
+
+    /// Full pipeline reset on exiting playback / switching
+    /// language: nothing recognizer-shaped survives into the
+    /// next video or language (prepared analyzers included).
+    func resetPipeline(reason: String) {
+        AppLog.write("subtitle", "reset pipeline reason=\(reason) lang=\(sourceLang)")
+        stop()
+        cleanRecognizer(reason: reason)
+        legacyRecognizers.removeAll()
+        recognizer = nil
+        lastPlayer = nil
+        autoRecoverCount = 0
+        consecutiveAutoRecovers = 0
+        lastAutoRecoverAt = .distantPast
+    }
+
+    func start(player: AVPlayer, autoRecoverRestart: Bool = false) {
+        guard !enabled else { return }
+        generation += 1
+        if !autoRecoverRestart { autoRecoverCount = 0; consecutiveAutoRecovers = 0; lastAutoRecoverAt = .distantPast; autoRetried = false }
+        startedAt = Date()
+        lastResultAt = .distantPast
+        lastEnergyAt = .distantPast
+        audioEnergyDetected = false
+        lastPlayer = player
+        audioReceived = false
+        speechDetected = false
+        startupStage = "启动端侧识别…"
+        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) model=\(WhisperModel.selected.rawValue) realtimeModel=\(WhisperRecognizer.realtimeModel.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
+        clearSubtitles()
+        // Single recognizer: any remnant from a previous session
+        // (stream not yet cancelled) is cleaned before claiming
+        // a new slot, instead of stacking recognizers to code 16.
+        if analyzerStop != nil || recognitionTask != nil {
+            cleanRecognizer(reason: "start-remnant", keepPreparedLang: sourceLang)
+        }
+        isReady = false
+        enabled = true
+        beginStartupWait()
+        armStallWatchdog()
+        status = "正在启动本地语音翻译…"
+        // Capture generation + language: a swipe/language change while
+        // authorization is pending must not start the old session.
+        let gen = generation
+        let lang = sourceLang
+        // Fast path: already authorized (the common case) starts
+        // synchronously so the audio tap attaches before playback;
+        // only a first-run prompt goes through requestAuthorization.
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            begin(player: player)
+        case .denied, .restricted:
+            status = "未授权语音识别"; startupStage = status; enabled = false; isReady = false
+            isStarting = false; startupTimeoutTask?.cancel()
+        default:
+            SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+                Task { @MainActor in
+                    guard let self, self.enabled, self.generation == gen,
+                          self.sourceLang == lang else { return }
+                    guard auth == .authorized else {
+                        self.status = "未授权语音识别"; self.startupStage = self.status; self.enabled = false; self.isReady = false
+                        self.isStarting = false; self.startupTimeoutTask?.cancel()
+                        return
+                    }
+                    self.begin(player: player)
+                }
+            }
+        }
+    }
+    func stop() {
+        generation += 1
+        deferredRecoverTask?.cancel(); deferredRecoverTask = nil
+        stallWatchdogTask?.cancel(); stallWatchdogTask = nil
+        pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
+        startupTimeoutTask?.cancel(); startupTimeoutTask = nil
+        hintHideTask?.cancel(); hintHideTask = nil
+        isStarting = false; startupTimedOut = false; isReady = false
+        clearTask?.cancel(); clearTask = nil
+        if analyzerStop != nil { lastAnalyzerStopAt = Date() }
+        analyzerStop?(); analyzerStop = nil
+        whisperRecognizer?.stop(); whisperRecognizer = nil
+        clearSubtitles()
+        enabled = false
+        recognitionTask?.cancel(); recognitionTask = nil
+        recognitionRequest?.endAudio(); recognitionRequest = nil
+        tapStorage?.clearPending(); tapStorage = nil
+        // Remove the tap from the item: leaving a dead audioMix
+        // attached after pregeneration/stop meant the next start
+        // raced a stale tap on the same item.
+        lastPlayer?.currentItem?.audioMix = nil
+        status = ""
+    }
+    private func begin(player: AVPlayer) {
+        // Apple streaming only (v4.5 baseline). Whisper segment
+        // model is pre-generation only; sherpa-onnx integration
+        // was removed at the user's direction.
+        if #available(iOS 26, *), SpeechTranscriber.isAvailable {
+            beginAnalyzer(player: player)
+            return
+        }
+        beginLegacy(player: player)
+    }
+
+    /// Whisper engine: tap PCM -> VAD segments -> whisper.cpp ->
+    /// sentence text into the same updateOriginal/translation flow.
+    /// Seek/swipe restarts via the normal stop/start cycle.
+    private func beginWhisper(player: AVPlayer) {
+        let gen = generation
+        let lang = sourceLang
+        guard WhisperModelManager.isDownloaded else {
+            status = "Whisper 模型未下载，请到设置 › AI 字幕下载"; startupStage = status
+            enabled = false; isReady = false; isStarting = false
+            startupTimeoutTask?.cancel()
+            return
+        }
+        guard let item = player.currentItem else {
+            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+        }
+        let box = TapBox(); box.buffering = true; tapStorage = box
+        box.onSpeechEnergy = { [weak self] in
+            Task { @MainActor in self?.noteAudioEnergy() }
+        }
+        box.onFirstBuffer = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
+                self.audioReceived = true
+                if self.original.isEmpty && !self.speechDetected {
+                    if self.isReady { self.noteReadyWaitingForSpeech() }
+                    else { self.startupStage = "已收到音频，识别启动中…" }
+                }
+            }
+        }
+        guard attachTap(item: item, box: box) else {
+            status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        }
+        let recognizer = WhisperRecognizer(lang: lang) { [weak self] text in
+            Task { @MainActor in
+                guard let self, self.enabled, self.generation == gen,
+                      self.sourceLang == lang else { return }
+                self.updateOriginal(raw: text, recognizerFinal: true)
+            }
+        }
+        whisperRecognizer = recognizer
+        box.setOnBuffer { buffer in recognizer.append(buffer) }
+        status = "Whisper 本地识别中"
+        // Ready once the model context is loaded (prewarmed usually).
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = WhisperRecognizer.loadShared() != nil
+            Task { @MainActor in
+                guard let self, self.enabled, self.generation == gen else { return }
+                if ok { self.isReady = true; self.status = ""; AppLog.write("subtitle", "whisper ready"); self.noteReadyWaitingForSpeech() }
+                else {
+                    self.status = "Whisper 模型加载失败"
+                    self.enabled = false; self.isStarting = false
+                }
+            }
+        }
+    }
+
+    /// Apple official on-device path (iOS 26+): SpeechAnalyzer +
+    /// SpeechTranscriber, assets via AssetInventory, volatile results
+    /// replace (never accumulate), final results are the latest utterance.
+    @available(iOS 26, *)
+    private func beginAnalyzer(player: AVPlayer, retriedTrackLoad: Bool = false) {
+        let gen = generation
+        let lang = sourceLang
+        guard let item = player.currentItem else {
+            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+        }
+        // Attach the tap first and buffer audio while the analyzer is
+        // prepared, so speech during startup is not lost.
+        let box = TapBox(); box.buffering = true; tapStorage = box
+        box.onSpeechEnergy = { [weak self] in
+            Task { @MainActor in self?.noteAudioEnergy() }
+        }
+        box.onFirstBuffer = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
+                self.audioReceived = true
+                if self.original.isEmpty && !self.speechDetected {
+                    if self.isReady { self.noteReadyWaitingForSpeech() }
+                    else { self.startupStage = "已收到音频，识别启动中…" }
+                }
+            }
+        }
+        guard attachTap(item: item, box: box) else {
+            // Audio track may simply not be loaded yet at player
+            // open (opening speech was lost this way): load tracks
+            // and retry once instead of giving up.
+            if !retriedTrackLoad {
+                AppLog.write("subtitle", "attach tap failed, loading tracks and retrying")
+                let gen0 = gen, lang0 = lang
+                Task { [weak self] in
+                    _ = try? await item.asset.loadTracks(withMediaType: .audio)
+                    await MainActor.run {
+                        guard let self, self.enabled, self.generation == gen0,
+                              self.sourceLang == lang0 else { return }
+                        self.beginAnalyzer(player: player, retriedTrackLoad: true)
+                    }
+                }
+                return
+            }
+            AppLog.write("subtitle", "attach tap failed after track load")
+            status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            // Let a just-stopped analyzer finish cancelling before
+            // claiming a new recognizer slot (seek restarts hit
+            // code 16 otherwise). Tap already buffers opening audio.
+            let sinceStop = Date().timeIntervalSince(self.lastAnalyzerStopAt)
+            if sinceStop < 0.6 {
+                try? await Task.sleep(nanoseconds: UInt64((0.6 - sinceStop) * 1_000_000_000))
+                guard self.enabled, self.generation == gen, self.sourceLang == lang else { return }
+            }
+            var transcriber: SpeechTranscriber
+            var analyzer: SpeechAnalyzer
+            var format: AVAudioFormat?
+            let prepared = self.preparedAnalyzers.removeValue(forKey: lang) as? PreparedAnalyzer
+            if let prepared, Date().timeIntervalSince(prepared.createdAt) <= 60 {
+                // Prewarmed before playback: no locale/asset/prepare
+                // work left on the hot path. Sessions older than
+                // 60s (e.g. prepared before a long pregeneration)
+                // are discarded: reusing them yielded analyzer
+                // ready + audio flowing but no results at all.
+                transcriber = prepared.transcriber
+                analyzer = prepared.analyzer
+                format = prepared.format
+            } else {
+                if prepared != nil {
+                    AppLog.write("subtitle", "prepared analyzer expired, building fresh lang=\(lang)")
+                    Task { await prepared!.analyzer.cancelAndFinishNow() }
+                }
+                guard let locale = await SpeechTranscriber.supportedLocale(
+                    equivalentTo: Locale(identifier: Self.localeId(for: lang))) else {
+                    await MainActor.run {
+                        self.status = "此设备不支持该语言端侧转录"
+                        self.enabled = false; self.isReady = false; self.isStarting = false
+                    }
+                    return
+                }
+                transcriber = SpeechTranscriber(
+                    locale: locale, transcriptionOptions: [],
+                    reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
+                // Fast path: model already installed -> skip reserve and
+                // installation-request checks entirely (prewarm handles
+                // reservation in the background).
+                let installed = await SpeechTranscriber.installedLocales
+                if !installed.contains(where: {
+                    $0.identifier(.bcp47) == locale.identifier(.bcp47)
+                }) {
+                    do {
+                        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                            try await request.downloadAndInstall()
+                        }
+                    } catch {
+                        let ns = error as NSError
+                        AppLog.write("subtitle", "asset install error domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+                    }
+                }
+                // Prepare with unlimited backoff retry (v7.2 log
+                // 10:41: code 16 twice -> enabled=false "识别器繁忙"
+                // and subtitles never came back). Code 16 means
+                // leaked/still-cancelling analyzers; slots free up
+                // as cancels land, so keep rebuilding fresh with
+                // growing delay instead of giving up. Tap buffers
+                // opening audio meanwhile.
+                var prepareAttempt = 0
+                while true {
+                    prepareAttempt += 1
+                    analyzer = SpeechAnalyzer(modules: [transcriber])
+                    format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+                    // NB: do not write `if let format` here: it
+                    // shadows the outer var with a let.
+                    guard let fmt = format else { break }
+                    do {
+                        try await analyzer.prepareToAnalyze(in: fmt)
+                        break
+                    } catch {
+                        let ns = error as NSError
+                        AppLog.write("subtitle", "prepareToAnalyze error domain=\(ns.domain) code=\(ns.code) attempt=\(prepareAttempt) \(error.localizedDescription)")
+                        await analyzer.cancelAndFinishNow()
+                        self.discardPreparedAnalyzers()
+                        // Code 16: exponential backoff (1.5/3/6/12s)
+                        // so cancelling recognizers actually free
+                        // their slots instead of being re-claimed
+                        // instantly in a retry loop.
+                        let delay = ns.code == 16
+                            ? min(1.5 * pow(2.0, Double(prepareAttempt - 1)), 12)
+                            : min(1.5 * Double(prepareAttempt), 8)
+                        if ns.code == 16 {
+                            self.recognizerBackoffUntil = Date().addingTimeInterval(delay)
+                            AppLog.write("subtitle", "code16 backoff attempt=\(prepareAttempt) delaySec=\(delay)")
+                        }
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard self.enabled, self.generation == gen, self.sourceLang == lang else { return }
+                        transcriber = SpeechTranscriber(
+                            locale: locale, transcriptionOptions: [],
+                            reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
+                    }
+                }
+            }
+            guard self.enabled, self.generation == gen, self.sourceLang == lang else {
+                // Superseded while preparing (swipe/seek/reopen):
+                // cancel or this analyzer leaks its recognizer
+                // slot and later starts die with code 16.
+                await analyzer.cancelAndFinishNow()
+                return
+            }
+            // Immutable bindings for the escaping closures below
+            // (capturing the vars above is a concurrency error).
+            let finalTranscriber = transcriber
+            let finalAnalyzer = analyzer
+            let finalFormat = format
+            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+            box.setOnBuffer { buffer in
+                if let finalFormat, let converted = convert(buffer, to: finalFormat) {
+                    continuation.yield(AnalyzerInput(buffer: converted))
+                } else {
+                    continuation.yield(AnalyzerInput(buffer: buffer))
+                }
+            }
+            let resultsTask = Task { [weak self] in
+                do {
+                    for try await result in finalTranscriber.results {
+                        guard let self, self.enabled, self.generation == gen else { break }
+                        // Volatile = provisional sentence, final =
+                        // completed sentence; punctuation/pause
+                        // segmentation happens in updateOriginal.
+                        self.updateOriginal(raw: String(result.text.characters),
+                                            recognizerFinal: result.isFinal)
+                    }
+                } catch {
+                    let ns = error as NSError
+                    AppLog.write("subtitle", "analyzer results error domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+                    await MainActor.run {
+                        guard let self, self.enabled, self.generation == gen else { return }
+                        self.autoRecover(reason: "analyzer-results-error")
+                    }
+                }
+            }
+            self.analyzerStop = {
+                continuation.finish()
+                resultsTask.cancel()
+                Task { await finalAnalyzer.cancelAndFinishNow() }
+            }
+            self.status = ""
+            AppLog.write("subtitle", "analyzer ready lang=\(lang)")
+            self.isReady = true
+            self.noteReadyWaitingForSpeech()
+            do {
+                try await finalAnalyzer.start(inputSequence: stream)
+                // Stream ended without error while still enabled.
+                // Do NOT restart immediately: log 2026-12-21 showed
+                // stream-ended -> restart -> stream-ended every
+                // ~10s, each restart stuttering playback, and the
+                // stream often ends right after ready while results
+                // still arrive. Give results a full 8s to prove the
+                // pipeline alive, and only recover if they really
+                // stopped (>10s) while speech energy is present
+                // (stall watchdog is the backstop for quiet scenes;
+                // autoRecover's exponential cooldown paces repeats).
+                if self.enabled, self.generation == gen {
+                    AppLog.write("subtitle", "analyzer stream ended while enabled, delayed check in 8s")
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        await MainActor.run {
+                            guard let self, self.enabled, self.generation == gen else { return }
+                            let sinceResult = Date().timeIntervalSince(max(self.lastResultAt, self.startedAt))
+                            let energyRecent = Date().timeIntervalSince(self.lastEnergyAt) < 6
+                            if sinceResult > 10 && energyRecent {
+                                self.autoRecover(reason: "analyzer-stream-ended-delayed")
+                            } else {
+                                AppLog.write("subtitle", "stream-ended check ok sinceResultSec=\(String(format: "%.1f", sinceResult)) energyRecent=\(energyRecent), no restart")
+                            }
+                        }
+                    }
+                }
+            } catch {
+                let ns = error as NSError
+                AppLog.write("subtitle", "analyzer start error domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+                if self.enabled, self.generation == gen {
+                    self.autoRecover(reason: "analyzer-start-error")
+                }
+            }
+        }
+    }
+
+    /// Fallback for older iOS / unsupported hardware only.
+    private func beginLegacy(player: AVPlayer) {
+        let localeId = Self.localeId(for: sourceLang)
+        let cached = legacyRecognizers[sourceLang]
+        guard let rec = cached ?? SFSpeechRecognizer(locale: Locale(identifier: localeId)),
+              rec.isAvailable else {
+            status = "此设备不支持该语言本地转录"; enabled = false; isReady = false; isStarting = false; return
+        }
+        recognizer = rec
+        guard let item = player.currentItem else {
+            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+        }
+        let box = TapBox(); box.buffering = true; tapStorage = box
+        box.onSpeechEnergy = { [weak self] in
+            Task { @MainActor in self?.noteAudioEnergy() }
+        }
+        box.onFirstBuffer = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
+                self.audioReceived = true
+                if self.original.isEmpty && !self.speechDetected {
+                    if self.isReady { self.noteReadyWaitingForSpeech() }
+                    else { self.startupStage = "已收到音频，识别启动中…" }
+                }
+            }
+        }
+        guard attachTap(item: item, box: box) else {
+            status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+        recognitionRequest = request
+        box.setOnBuffer { buffer in request.append(buffer) }
+        status = ""
+        let gen = generation
+        recognitionTask = rec.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self, self.generation == gen, self.enabled else { return }
+                if let result {
+                    // Rolling subtitles: only the latest utterance.
+                    // Take segments from the last ~3.5s of audio, then
+                    // keep only the final sentence chunk; never show
+                    // accumulated transcription history.
+                    let segments = result.bestTranscription.segments
+                    var text = result.bestTranscription.formattedString
+                    if let last = segments.last {
+                        let end = last.timestamp + last.duration
+                        let recent = segments.filter { $0.timestamp + $0.duration > end - 3.5 }
+                        if !recent.isEmpty {
+                            text = recent.map(\.substring).joined(separator: " ")
+                        }
+                    }
+                    // Partial = provisional, final/punctuation/
+                    // pause = completed sentence (updateOriginal).
+                    self.updateOriginal(raw: text, recognizerFinal: result.isFinal)
+                }
+                if let error, self.enabled {
+                    let ns = error as NSError
+                    AppLog.write("subtitle", "legacy recognition error domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+                    self.status = "转录结束：\(error.localizedDescription)"
+                    self.autoRecover(reason: "legacy-recognition-error")
+                }
+            }
+        }
+        isReady = true
+        noteReadyWaitingForSpeech()
+    }
+
+    private func attachTap(item: AVPlayerItem, box: TapBox) -> Bool {
+        // tracks may load async; use asset tracks (LAN mp4 usually ready)
+        guard let track = item.asset.tracks(withMediaType: .audio).first else { return false }
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passRetained(box).toOpaque(),
+            init: { _, clientInfo, storageOut in storageOut.pointee = clientInfo },
+            finalize: { tap in
+                Unmanaged<TapBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+            },
+            prepare: { tap, _, format in
+                Unmanaged<TapBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue().format = format.pointee
+            },
+            unprepare: nil,
+            process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, _ in
+                let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, nil, nil, numberFramesOut)
+                guard status == noErr else { return }
+                Unmanaged<TapBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                    .emit(bufferList: bufferListInOut, frames: numberFramesOut.pointee)
+            })
+        var tap: MTAudioProcessingTap?
+        let createStatus = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault, &callbacks,
+            kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        guard createStatus == noErr, let tap = tap else { return false }
+        let params = AVMutableAudioMixInputParameters(track: track)
+        params.audioTapProcessor = tap
+        let mix = AVMutableAudioMix(); mix.inputParameters = [params]
+        item.audioMix = mix
+        return true
+    }
+}
+
+/// iOS 26 analyzer session prepared ahead of playback by prewarm.
+@available(iOS 26, *)
+final class PreparedAnalyzer {
+    let createdAt = Date()
+    let locale: Locale
+    let transcriber: SpeechTranscriber
+    let analyzer: SpeechAnalyzer
+    let format: AVAudioFormat?
+    init(locale: Locale, transcriber: SpeechTranscriber,
+         analyzer: SpeechAnalyzer, format: AVAudioFormat?) {
+        self.locale = locale; self.transcriber = transcriber
+        self.analyzer = analyzer; self.format = format
+    }
+}
+
+final class TapBox {
+    var format: AudioStreamBasicDescription?
+    var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    var onFirstBuffer: (() -> Void)?
+    var onSpeechEnergy: (() -> Void)?
+    private var lastEnergyReport = Date.distantPast
+    private var sawBuffer = false
+    /// While true and no consumer is attached yet, keep up to
+    /// ~12s of opening audio so speech during analyzer startup
+    /// (locale/asset/prepare can take seconds on a cold start)
+    /// is replayed instead of lost — subtitles must cover the
+    /// video from the start, not from whenever the analyzer
+    /// happened to get ready. Flushed by setOnBuffer.
+    var buffering = false
+    private var pending: [AVAudioPCMBuffer] = []
+    private var pendingFrames = 0
+    private let pendingLock = NSLock()
+    /// Drop buffered opening audio + callbacks (pipeline clean:
+    /// stale buffers from the previous video/language must never
+    /// replay into a fresh recognizer).
+    func clearPending() {
+        pendingLock.lock()
+        pending = []; pendingFrames = 0; buffering = false
+        onBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
+        pendingLock.unlock()
+    }
+    func setOnBuffer(_ handler: @escaping (AVAudioPCMBuffer) -> Void) {
+        pendingLock.lock()
+        let queued = pending; pending = []; buffering = false
+        let frames = pendingFrames; pendingFrames = 0
+        onBuffer = handler
+        pendingLock.unlock()
+        if !queued.isEmpty {
+            let rate = queued.first?.format.sampleRate ?? 0
+            let secs = rate > 0 ? Double(frames) / rate : 0
+            AppLog.write("subtitle", "replaying buffered opening audio buffers=\(queued.count) seconds=\(String(format: "%.2f", secs))")
+        }
+        queued.forEach(handler)
+    }
+    func emit(bufferList: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
+        guard var format else { return }
+        guard let avFormat = AVAudioFormat(streamDescription: &format) else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: avFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        // Copy (tap buffers are reused)
+        let src = UnsafeMutableAudioBufferListPointer(bufferList)
+        let dst = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        for i in 0..<min(src.count, dst.count) {
+            if let s = src[i].mData, let d = dst[i].mData {
+                memcpy(d, s, min(Int(src[i].mDataByteSize), Int(dst[i].mDataByteSize)))
+            }
+        }
+        if !sawBuffer {
+            sawBuffer = true
+            onFirstBuffer?()
+        }
+        // Audible-energy check (peak, strided) throttled to ~1/s:
+        // lets the controller tell speech/music from silence when
+        // deciding whether no-result means a stuck pipeline.
+        if Date().timeIntervalSince(lastEnergyReport) > 1 {
+            var peak: Float = 0
+            if let channels = buffer.floatChannelData, buffer.frameLength > 0 {
+                let samples = channels[0]
+                var i = 0
+                while i < Int(buffer.frameLength) {
+                    peak = max(peak, abs(samples[i])); i += 32
+                }
+            } else if let channels = buffer.int16ChannelData, buffer.frameLength > 0 {
+                let samples = channels[0]
+                var i = 0
+                while i < Int(buffer.frameLength) {
+                    peak = max(peak, abs(Float(samples[i])) / 32768); i += 32
+                }
+            }
+            if peak > 0.015 {
+                lastEnergyReport = Date()
+                onSpeechEnergy?()
+            }
+        }
+        pendingLock.lock()
+        let handler = onBuffer
+        if handler == nil && buffering {
+            pending.append(buffer)
+            pendingFrames += Int(buffer.frameLength)
+            // Cap by audio duration (~12s), not buffer count:
+            // tap buffer sizes vary, a count cap silently held
+            // far less than intended and dropped the opening.
+            let cap = Int(buffer.format.sampleRate * 12)
+            while pendingFrames > cap, !pending.isEmpty {
+                pendingFrames -= Int(pending.removeFirst().frameLength)
+            }
+        }
+        pendingLock.unlock()
+        handler?(buffer)
+    }
+}
+
+func convert(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    if buffer.format == format { return buffer }
+    guard let converter = AVAudioConverter(from: buffer.format, to: format) else { return nil }
+    let ratio = format.sampleRate / buffer.format.sampleRate
+    let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+    var error: NSError?; var fed = false
+    converter.convert(to: out, error: &error) { _, status in
+        if fed { status.pointee = .noDataNow; return nil }
+        fed = true; status.pointee = .haveData; return buffer
+    }
+    return error == nil && out.frameLength > 0 ? out : nil
+}
+
+/// 小窗播放 (PiP): retains the player layer's view + controller so
+/// the floating window survives leaving the app. Auto-PiP from
+/// inline is enabled, so swiping home / switching apps floats the
+/// video; the top-bar button toggles it manually. Explicit close
+/// (✕) stops PiP first — closing means ending playback.
+@MainActor
+final class PiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+    static let shared = PiPManager()
+    @Published var isActive = false
+    private var controller: AVPictureInPictureController?
+    private weak var playerView: PlayerUIView?
+    var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+    /// Attach to the on-screen player view (called when it appears).
+    func attach(view: PlayerUIView) {
+        if playerView === view, controller != nil { return }
+        playerView = view
+        guard isSupported, let layer = view.layer as? AVPlayerLayer else { return }
+        if controller?.playerLayer !== layer {
+            controller = AVPictureInPictureController(playerLayer: layer)
+            controller?.delegate = self
+        }
+        controller?.canStartPictureInPictureAutomaticallyFromInline = UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
+    }
+    func toggle() {
+        guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
+            AppLog.write("player", "pip toggle ignored: video PiP disabled in settings"); return
+        }
+        guard let controller else {
+            AppLog.write("player", "pip toggle ignored: no controller supported=\(isSupported)")
+            return
+        }
+        if controller.isPictureInPictureActive {
+            controller.stopPictureInPicture()
+        } else {
+            // PiP needs the playback audio session category.
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            controller.startPictureInPicture()
+        }
+        AppLog.write("player", "pip toggle active=\(controller.isPictureInPictureActive)")
+    }
+    func stopIfActive() {
+        if controller?.isPictureInPictureActive == true {
+            controller?.stopPictureInPicture()
+        }
+    }
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = true
+            AppLog.write("player", "pip will start")
+        }
+    }
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = false
+            AppLog.write("player", "pip did stop")
+        }
+    }
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error) {
+        let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
+        Task { @MainActor in
+            self.isActive = false
+            AppLog.write("player", "pip failed to start \(desc)")
+        }
+    }
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        // The player cover is still presented underneath (PiP was
+        // started from it / auto-started on leaving the app), so
+        // the interface is already restored.
+        completionHandler(true)
+    }
+}
+
+
+/// 字幕生成小窗：加高 PiP（user 2026-12-21 追加：更高、半个
+/// App 图标大小的图标 + 标题 + 百分比）。用
+/// AVSampleBufferDisplayLayer 喂 640x176 帧，系统按帧宽高比
+/// 定小窗高度。PiP 活跃 + 后台音频会话使 App 切到其他 App
+/// 时不被挂起，Whisper 生成继续跑。
+@MainActor
+final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
+    static let shared = PregenPiPManager()
+    private var layer: AVSampleBufferDisplayLayer?
+    private var hostView: UIView?
+    private var controller: AVPictureInPictureController?
+    private var timer: Timer?
+    private var percent = 0
+    private var title = ""
+    private var frameIndex: Int64 = 0
+    private var timebase: CMTimebase?
+    private var possibleObservation: NSKeyValueObservation?
+    private var pendingStart = false
+    private var startAttempts = 0
+    var isActive: Bool { controller?.isPictureInPictureActive == true }
+
+    func start(percent: Int, title: String = "", in window: UIWindow?) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        self.percent = percent
+        self.title = title
+        stopTimerOnly()
+        let display = AVSampleBufferDisplayLayer()
+        display.videoGravity = .resizeAspect
+        display.frame = CGRect(x: 0, y: 0, width: 320, height: 88)
+        let host = UIView(frame: display.frame)
+        host.backgroundColor = .black
+        host.layer.addSublayer(display)
+        // PiP content layer must be in the view hierarchy.
+        if let window {
+            host.frame = CGRect(x: 0, y: window.bounds.height - 88, width: 320, height: 88)
+            host.alpha = 1
+            window.addSubview(host)
+        }
+        // Sample-buffer PiP needs a running control timebase whose
+        // clock the frame PTS follow; without it the system never
+        // reports isPictureInPicturePossible and start fails silently
+        // (video PiP works because AVPlayer supplies all this).
+        var tb: CMTimebase?
+        CMTimebaseCreateWithSourceClock(allocator: nil,
+                                        sourceClock: CMClockGetHostTimeClock(),
+                                        timebaseOut: &tb)
+        if let tb {
+            CMTimebaseSetTime(tb, time: .zero)
+            CMTimebaseSetRate(tb, rate: 1)
+            display.controlTimebase = tb
+        }
+        timebase = tb
+        layer = display; hostView = host
+        // Only one PiP at a time: stop video PiP if it is floating.
+        PiPManager.shared.stopIfActive()
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: display, playbackDelegate: self)
+        controller = AVPictureInPictureController(contentSource: source)
+        controller?.delegate = self
+        controller?.requiresLinearPlayback = true
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        display.flush()
+        enqueueFrame()
+        // startPictureInPicture before isPictureInPicturePossible
+        // turns true is dropped by the system. Wait for possible
+        // (KVO) and also retry from the frame timer for ~10s.
+        pendingStart = true; startAttempts = 0
+        possibleObservation?.invalidate()
+        possibleObservation = controller?.observe(\.isPictureInPicturePossible,
+                                                  options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.tryStart() }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.enqueueFrame()
+                self.tryStart()
+            }
+        }
+        AppLog.write("pregen", "pregen pip start percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false)")
+    }
+    func update(percent: Int) { self.percent = percent; if isActive { enqueueFrame() } }
+    private func tryStart() {
+        guard pendingStart, let controller, !controller.isPictureInPictureActive else { return }
+        guard controller.isPictureInPicturePossible else {
+            startAttempts += 1
+            if startAttempts == 20 {
+                pendingStart = false
+                AppLog.write("pregen", "pregen pip failed: never possible layerStatus=\(layer?.status.rawValue ?? -1) layerError=\(String(describing: layer?.error))")
+            }
+            return
+        }
+        pendingStart = false
+        controller.startPictureInPicture()
+        AppLog.write("pregen", "pregen pip startPictureInPicture called attempts=\(startAttempts)")
+    }
+    func stop() {
+        stopTimerOnly()
+        pendingStart = false
+        possibleObservation?.invalidate(); possibleObservation = nil
+        if isActive { controller?.stopPictureInPicture() }
+        controller = nil; layer = nil; timebase = nil
+        hostView?.removeFromSuperview(); hostView = nil
+    }
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in AppLog.write("pregen", "pregen pip will start") }
+    }
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in AppLog.write("pregen", "pregen pip did stop") }
+    }
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error) {
+        let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
+        Task { @MainActor in AppLog.write("pregen", "pregen pip failed to start \(desc)") }
+    }
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
+    }
+    private func stopTimerOnly() { timer?.invalidate(); timer = nil }
+
+    private static func appIconImage() -> UIImage? {
+        if let img = UIImage(named: "AppIcon") { return img }
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let last = files.last,
+           let img = UIImage(named: last) { return img }
+        return nil
+    }
+
+    private func enqueueFrame() {
+        guard let layer else { return }
+        let w = 640, h = 176
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
+                                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let buffer = pb else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: w, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
+        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        // CGContext origin is bottom-left; UIKit drawing is top-left.
+        // Flip vertically or the PiP frame renders upside down.
+        ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
+        // Taller generation PiP: app icon at about half the frame
+        // height on the left, title + percentage on the right,
+        // progress line along the bottom.
+        UIGraphicsPushContext(ctx)
+        let iconSide: CGFloat = 88 // half of the 176 frame height
+        let iconRect = CGRect(x: 28, y: (CGFloat(h) - iconSide) / 2,
+                              width: iconSide, height: iconSide)
+        if let icon = Self.appIconImage() {
+            let clip = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
+            ctx.saveGState(); clip.addClip()
+            icon.draw(in: iconRect)
+            ctx.restoreGState()
+        } else {
+            // Fallback: white rounded square with a black Y, like
+            // the app icon, if the asset cannot be loaded.
+            let bg = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
+            UIColor.white.setFill(); bg.fill()
+            let y = "Y" as NSString
+            let yFont = UIFont.systemFont(ofSize: 58, weight: .bold)
+            let ySize = y.size(withAttributes: [.font: yFont])
+            y.draw(at: CGPoint(x: iconRect.midX - ySize.width / 2,
+                               y: iconRect.midY - ySize.height / 2),
+                   withAttributes: [.font: yFont, .foregroundColor: UIColor.black])
+        }
+        let textX = iconRect.maxX + 24
+        let textW = CGFloat(w) - textX - 24
+        let titleText = (title.isEmpty ? "生成字幕" : title) as NSString
+        let titleStyle = NSMutableParagraphStyle()
+        titleStyle.lineBreakMode = .byTruncatingTail
+        titleText.draw(in: CGRect(x: textX, y: 34, width: textW, height: 44),
+                       withAttributes: [.font: UIFont.systemFont(ofSize: 32, weight: .semibold),
+                                        .foregroundColor: UIColor.white,
+                                        .paragraphStyle: titleStyle])
+        let pctText = "\(percent)%" as NSString
+        pctText.draw(at: CGPoint(x: textX, y: 88),
+                     withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 34, weight: .semibold),
+                                      .foregroundColor: UIColor.systemYellow])
+        UIGraphicsPopContext()
+        ctx.setFillColor(UIColor.systemYellow.cgColor)
+        ctx.fill(CGRect(x: 0, y: CGFloat(h) - 6, width: CGFloat(w) * CGFloat(percent) / 100, height: 6))
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                           imageBuffer: buffer, formatDescriptionOut: &format) == noErr,
+              let format else { return }
+        frameIndex += 1
+        let pts = timebase.map { CMTimebaseGetTime($0) } ?? CMTime(value: frameIndex, timescale: 2)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 2),
+                                        presentationTimeStamp: pts,
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                                                       formatDescription: format, sampleTiming: &timing,
+                                                       sampleBufferOut: &sample) == noErr,
+              let sample else { return }
+        CMSetAttachment(sample, key: kCMSampleAttachmentKey_DisplayImmediately,
+                        value: kCFBooleanTrue, attachmentMode: kCMAttachmentMode_ShouldNotPropagate)
+        if layer.status == .failed { layer.flush() }
+        layer.enqueue(sample)
+    }
+    // AVPictureInPictureSampleBufferPlaybackDelegate
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {}
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .zero, duration: CMTime(value: 3600, timescale: 1))
+    }
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { false }
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
+                                                didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
+                                                skipByInterval skipInterval: CMTime,
+                                                completion completionHandler: @escaping () -> Void) { completionHandler() }
+}
+
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerUIView {
+        let v = PlayerUIView(); v.player = player
+        Task { @MainActor in PiPManager.shared.attach(view: v) }
+        return v
+    }
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        uiView.player = player
+        Task { @MainActor in PiPManager.shared.attach(view: uiView) }
+    }
+}
+final class PlayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var player: AVPlayer? {
+        get { (layer as? AVPlayerLayer)?.player }
+        set { (layer as? AVPlayerLayer)?.player = newValue; (layer as? AVPlayerLayer)?.videoGravity = .resizeAspect }
+    }
+}
+struct AirPlayButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = .systemBlue; return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+struct LivePlayerView: View {
+    let url: URL
+    var playlist: [PlaylistItem] = []
+    var bridge: WebBridge? = nil
+    @State private var index = 0
+    @State private var showReport = false
+    @State private var showEpisodes = false
+    @State private var reportIssue = "无法播放"
+    @State private var reportNote = ""
+    @State private var reportStatus = ""
+    @State private var showControls = true
+    @State private var vlcFallbackToAV = false
+    @State private var playbackError = ""
+    @State private var lastItemStatusLog = "" 
+    @State private var isPlaying = true
+    @State private var current: Double = 0
+    @State private var duration: Double = 0
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var wasPlayingBeforeScrub = false
+    @State private var wasSubtitleEnabledBeforeScrub = false
+    @State private var seekGeneration = 0
+    @State private var lastPreviewSeek = Date.distantPast
+    @State private var speed: Float = 1
+    @State private var resolution = ""
+    @State private var rating = 0
+    // Default translation ON, language follows video region
+    // (west = English, asia = Japanese). Manual off lasts for this
+    // player session; manual language lasts until the next swipe.
+    @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
+    @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
+    /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
+    /// opening/switching/scrubbing holds playback until the first
+    /// translated subtitle is displayed — no timeout; only that
+    /// subtitle or manual play starts playback.
+    /// Translation target script: zh-Hans / zh-Hant, chosen in the
+    /// player 字幕 menu or 设置 › AI 字幕管理, persisted. Recognition
+    /// language (auto EN/JA by region) is unaffected.
+    @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
+    /// 显示源语言字幕 (default on): off shows only translated Chinese.
+    @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
+    /// 预生成字幕 is manual only: generated solely when the user
+    /// taps 生成字幕. Normal playback always uses Apple streaming
+    /// realtime subtitles; nothing auto-generates on open.
+    @State private var pregenCues: [PregenCue] = []
+    @State private var pregenGenerating = false
+    @State private var pregenProgress: Double = 0
+    @State private var pregenPhase = ""
+    @State private var pregenHoldPlayback = false
+    @State private var pregenGeneration = 0
+    @State private var pregenTask: Task<Void, Never>?
+    @State private var pregenTranslateCues: [PregenCue] = []
+    @State private var pregenTranslateGen = -1
+    @State private var pregenTrackModel = ""
+    /// Bumped when a generated/local track lands so the overlay
+    /// re-evaluates immediately, without waiting for a scrub.
+    @State private var pregenTrackRevision = 0
+    /// VLC-only formats (WMV/TS/...): AVPlayer has no audio to
+    /// tap, so subtitles come from background pregeneration
+    /// (VLC extracts the audio, Whisper transcribes) while VLC
+    /// keeps playing. Attempted once per video+language per
+    /// session so a failure/cancel cannot restart-loop; the
+    /// manual 生成字幕 button always remains available.
+    @State private var vlcAutoPregenAttempted: Set<String> = []
+    @State private var showDeleteSubtitleConfirm = false
+    @State private var waitingForSubtitles = false
+    @State private var waitGeneration = 0
+    /// Seek -> first translated subtitle recovery timing.
+    @State private var seekSubtitleStartAt: Date? = nil
+    @State private var seekSubtitleTarget: Double = 0
+    @State private var waitHint = ""
+    @State private var translationReadyLangs: Set<String> = []
+    @State private var manualOff = false
+    @State private var manualLang: String? = nil   // nil = 自动辨识
+    @State private var showSubtitleMenu = false
+    @State private var showMoreMenu = false
+    @State private var showTargetOptions = false
+    @State private var translateGeneration = 0
+    @Environment(\.dismiss) var dismiss
+    @StateObject private var controller = LiveTranslateController()
+    @StateObject private var vlcEngine = VLCEngine()
+    @State private var player: AVPlayer?
+    @State private var timeObserver: Any?
+    #if canImport(Translation)
+    @State private var translationConfig: TranslationSession.Configuration?
+    #endif
+    @State private var lastSent = ""
+    /// Exact text/revision/finality handed to the translation
+    /// session; the task translates this (not whatever `original`
+    /// has since become) and stale results are discarded.
+    @State private var pendingTranslationText = ""
+    @State private var pendingTranslationRevision = -1
+    @State private var pendingTranslationFinal = false
+    @State private var modelStatuses: [String: AIModelStatus] = [:]
+    @State private var downloadingLangs: Set<String> = []
+    @State private var prepareTranslationLang: String? = nil
+    @State private var translateDebounce: Task<Void, Never>?
+    @State private var translateSeq = 0
+    /// Translation scheduling only (Apple recognition pipeline is
+    /// the v4.5 baseline, unchanged): repeated phrases hit this
+    /// cache instead of re-running the session; provisional sends
+    /// are throttled harder so complete sentences get priority.
+    @State private var translationCache: [String: String] = [:]
+    @State private var lastProvisionalSentText = ""
+    @State private var lastProvisionalSentAt = Date.distantPast
+    @State private var provisionalScheduled = false
+    @State private var pendingTranslationSentAt = Date.distantPast
+    /// Language the current translationConfig/session was built for;
+    /// same-language swipes reuse the warm session instead of
+    /// recreating it (a cold session delays the first translation).
+    @State private var translationLang: String? = nil
+    /// Languages whose translation session was already prewarmed.
+    @State private var warmedTranslationLangs: Set<String> = []
+    @State private var warmTranslationLang: String? = nil
+
+    private var items: [PlaylistItem] {
+        playlist.isEmpty ? [PlaylistItem(url: url, title: url.lastPathComponent)] : playlist
+    }
+    private var item: PlaylistItem { items[min(max(index, 0), items.count - 1)] }
+    private func fmt(_ s: Double) -> String {
+        guard s.isFinite, s >= 0 else { return "00:00" }
+        let t = Int(s); return t >= 3600 ? String(format: "%d:%02d:%02d", t/3600, (t%3600)/60, t%60)
+                                          : String(format: "%02d:%02d", t/60, t%60)
+    }
+
+    @AppStorage("playerEngine") private var playerEngine: String = "avplayer"
+    @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
+    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
+    @AppStorage("videoProtectionEnabled") private var videoProtectionEnabled: Bool = true
+    /// Formats AVPlayer cannot open at all (no tracks, tap attach
+    /// fails, clock never advances): VLC must play these alone,
+    /// whatever engine the user picked, or they simply don't play
+    /// (user 2026-12-21 .ts 完全无法播放).
+    private var avUnsupportedFormat: Bool {
+        ["ts", "m2ts", "mts", "mkv", "wmv", "avi", "flv", "webm",
+         "rm", "rmvb", "mpg", "mpeg", "vob", "asf", "divx"]
+            .contains(item.url.pathExtension.lowercased())
+    }
+    private var useVLC: Bool {
+        // VLC/FFmpeg for web HTTP videos; SMB keeps AVPlayer (loader+tap).
+        !vlcFallbackToAV
+            && (playerEngine == "vlc" || avUnsupportedFormat) && item.smbServerID == nil
+            && (item.url.scheme == "http" || item.url.scheme == "https")
+    }
+    /// VLC alone: AVPlayer has no audio to tap, so no realtime
+    /// subtitles and no alignment holds; UI clock comes from VLC.
+    private var vlcOnly: Bool { useVLC && avUnsupportedFormat }
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { withAnimation { showControls.toggle() } }
+                .gesture(DragGesture(minimumDistance: 60).onEnded { v in
+                    if abs(v.translation.height) > abs(v.translation.width) {
+                        if v.translation.height < 0 { step(1) } else { step(-1) }
+                    }
+                })
+            if useVLC {
+                // VLC/FFmpeg picture+sound; AVPlayer muted in sync
+                // underneath feeding the v5.6 subtitle tap.
+                VLCDrawableView(engine: vlcEngine).ignoresSafeArea()
+                    .allowsHitTesting(false)
+            } else if let player {
+                PlayerLayerView(player: player).ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            // 字幕启动等待: small pill in the subtitle area from the
+            // moment subtitles are requested until the first line
+            // arrives; after the timeout it becomes a retry hint.
+            if (waitingForSubtitles || !waitHint.isEmpty)
+                || (controller.enabled && controller.original.isEmpty && controller.translated.isEmpty
+                    && (controller.isStarting || controller.startupTimedOut)) {
+                VStack {
+                    Spacer()
+                    Button {
+                        if waitingForSubtitles {
+                            AppLog.write("subtitle", "wait released: manual tap")
+                            finishSubtitleWait(hint: nil)
+                        }
+                        else { applyTranslation(force: true) }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if waitingForSubtitles {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text("字幕启动中…").font(.footnote)
+                            } else if !waitHint.isEmpty {
+                                Text(waitHint).font(.footnote)
+                            } else if controller.isStarting {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text(controller.startupStage.isEmpty ? "字幕启动中…" : controller.startupStage)
+                                    .font(.footnote)
+                            } else {
+                                Image(systemName: "arrow.clockwise").font(.footnote)
+                                Text(controller.startupStage.isEmpty
+                                     ? "字幕启动较慢，点此重试"
+                                     : controller.startupStage + "，点此重试")
+                                    .font(.footnote)
+                            }
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
+                    }
+                    .padding(.bottom, showControls ? 120 : 40)
+                }
+            }
+            // pre-generation progress (cancel / play-first)
+            if pregenGenerating {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Text(pregenPhase.isEmpty ? "生成字幕中" : pregenPhase)
+                            .font(.footnote.weight(.semibold))
+                        ProgressView(value: pregenProgress).frame(width: 220)
+                        Text("\(Int(pregenProgress * 100))%").font(.caption)
+                        // Generation pauses playback and shows
+                        // progress; only cancel (resumes playback).
+                        HStack(spacing: 18) {
+                            if pregenPiPEnabled {
+                                Button { enterPregenPiP() } label: {
+                                    Image(systemName: "pip.enter")
+                                        .font(.body.weight(.semibold))
+                                        .frame(width: 44, height: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("字幕生成小窗")
+                            }
+                            Button("取消") { cancelPregen(fallbackToLive: true) }
+                                .font(.footnote.weight(.semibold))
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(16)
+                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.bottom, showControls ? 150 : 70)
+                }
+                .onChange(of: pregenProgress) { _, p in
+                    PregenPiPManager.shared.update(percent: Int(p * 100))
+                }
+            }
+            // subtitle overlay (pre-generated cue wins over live)
+            if let cue = currentPregenCue {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 4) {
+                        if !cue.translated.isEmpty {
+                            Text(cue.translated).font(.title3.weight(.semibold)).foregroundColor(.white)
+                                .multilineTextAlignment(.center).lineLimit(2)
+                        }
+                        if showOriginalSubtitle && !cue.original.isEmpty && cue.original != cue.translated {
+                            Text(cue.original).font(.footnote).foregroundColor(.white.opacity(0.85))
+                                .multilineTextAlignment(.center).lineLimit(1)
+                        }
+                    }.padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16).padding(.bottom, showControls ? 120 : 40)
+                }
+            } else if controller.enabled && !controller.translated.isEmpty {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 4) {
+                        if !controller.translated.isEmpty {
+                            Text(controller.translated).font(.title3.weight(.semibold)).foregroundColor(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2).truncationMode(.head)
+                        }
+                        // Only actual translated subtitles are
+                        // shown; provisional original text is not
+                        // displayed while translation is in flight
+                        // (150ms throttle + provisional landing keep
+                        // that gap minimal).
+                        if showOriginalSubtitle && !controller.translated.isEmpty && !controller.original.isEmpty && controller.original != controller.translated {
+                            Text(controller.original).font(.footnote).foregroundColor(.white.opacity(0.85))
+                                .multilineTextAlignment(.center)
+                                .lineLimit(1).truncationMode(.head)
+                        }
+                    }.padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16).padding(.bottom, showControls ? 120 : 40)
+                }
+            }
+            if !playbackError.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(playbackError)
+                        .font(.footnote).foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(12)
+                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 24).padding(.bottom, 140)
+                }
+            }
+            if showControls {
+                VStack(spacing: 0) {
+                    // Top bar: X  title  resolution  rotate  AirPlay  ...
+                    HStack(spacing: 14) {
+                        Button { close() } label: {
+                            Image(systemName: "xmark").font(.title3.weight(.semibold))
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        Text(item.title).font(.body).lineLimit(1).truncationMode(.tail)
+                        if !resolution.isEmpty {
+                            Text(resolution).font(.caption.weight(.semibold))
+                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.white.opacity(0.6)))
+                        }
+                        Spacer()
+                        Button { rotate() } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        if videoPiPEnabled && PiPManager.shared.isSupported {
+                            // VLC mode: the AVPlayerLayer is not on
+                            // screen, so AVPlayer PiP has nothing to
+                            // float; VLCKit 4's own PiP controller
+                            // floats the VLC picture instead.
+                            Button {
+                                // While subtitles generate, the
+                                // top-bar PiP button also goes to
+                                // the generation PiP: pause the
+                                // video, no video PiP (user
+                                // 2026-12-21).
+                                if pregenGenerating { enterPregenPiP() }
+                                else if useVLC { vlcEngine.togglePiP() }
+                                else { PiPManager.shared.toggle() }
+                            } label: {
+                                Image(systemName: "pip.enter")
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("小窗播放")
+                        }
+                        AirPlayButton().frame(width: 28, height: 28)
+                        Button { showMoreMenu = true } label: {
+                            Image(systemName: "ellipsis").font(.title3)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("更多选项")
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.top, 8)
+                    Spacer()
+                    // Bottom: time / progress / controls
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text(fmt(current)).font(.footnote.monospacedDigit())
+                            Spacer()
+                            Text("-" + fmt(max(duration - current, 0))).font(.footnote.monospacedDigit())
+                        }
+                        Slider(value: Binding(
+                                   get: { scrubbing ? scrubValue : current },
+                                   set: { scrubValue = $0; previewSeek(to: $0) }),
+                               in: 0...max(duration, 1)) { editing in
+                            if editing { beginScrub() } else { endScrub() }
+                        }.tint(.white)
+                        HStack(spacing: 28) {
+                            Button { togglePlay() } label: {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title2)
+                            }
+                            Button { step(1) } label: {
+                                Image(systemName: "forward.end.fill").font(.title3)
+                            }.disabled(index >= items.count - 1).opacity(index >= items.count - 1 ? 0.35 : 1)
+                            Spacer()
+                            Button { showSubtitleMenu = true } label: {
+                                Text("字幕").foregroundColor(.white)
+                            }
+                            Button("选集") { showEpisodes = true }
+                            Menu {
+                                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { r in
+                                    Button(String(format: "%g×", r)) { speed = r; player?.rate = isPlaying ? r : 0; if useVLC { vlcEngine.setRate(r) } }
+                                }
+                            } label: { Text(String(format: "%g×", speed)) }
+                        }
+                        .foregroundColor(.white).font(.body)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.bottom, 10)
+                    .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+                }
+            }
+        }
+        .onAppear { start() }
+        .onDisappear { pregenGeneration += 1; pregenTask?.cancel(); pregenGenerating = false; waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
+        .onChange(of: controller.original) { text in
+            guard !text.isEmpty else { return }
+            if controller.originalIsFinal {
+                // Completed sentence: translate at once, replacing
+                // any provisional translation of the same sentence.
+                translateSeq += 1; translateDebounce?.cancel()
+                sendForTranslation(text, final: true)
+                return
+            }
+            // Provisional sentence: 150ms THROTTLE (v4.5 fast
+            // path restored). The v4.6 350ms debounce reset on
+            // every volatile update, so during continuous speech
+            // provisional translation was postponed until a pause
+            // — streaming felt slow again. Now: send at once if
+            // the last provisional went out >=150ms ago, otherwise
+            // schedule ONE send at the 150ms boundary carrying the
+            // latest text (never rescheduled by newer updates).
+            let sinceLast = Date().timeIntervalSince(lastProvisionalSentAt)
+            if sinceLast >= 0.15 {
+                lastProvisionalSentText = text
+                lastProvisionalSentAt = Date()
+                sendForTranslation(text, final: false)
+            } else if !provisionalScheduled {
+                provisionalScheduled = true
+                let wait = 0.15 - sinceLast
+                translateDebounce?.cancel()
+                translateDebounce = Task { [self] in
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        provisionalScheduled = false
+                        let latest = controller.original
+                        guard !latest.isEmpty, !controller.originalIsFinal,
+                              latest != lastProvisionalSentText else { return }
+                        lastProvisionalSentText = latest
+                        lastProvisionalSentAt = Date()
+                        sendForTranslation(latest, final: false)
+                    }
+                }
+            }
+        }
+        .onChange(of: controller.originalIsFinal) { isFinal in
+            // Pause-based 断句 finalised the sentence without the
+            // text changing: send the completed sentence now.
+            guard isFinal, !controller.original.isEmpty else { return }
+            translateSeq += 1; translateDebounce?.cancel()
+            sendForTranslation(controller.original, final: true)
+        }
+        .onChange(of: targetLanguage) { _ in
+            // New target script: drop the old session/readiness and
+            // re-translate the current sentence into the new target.
+            translationLang = nil
+            translationReadyLangs = []
+            warmedTranslationLangs = []
+            warmTranslationLang = nil
+            #if canImport(Translation)
+            translationConfig = nil
+            #endif
+            lastSent = ""; pendingTranslationText = ""
+            controller.translated = ""
+            if controller.enabled, !controller.original.isEmpty {
+                sendForTranslation(controller.original, final: controller.originalIsFinal)
+            }
+            if waitingForSubtitles { beginSubtitleWait() }
+            Task { await refreshModelStatuses() }
+        }
+        .onChange(of: controller.isReady) { _ in checkSubtitleReady() }
+        .onChange(of: controller.translated) { text in
+            if !text.isEmpty, let t0 = seekSubtitleStartAt {
+                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) source=live")
+                seekSubtitleStartAt = nil
+            }
+            checkSubtitleReady()
+        }
+        .onChange(of: controller.status) { status in
+            // Subtitle startup failed while holding playback: play
+            // anyway instead of hanging until the timeout. (Not
+            // keyed on enabled: restart toggles it false->true.)
+            if waitingForSubtitles && !controller.enabled && !status.isEmpty {
+                finishSubtitleWait(hint: nil)
+            }
+        }
+        .onChange(of: speed) { _ in
+            // Rate change resync: drop in-flight subtitle/translation.
+            translateSeq += 1; translateDebounce?.cancel()
+            controller.clearSubtitles(); lastSent = ""
+        }
+        .sheet(isPresented: $showMoreMenu) {
+            NavigationView {
+                List {
+                    Section("评分") {
+                        HStack(spacing: 18) {
+                            ForEach(1...5, id: \.self) { star in
+                                Button { setRating(star) } label: {
+                                    Image(systemName: star <= rating ? "star.fill" : "star")
+                                        .font(.title2)
+                                        .foregroundColor(star <= rating ? .yellow : .secondary)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(star) 星")
+                            }
+                        }
+                    }
+                    Section {
+                        if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
+                            || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
+                            Button("删除本机字幕", role: .destructive) {
+                                showMoreMenu = false
+                                deletePregenTrack()
+                            }
+                        }
+                        if item.rel != nil && videoProtectionEnabled {
+                            Button("保存 ed2k 链接（视频保护）") {
+                                showMoreMenu = false
+                                saveEd2k()
+                            }
+                        }
+                        Button("报告问题") {
+                            showMoreMenu = false
+                            showReport = true
+                        }
+                    }
+                }
+                .navigationTitle("更多选项")
+                .toolbar { Button("关闭") { showMoreMenu = false } }
+            }
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSubtitleMenu) {
+            subtitleMenu
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showEpisodes) {
+            NavigationView {
+                List(Array(items.enumerated()), id: \.offset) { i, it in
+                    Button {
+                        showEpisodes = false
+                        if i != index { rememberCurrent(); index = i; load(it) }
+                    } label: {
+                        HStack {
+                            Text("\(i + 1)").foregroundColor(.secondary).frame(width: 36, alignment: .leading)
+                            Text(it.title).lineLimit(2)
+                                .foregroundColor(i == index ? .accentColor : .primary)
+                            if i == index { Spacer(); Image(systemName: "play.fill") }
+                        }
+                    }
+                }
+                .navigationTitle("选集（\(items.count)）")
+                .toolbar { Button("关闭") { showEpisodes = false } }
+            }
+        }
+        .sheet(isPresented: $showReport) {
+            NavigationView {
+                Form {
+                    Section("文件") { Text(item.smbPath ?? item.url.lastPathComponent).font(.footnote) }
+                    Section("问题") {
+                        Picker("类型", selection: $reportIssue) {
+                            ForEach(["无法播放","卡顿","无声音","画面损坏","无法拖动","字幕/翻译问题","其他"], id: \.self) { Text($0) }
+                        }
+                        TextField("补充说明（可选）", text: $reportNote)
+                    }
+                    if !reportStatus.isEmpty { Section { Text(reportStatus).font(.footnote) } }
+                    Section { Button("提交给 Edison 修复") { submitReport() } }
+                }
+                .navigationTitle("报告播放问题")
+                .toolbar { Button("取消") { showReport = false } }
+            }
+        }
+        #if canImport(Translation)
+        .translationTask(translationConfig) { session in
+            // Pre-generated track: translate every cue sequentially
+            // with this session, then hand back to finishPregen.
+            let pregenWork = await MainActor.run {
+                (cues: pregenTranslateCues, gen: pregenTranslateGen)
+            }
+            if !pregenWork.cues.isEmpty {
+                try? await session.prepareTranslation()
+                var out = pregenWork.cues
+                for i in out.indices {
+                    let stillCurrent = await MainActor.run {
+                        pregenTranslateGen == pregenWork.gen && pregenGeneration == pregenWork.gen
+                    }
+                    guard stillCurrent else { return }
+                    if let response = try? await session.translate(out[i].original) {
+                        out[i].translated = response.targetText
+                    } else {
+                        out[i].translated = out[i].original
+                    }
+                    let done = i + 1
+                    await MainActor.run {
+                        guard pregenGeneration == pregenWork.gen else { return }
+                        pregenProgress = 0.85 + 0.15 * Double(done) / Double(out.count)
+                        pregenPhase = "翻译字幕中 \(done)/\(out.count)"
+                    }
+                }
+                await MainActor.run {
+                    guard pregenGeneration == pregenWork.gen else { return }
+                    pregenTranslateCues = []
+                    finishPregen(cues: out, gen: pregenWork.gen)
+                }
+                return
+            }
+            // Tapping a 未下载 language asks the system to download the
+            // translation model (prepareTranslation shows its prompt).
+            let prepareLang = await MainActor.run { prepareTranslationLang }
+            let warmLang = await MainActor.run { warmTranslationLang }
+            let holding = await MainActor.run { waitingForSubtitles }
+            if holding && warmLang == nil && prepareLang == nil {
+                // 字幕就绪再播放: readiness means the translation
+                // model is actually prepared, not just a session
+                // object existing (that was why the wait felt like
+                // it never happened). Only prepare when installed,
+                // so no download prompt pops uninvited; otherwise
+                // the wait holds until the first subtitle or the
+                // user manually starts playback (no timeout).
+                let langNow = await MainActor.run { translationLang }
+                if let langNow {
+                    let status = await LanguageAvailability().status(
+                        from: Locale.Language(identifier: AIModelStatus.translationSourceId(for: langNow)),
+                        to: Locale.Language(identifier: targetLanguage))
+                    if status == .installed {
+                        try? await session.prepareTranslation()
+                    }
+                }
+            }
+            if warmLang != nil {
+                // Prewarm only (model already installed, checked by
+                // prewarmTranslation): loads the session so the first
+                // subtitle translates without cold-start delay.
+                try? await session.prepareTranslation()
+                await MainActor.run {
+                    if let warmLang { warmedTranslationLangs.insert(warmLang) }
+                    warmTranslationLang = nil
+                }
+            }
+            if prepareLang != nil {
+                try? await session.prepareTranslation()
+                await MainActor.run {
+                    prepareTranslationLang = nil
+                    if let prepareLang { downloadingLangs.remove(prepareLang) }
+                }
+                await refreshModelStatuses()
+            }
+            // A live session for this language = translation ready
+            // (prepare/warm above already completed if requested).
+            await MainActor.run {
+                if let lang = translationLang {
+                    translationReadyLangs.insert(lang)
+                    warmedTranslationLangs.insert(lang)
+                }
+                checkSubtitleReady()
+            }
+            let (text, gen, revision, isFinal, sentAt) = await MainActor.run {
+                (pendingTranslationText, controller.generation,
+                 pendingTranslationRevision, pendingTranslationFinal,
+                 pendingTranslationSentAt)
+            }
+            guard !text.isEmpty else { return }
+            let translateStart = Date()
+            if let response = try? await session.translate(text) {
+                let sessionMs = Int(Date().timeIntervalSince(translateStart) * 1000)
+                let totalMs = Int(Date().timeIntervalSince(sentAt) * 1000)
+                AppLog.write("translate", "latencyMs=\(totalMs) sessionMs=\(sessionMs) chars=\(text.count) final=\(isFinal)")
+                await MainActor.run {
+                    // Cache by source lang + target + exact text
+                    // (bounded; repeated phrases are common).
+                    if translationCache.count > 300 { translationCache.removeAll() }
+                    translationCache["\(controller.sourceLang)|\(targetLanguage)|\(text)"] =
+                        LiveTranslateController.latestUtterance(response.targetText)
+                    // Discard stale results: swipe/seek/language
+                    // change (generation), newer provisional text
+                    // (revision/original moved on). A final-sentence
+                    // result only lands while that sentence is
+                    // still the one on screen — rolling, no pile-up.
+                    // Provisional: land even if the sentence has
+                    // since grown (current original has the sent
+                    // text as prefix) — a slightly behind
+                    // translation beats a blank overlay; the next
+                    // provisional/final replaces it. Final results
+                    // still require the exact sentence on screen.
+                    guard controller.generation == gen,
+                          isFinal ? controller.original == text
+                                  : (controller.original == text
+                                     || controller.original.hasPrefix(text))
+                    else { return }
+                    controller.translated = LiveTranslateController.latestUtterance(response.targetText)
+                }
+            }
+        }
+        #endif
+    }
+
+    private func sendForTranslation(_ text: String, final: Bool) {
+        // Final re-send of the same text is allowed: it replaces
+        // the provisional translation with the sentence translation.
+        let key = (final ? "F:" : "P:") + text
+        guard key != lastSent else { return }
+        lastSent = key
+        pendingTranslationSentAt = Date()
+        pendingTranslationText = text
+        pendingTranslationRevision = controller.sentenceRevision
+        pendingTranslationFinal = final
+        if !needsTranslation(controller.sourceLang) {
+            // Same script: show original (中文原声→简体 / 粤语→繁体).
+            controller.translated = text; return
+        }
+        // Repeated phrase: serve from cache, no session round-trip.
+        let cacheKey = "\(controller.sourceLang)|\(targetLanguage)|\(text)"
+        if let cached = translationCache[cacheKey] {
+            controller.translated = cached
+            AppLog.write("translate", "cache hit chars=\(text.count) final=\(final) latencyMs=0")
+            return
+        }
+        #if canImport(Translation)
+        if translationConfig == nil || translationLang != controller.sourceLang {
+            translationLang = controller.sourceLang
+            translationConfig = makeTranslationConfig(lang: controller.sourceLang)
+        } else { translationConfig?.invalidate() }
+        #endif
+    }
+
+    // MARK: AI 字幕 menu (matches system AI subtitles sheet)
+    private func langName(_ lang: String) -> String {
+        AISubtitleLanguage.name(for: lang)
+    }
+    /// Languages enabled in 设置 › AI 字幕 (canonical order).
+    private var enabledSubtitleLanguages: [String] {
+        var enabled = Set(aiSubtitleLanguages.split(separator: ",").map(String.init))
+        // Settings grid splits 中文 into 简体/繁体 cards; recognition
+        // language in the player is still zh.
+        if enabled.contains("zh-Hans") || enabled.contains("zh-Hant") { enabled.insert("zh") }
+        let ordered = AISubtitleLanguage.all.map(\.id).filter { enabled.contains($0) }
+        return ordered.isEmpty ? ["en", "ja", "ko", "zh"] : ordered
+    }
+    /// 自动辨识: west -> English, asia -> Japanese (actor/studio
+    /// classification already baked into item.region by the scrape).
+    private func autoLang(for it: PlaylistItem) -> String {
+        if it.region == "asia" { return "ja" }
+        if it.region == "west" { return "en" }
+        let path = it.url.path.removingPercentEncoding ?? it.url.path
+        if path.contains("/亚洲/") { return "ja" }
+        if path.contains("/欧美/") { return "en" }
+        if it.title.range(of: "[\u{3040}-\u{30ff}]", options: .regularExpression) != nil { return "ja" }
+        return "en"
+    }
+    private var effectiveLang: String { manualLang ?? autoLang(for: item) }
+    private var targetName: String { targetLanguage == "zh-Hant" ? "繁体中文" : "简体中文" }
+    /// No translation session needed when source script == target
+    /// (中文原声→简体, 粤语→繁体 show the original directly;
+    /// 中文原声→繁体 goes through zh-Hans→zh-Hant translation).
+    private func needsTranslation(_ lang: String) -> Bool {
+        AIModelStatus.translationSourceId(for: lang) != targetLanguage
+    }
+    #if canImport(Translation)
+    private func makeTranslationConfig(lang: String) -> TranslationSession.Configuration {
+        TranslationSession.Configuration(
+            source: Locale.Language(identifier: AIModelStatus.translationSourceId(for: lang)),
+            target: Locale.Language(identifier: targetLanguage))
+    }
+    #endif
+
+    private var subtitleMenu: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "sparkles").font(.title3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI 字幕").font(.title3.weight(.semibold))
+                        Text("\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
+                            .font(.subheadline).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button { showSubtitleMenu = false } label: {
+                        Image(systemName: "chevron.down").font(.body.weight(.semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 22).padding(.bottom, 16)
+                Divider().padding(.horizontal, 20)
+                Button {
+                    if controller.enabled || !pregenCues.isEmpty || pregenGenerating || !manualOff && defaultTranslateEnabled {
+                        manualOff = true
+                        translateGeneration += 1
+                        controller.stop()
+                        if pregenGenerating { cancelPregen(fallbackToLive: false) }
+                        if waitingForSubtitles { finishSubtitleWait(hint: nil) }
+                    } else {
+                        manualOff = false
+                        // Normal playback: Apple streaming realtime.
+                        // Pregeneration only via 生成字幕 button.
+                        if pregenCues.isEmpty {
+                            applyTranslation(force: true)
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: (controller.enabled || !manualOff && defaultTranslateEnabled)
+                              ? "stop.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 34))
+                        Text((controller.enabled || !manualOff && defaultTranslateEnabled)
+                             ? "关闭 AI 字幕" : "开启 AI 字幕")
+                            .font(.body.weight(.medium))
+                    }
+                    .foregroundColor((controller.enabled || !manualOff && defaultTranslateEnabled) ? .red : .accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                }
+                Divider().padding(.horizontal, 20)
+                Button { withAnimation { showTargetOptions.toggle() } } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "character.bubble").font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("将字幕翻译为").font(.body).foregroundColor(.primary)
+                            Text(targetName).font(.subheadline).foregroundColor(.orange)
+                        }
+                        Spacer()
+                        Image(systemName: showTargetOptions ? "chevron.down" : "chevron.right")
+                            .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 16)
+                }
+                if showTargetOptions {
+                    ForEach([("zh-Hans", "简体中文"), ("zh-Hant", "繁体中文")], id: \.0) { code, name in
+                        Button { targetLanguage = code } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "checkmark").frame(width: 24)
+                                    .opacity(targetLanguage == code ? 1 : 0)
+                                Text(name).font(.body).foregroundColor(.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+                Divider().padding(.horizontal, 20)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("预生成字幕").font(.body).foregroundColor(.primary)
+                        Text("点下方「生成字幕」才生成，不会自动生成；字幕只存本机")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 20).padding(.vertical, 14)
+                if !pregenTrackModel.isEmpty && !pregenCues.isEmpty {
+                    Text("已有预生成字幕：\(pregenTrackModel.capitalized) 模型 · \(pregenCues.count) 句（本机）")
+                        .font(.footnote).foregroundColor(.secondary)
+                        .padding(.horizontal, 20).padding(.bottom, 6)
+                }
+                if pregenGenerating {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(pregenPhase.isEmpty ? "生成字幕中…" : pregenPhase)
+                            .font(.footnote.weight(.semibold))
+                        ProgressView(value: pregenProgress)
+                        HStack {
+                            Text("\(Int(pregenProgress * 100))%").font(.caption)
+                            Spacer()
+                            Button("取消") { cancelPregen(fallbackToLive: true) }
+                                .font(.footnote.weight(.semibold))
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                } else {
+                    Button {
+                        showSubtitleMenu = false
+                        manualOff = false
+                        startPregen(hold: true, force: !pregenCues.isEmpty)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "captions.bubble").frame(width: 24)
+                            Text(pregenCues.isEmpty ? "生成字幕" : "重新生成字幕")
+                                .foregroundColor(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                }
+                if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
+                    || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
+                    Button(role: .destructive) {
+                        showDeleteSubtitleConfirm = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "trash").frame(width: 24)
+                            Text("删除本机字幕")
+                            Spacer()
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .confirmationDialog("删除这部视频的全部本机字幕？",
+                                        isPresented: $showDeleteSubtitleConfirm,
+                                        titleVisibility: .visible) {
+                        Button("删除本机字幕", role: .destructive) {
+                            showSubtitleMenu = false
+                            deletePregenTrack()
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("删除这部视频在本机保存的全部预生成字幕（所有语言/模型），不影响服务端。")
+                    }
+                }
+                Text("字幕只保存在本机，不上传服务端；重新生成会覆盖本机字幕。")
+                    .font(.footnote).foregroundColor(.secondary)
+                    .padding(.horizontal, 20).padding(.bottom, 10)
+                Divider().padding(.horizontal, 20)
+                Text("影片原声识别模型")
+                    .font(.subheadline).foregroundColor(.secondary)
+                    .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 6)
+                // Header, checkmark and this label all read the one
+                // resolved language (manual pick, else auto by region).
+                modelRow(title: "自动辨识",
+                         subtitle: "欧美英语 · 亚洲日语 · 当前\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）")",
+                         selected: manualLang == nil && !manualOff, statusLabel: nil) {
+                    manualLang = nil; manualOff = false
+                    pregenCues = []; pregenTrackModel = ""
+                    if !loadLocalPregenIfExists() { applyTranslation(force: true) }
+                }
+                ForEach(enabledSubtitleLanguages, id: \.self) { lang in
+                    // Checkmark always sits on the language actually in
+                    // use: the resolved auto language, or the manual pick.
+                    modelRow(title: langName(lang), subtitle: nil,
+                             selected: effectiveLang == lang && !manualOff,
+                             autoBadge: manualLang == nil && effectiveLang == lang,
+                             statusLabel: statusLabel(for: lang)) {
+                        manualLang = lang; manualOff = false
+                        // 未下载: tapping triggers the system download
+                        // (speech asset + translation prepare prompt),
+                        // then translation starts for this language.
+                        if let status = modelStatuses[lang], !status.isReady,
+                           !status.isUnsupported {
+                            downloadModels(lang)
+                        }
+                        pregenCues = []; pregenTrackModel = ""
+                        if !loadLocalPregenIfExists() { applyTranslation(force: true) }
+                    }
+                }
+                Spacer(minLength: 24)
+            }
+        }
+        .task { await refreshModelStatuses() }
+    }
+
+    private func modelRow(title: String, subtitle: String?, selected: Bool,
+                          autoBadge: Bool = false,
+                          statusLabel: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 24)
+                    .opacity(selected ? 1 : 0)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.title3).foregroundColor(.primary)
+                    if let subtitle {
+                        Text(subtitle).font(.footnote).foregroundColor(.secondary)
+                    } else if let statusLabel {
+                        Text(statusLabel).font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+                if autoBadge {
+                    Text("自动").font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .foregroundColor(.accentColor)
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+    }
+
+
+    /// Accurate per-component label; a language currently running
+    /// (controller enabled on it) is usable, never labelled 未下载.
+    private func statusLabel(for lang: String) -> String? {
+        if downloadingLangs.contains(lang) { return "模型下载中…" }
+        if controller.enabled && controller.sourceLang == lang { return nil }
+        return modelStatuses[lang]?.menuLabel
+    }
+    private func refreshModelStatuses() async {
+        for lang in enabledSubtitleLanguages {
+            modelStatuses[lang] = await AIModelStatus.fetch(langId: lang, target: targetLanguage)
+        }
+    }
+    private func downloadModels(_ lang: String) {
+        guard !downloadingLangs.contains(lang) else { return }
+        downloadingLangs.insert(lang)
+        Task {
+            await AIModelStatus.downloadSpeech(langId: lang)
+            await MainActor.run {
+                #if canImport(Translation)
+                if !needsTranslation(lang) {
+                    downloadingLangs.remove(lang)
+                } else {
+                    // prepareTranslation in translationTask prompts the
+                    // system translation-model download for this target.
+                    prepareTranslationLang = lang
+                    translationLang = lang
+                    translationConfig = makeTranslationConfig(lang: lang)
+                }
+                #else
+                downloadingLangs.remove(lang)
+                #endif
+            }
+            await refreshModelStatuses()
+        }
+    }
+
+    /// Prewarm recognition + translation for a language before it is
+    /// needed (player open / next video). Translation prewarm checks
+    /// availability off the hot path and only prepares the session
+    /// when the model is already installed, so it never pops the
+    /// system download prompt uninvited.
+    private func prewarmTranslation(lang: String) {
+        controller.warmUp(lang: lang)
+        #if canImport(Translation)
+        guard needsTranslation(lang), !warmedTranslationLangs.contains(lang),
+              warmTranslationLang != lang else { return }
+        Task {
+            let status = await LanguageAvailability().status(
+                from: Locale.Language(identifier: AIModelStatus.translationSourceId(for: lang)),
+                to: Locale.Language(identifier: targetLanguage))
+            guard status == .installed else { return }
+            await MainActor.run {
+                // Only claim the session slot if it is free or already
+                // this language; never steal a running translation.
+                guard translationLang == nil || translationLang == lang else { return }
+                warmTranslationLang = lang
+                if translationLang != lang {
+                    translationLang = lang
+                    translationConfig = makeTranslationConfig(lang: lang)
+                } else {
+                    translationConfig?.invalidate()
+                }
+            }
+        }
+        #endif
+    }
+
+    // MARK: 预生成字幕 (Whisper full-audio -> timestamped track)
+    private var currentPregenCue: PregenCue? {
+        // A landed track displays whether it came from the auto
+        // toggle or the manual 生成字幕 button.
+        guard !manualOff, !pregenCues.isEmpty else { return nil }
+        _ = pregenTrackRevision
+        // Exact player time, not the 0.25s-observer `current`:
+        // right after generation finishes (playback was held, so
+        // the observer was silent) `current` can be stale and the
+        // cue at the real position would not show until a scrub.
+        let playerTime = player?.currentTime().seconds
+        let t = scrubbing ? scrubValue
+            : (vlcOnly ? current
+               : (playerTime?.isFinite == true ? playerTime! : current))
+        return pregenCues.first { t >= $0.start && t < $0.end + 0.3 }
+    }
+    /// Generation/local-track completion: refresh playback time
+    /// from the player and force the overlay to re-look-up the
+    /// cue at that position right away.
+    private func refreshPregenCueNow() {
+        // VLC-only: `current` is the VLC clock (onClock); the dead
+        // AVPlayer clock (~0) must not overwrite it or the cue at
+        // the real position never shows.
+        if !vlcOnly, let t = player?.currentTime().seconds, t.isFinite {
+            current = t
+            if !scrubbing { scrubValue = t }
+        }
+        pregenTrackRevision += 1
+        let cue = currentPregenCue
+        AppLog.write("pregen", "track ready cues=\(pregenCues.count) t=\(String(format: "%.1f", current)) cueNow=\(cue != nil)")
+    }
+    private var pregenVideoID: String {
+        if let rel = item.rel { return "rel:" + rel }
+        if let id = item.smbServerID, let share = item.smbShare, let path = item.smbPath {
+            return "smb:\(id.uuidString)|\(share)|\(path)"
+        }
+        return item.url.absoluteString
+    }
+    /// Existing local pregenerated track wins over realtime
+    /// streaming: checked on open/switch (highest model tier
+    /// first, legacy Medium tracks included). This only LOADS an existing track — generation
+    /// still happens solely from the 生成字幕 button.
+    @discardableResult
+    private func loadLocalPregenIfExists() -> Bool {
+        guard !manualOff, defaultTranslateEnabled else { return false }
+        // Highest remaining tier first; legacy Medium tracks
+        // (model removed in v5.7) still load via the raw key.
+        for modelRaw in ["small", "base", "medium"] {
+            let key = PregenSubtitleCache.key(
+                videoID: pregenVideoID, lang: effectiveLang,
+                target: targetLanguage, modelRaw: modelRaw)
+            if let cues = PregenSubtitleCache.load(key: key) {
+                pregenCues = cues
+                pregenTrackModel = modelRaw
+                controller.stop()
+                refreshPregenCueNow()
+                AppLog.write("pregen", "local track prioritized model=\(modelRaw) cues=\(cues.count)")
+                return true
+            }
+        }
+        return false
+    }
+    /// Local-only pregenerated subtitles: load the on-device track
+    /// on reopen, else generate and save on device. Never uploaded
+    /// to or loaded from the server.
+    private func startPregen(hold: Bool, force: Bool) {
+        pregenGeneration += 1
+        let gen = pregenGeneration
+        pregenTask?.cancel()
+        controller.stop()
+        waitingForSubtitles = false
+        let lang = effectiveLang
+        let target = targetLanguage
+        let model = WhisperModel.selected
+        let videoID = pregenVideoID
+        // Fresh dedicated asset for generation, never the player's
+        // item asset (its loading is owned/cancelled by the player,
+        // which failed every generation with 操作停止).
+        let pregenItem = item
+        pregenHoldPlayback = hold
+        if hold {
+            player?.pause(); isPlaying = false
+            // VLC-only playback is not driven by AVPlayer: pause
+            // VLC explicitly or it keeps playing during generation.
+            if vlcOnly { vlcEngine.setUserPlaying(false) }
+        }
+        pregenGenerating = true
+        pregenProgress = 0
+        pregenPhase = "检查已有字幕"
+        AppLog.write("pregen", "start lang=\(lang) target=\(target) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu") localOnly=true force=\(force)")
+        pregenTask = Task { [self] in
+            func current() -> Bool { gen == pregenGeneration && !Task.isCancelled }
+            // 1) Local track first (primary store on device):
+            // reopening a video loads it instantly, no server needed.
+            let cacheKey = PregenSubtitleCache.key(videoID: videoID, lang: lang,
+                                                   target: target, model: model)
+            if !force, let cues = PregenSubtitleCache.load(key: cacheKey) {
+                await MainActor.run {
+                    guard current() else { return }
+                    pregenCues = cues
+                    pregenTrackModel = model.rawValue
+                    AppLog.write("pregen", "local track hit cues=\(cues.count)")
+                    pregenGenerating = false; pregenPhase = ""
+                    refreshPregenCueNow()
+                    if pregenHoldPlayback { resumePlayback() }
+                }
+                return
+            }
+            guard current() else { return }
+            // 2) Generate (local only, never uploaded).
+            guard WhisperModelManager.isDownloaded(model) else {
+                await MainActor.run {
+                    guard current() else { return }
+                    pregenGenerating = false
+                    waitHint = "Whisper \(model.displayName) 模型未下载，请到设置 › AI 字幕下载"
+                    fallbackLiveAndPlay()
+                }
+                return
+            }
+            await MainActor.run {
+                guard current() else { return }
+                pregenPhase = "准备生成字幕"
+            }
+            do {
+                var cues = try await PregenTranscriber.transcribe(
+                    sourceURL: pregenItem.url,
+                    makeAsset: { SMBStreaming.makeAsset(for: pregenItem) ?? AVURLAsset(url: pregenItem.url) },
+                    lang: lang, model: model,
+                    isCancelled: { gen != pregenGeneration },
+                    progress: { p in
+                        Task { @MainActor in
+                            guard gen == pregenGeneration else { return }
+                            pregenProgress = p
+                        }
+                    },
+                    phase: { text in
+                        Task { @MainActor in
+                            guard gen == pregenGeneration else { return }
+                            pregenPhase = text
+                        }
+                    })
+                guard current() else { return }
+                if cues.isEmpty {
+                    await MainActor.run {
+                        guard current() else { return }
+                        pregenGenerating = false
+                        waitHint = "未识别到语音，先播放"
+                        fallbackLiveAndPlay()
+                    }
+                    return
+                }
+                if !needsTranslation(lang) {
+                    for i in cues.indices { cues[i].translated = cues[i].original }
+                    await MainActor.run {
+                        guard current() else { return }
+                        finishPregen(cues: cues, gen: gen)
+                    }
+                    return
+                }
+                #if canImport(Translation)
+                AppLog.write("pregen", "whisper done cues=\(cues.count), translating")
+                await MainActor.run {
+                    guard current() else { return }
+                    pregenPhase = "翻译字幕中 0/\(cues.count)"
+                    pregenProgress = 0.85
+                    pregenTranslateCues = cues
+                    pregenTranslateGen = gen
+                    translationLang = lang
+                    if translationConfig == nil {
+                        translationConfig = makeTranslationConfig(lang: lang)
+                    } else {
+                        translationConfig?.invalidate()
+                    }
+                }
+                #else
+                for i in cues.indices { cues[i].translated = cues[i].original }
+                await MainActor.run {
+                    guard current() else { return }
+                    finishPregen(cues: cues, gen: gen)
+                }
+                #endif
+            } catch {
+                await MainActor.run {
+                    guard current() else { return }
+                    pregenGenerating = false
+                    if !(error is PregenError) || (error as? PregenError) != .cancelled {
+                        waitHint = "预生成失败：\(error.localizedDescription)"; AppLog.write("pregen", "failed domain=\((error as NSError).domain) code=\((error as NSError).code) \(error.localizedDescription)")
+                    }
+                    fallbackLiveAndPlay()
+                }
+            }
+        }
+    }
+    private func finishPregen(cues: [PregenCue], gen: Int) {
+        PregenPiPManager.shared.stop()
+        guard gen == pregenGeneration else { return }
+        let lang = effectiveLang
+        let target = targetLanguage
+        let model = WhisperModel.selected
+        PregenSubtitleCache.save(cues, key: PregenSubtitleCache.key(
+            videoID: pregenVideoID, lang: lang, target: target, model: model),
+            meta: .init(title: item.title, videoID: pregenVideoID, lang: lang, target: target,
+                        model: model.rawValue, cues: cues.count,
+                        updatedAt: Date().timeIntervalSince1970))
+        pregenCues = cues
+        pregenTrackModel = model.rawValue
+        AppLog.write("pregen", "generated cues=\(cues.count) saved local only")
+        pregenPhase = ""
+        pregenProgress = 1
+        pregenGenerating = false
+        controller.stop()
+        refreshPregenCueNow()
+        if pregenHoldPlayback { resumePlayback() }
+    }
+    private func resumePlayback() {
+        AppLog.write("player", "resume playback")
+        pregenHoldPlayback = false
+        waitingForSubtitles = false
+        player?.play(); if speed != 1 { player?.rate = speed }
+        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        isPlaying = true
+    }
+    private func fallbackLiveAndPlay() {
+        pregenHoldPlayback = false
+        if !manualOff && defaultTranslateEnabled { applyTranslation() }
+        player?.play(); if speed != 1 { player?.rate = speed }
+        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        isPlaying = true
+    }
+    /// 先播放: generation keeps running ahead; when the track is
+    /// ready it switches in and live recognition stops.
+    private func playWhilePregen() {
+        pregenHoldPlayback = false
+        if !manualOff && defaultTranslateEnabled { applyTranslation() }
+        player?.play(); if speed != 1 { player?.rate = speed }
+        if vlcOnly { vlcEngine.setUserPlaying(true) }
+        isPlaying = true
+    }
+    private func cancelPregen(fallbackToLive: Bool) {
+        PregenPiPManager.shared.stop()
+        pregenGeneration += 1
+        pregenTask?.cancel(); pregenTask = nil
+        pregenTranslateCues = []
+        pregenGenerating = false
+        pregenPhase = ""
+        if fallbackToLive && pregenHoldPlayback {
+            fallbackLiveAndPlay()
+        }
+        pregenHoldPlayback = false
+    }
+    private func deletePregenTrack() {
+        // Every local track for this video (all languages,
+        // targets and model tiers), not just the current one.
+        let removed = PregenSubtitleCache.deleteAllForVideo(videoID: pregenVideoID)
+        AppLog.write("pregen", "deleted local tracks count=\(removed)")
+        pregenCues = []
+        pregenTrackModel = ""
+        pregenTrackRevision += 1
+        waitHint = "本机字幕已删除"
+        if !manualOff && defaultTranslateEnabled { applyTranslation(force: true) }
+    }
+    /// (Re)start translation for the current video unless the user
+    /// turned it off this session or disabled the default in Settings.
+    private func applyTranslation(force: Bool = false) {
+        if vlcOnly {
+            // No AVPlayer audio track to tap (WMV/TS/...): the
+            // realtime recognizer cannot run, but subtitles are
+            // still allowed -- generate them in the background
+            // (VLC extracts audio -> Whisper -> translated cues,
+            // saved local) while VLC keeps playing; cues display
+            // by VLC clock as soon as the track lands, and on
+            // reopen the local track loads instantly. No more
+            // "此格式实时字幕不可用" dead end (user 2026-12-21).
+            if controller.enabled { controller.stop() }
+            guard pregenCues.isEmpty, !pregenGenerating,
+                  !manualOff, defaultTranslateEnabled || force else { return }
+            let attemptKey = pregenVideoID + "|" + effectiveLang
+            guard !vlcAutoPregenAttempted.contains(attemptKey) else { return }
+            vlcAutoPregenAttempted.insert(attemptKey)
+            guard WhisperModelManager.isDownloaded(WhisperModel.selected) else {
+                waitHint = "字幕生成需先到设置 › AI 字幕下载 Whisper 模型"
+                let gen = waitGeneration + 1; waitGeneration = gen
+                Task { [self] in
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    await MainActor.run { if waitGeneration == gen { waitHint = "" } }
+                }
+                return
+            }
+            AppLog.write("pregen", "vlc-only format auto background generation ext=\(item.url.pathExtension.lowercased())")
+            startPregen(hold: false, force: false)
+            return
+        }
+        if !pregenCues.isEmpty && !manualOff {
+            controller.stop()
+            if waitingForSubtitles { finishSubtitleWait(hint: nil) }
+            return
+        }
+        translateGeneration += 1
+        controller.clearSubtitles()
+        lastSent = ""; pendingTranslationText = ""
+        guard defaultTranslateEnabled || force, !manualOff, let player else {
+            if controller.enabled { controller.stop() }
+            if waitingForSubtitles { finishSubtitleWait(hint: nil) }
+            return
+        }
+        let lang = effectiveLang
+        if controller.enabled && controller.sourceLang != lang {
+            // Language switch: clean the old recognizer fully
+            // (cancel task, clear buffers, release old stream)
+            // before opening the new language, so the old
+            // language never holds a slot into the new session.
+            AppLog.write("subtitle", "language switch clean \(controller.sourceLang)->\(lang)")
+            controller.resetPipeline(reason: "language-switch")
+        } else if controller.enabled { controller.stop() }
+        // Fresh pipeline: translation must re-prepare before
+        // 字幕就绪再播放 can release (stale ready flags made the
+        // wait finish instantly in v3.6).
+        translationReadyLangs.remove(lang)
+        controller.sourceLang = lang
+        #if canImport(Translation)
+        // Create the translation session now (only when the language
+        // changed) so it warms while recognition starts, instead of
+        // cold-starting on the first recognised sentence.
+        if needsTranslation(lang) {
+            if translationLang != lang {
+                translationLang = lang
+                translationConfig = makeTranslationConfig(lang: lang)
+            } else if waitingForSubtitles {
+                translationConfig?.invalidate()
+            }
+        }
+        #endif
+        // Start immediately (previously an artificial 0.6s delay sat
+        // here): the tap attaches now and buffers audio while the
+        // analyzer finishes preparing, and the waiting pill shows
+        // until the first subtitle lands.
+        controller.warmUp(lang: lang) // prewarm recognizer first
+        controller.start(player: player)
+        prewarmTranslation(lang: lang)
+        if items.indices.contains(index + 1) {
+            prewarmTranslation(lang: autoLang(for: items[index + 1]))
+        }
+        // Language change / retry while holding playback re-checks
+        // the timeout-free wait for the new pipeline.
+        if waitingForSubtitles { beginSubtitleWait() }
+    }
+
+    // MARK: 字幕就绪再播放
+    private var shouldWaitForSubtitles: Bool { false } // v5.8: never hold playback for subtitles; prewarm, play immediately, subtitles follow.
+    private func translationReady(lang: String) -> Bool {
+        if !needsTranslation(lang) { return true }
+        #if canImport(Translation)
+        return translationReadyLangs.contains(lang)
+        #else
+        return true
+        #endif
+    }
+    /// Hold playback with NO timeout (user 2026-12-21): the
+    /// first translated subtitle must be in place before playback
+    /// starts; past any preset time it still does not auto-play.
+    /// Only the first subtitle landing, or the user manually
+    /// pressing play / tapping the pill, releases the hold.
+    private func beginSubtitleWait() { waitingForSubtitles = false; AppLog.write("subtitle", "prewarm done, playback starts immediately; subtitles follow") }
+    private func checkSubtitleReady() {
+        // Auto-play only when the first ACTUAL translated subtitle
+        // is displayed — recognizer/translation-session readiness
+        // alone never releases playback, and there is no timeout
+        // fallback: manual play is the only other release.
+        guard waitingForSubtitles, !scrubbing,
+              controller.enabled, !controller.translated.isEmpty
+        else { return }
+        AppLog.write("subtitle", "wait released: first translated subtitle displayed")
+        finishSubtitleWait(hint: nil)
+    }
+    private func finishSubtitleWait(hint: String?) {
+        guard waitingForSubtitles else { return }
+        waitingForSubtitles = false
+        if let hint {
+            waitHint = hint
+            let gen = waitGeneration
+            Task { [self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                await MainActor.run {
+                    guard waitGeneration == gen else { return }
+                    waitHint = ""
+                }
+            }
+        }
+        player?.play(); if speed != 1 { player?.rate = speed }
+        isPlaying = true
+    }
+
+    private func start() {
+        guard player == nil else { return }
+        index = items.firstIndex(where: { $0.url == url }) ?? 0
+        let firstItem = SMBStreaming.makeItem(for: item)
+            ?? PlayerPrecacheManager.shared.preparedItem(for: item.url)
+            ?? AVPlayerItem(url: item.url)
+        // Deep forward buffer on the FIRST item too (v8.1): it
+        // previously had no explicit buffer, so 4K LAN playback
+        // stalled while ddPlayer (large cache) played smoothly.
+        PlayerPrecacheManager.shared.configure(firstItem)
+        let p = AVPlayer(playerItem: firstItem)
+        p.automaticallyWaitsToMinimizeStalling = true
+        player = p
+        p.volume = useVLC ? 0 : 1
+        // VLC alignment (v6.1): engine reads the AVPlayer clock
+        // and holds/resumes this muted subtitle source so
+        // subtitles never run ahead of VLC's audible sound.
+        vlcEngine.avTimeProvider = { [weak p] in p?.currentTime().seconds }
+        vlcEngine.avSetPlaying = { [weak p] play, rate in
+            guard let p else { return }
+            if play { p.play(); if rate != 1 { p.rate = rate } }
+            else { p.pause() }
+        }
+        vlcEngine.avUnsupported = vlcOnly
+        // Capture the engine, not self: referencing vlcOnly here
+        // captures the view struct and makes @State assignments
+        // below illegal in this escaping closure.
+        let engine = vlcEngine
+        vlcEngine.onClock = { [weak engine] vlcTime, vlcDuration, vlcPlaying in
+            // Duration from VLC even in dual-engine mode: when the
+            // muted AVPlayer cannot load (4K), its duration stayed
+            // 0 and the UI showed 00:00 / -00:00.
+            if vlcDuration.isFinite, vlcDuration > 0 { duration = vlcDuration }
+            guard engine?.avUnsupported == true, !scrubbing else { return }
+            if vlcTime.isFinite { current = vlcTime }
+            isPlaying = vlcPlaying
+        }
+        vlcEngine.onFailed = {
+            AppLog.write("player", "fallback to AVPlayer picture name=\(item.title)")
+            vlcFallbackToAV = true
+            player?.volume = 1
+            player?.play()
+            if duration <= 0 {
+                playbackError = "VLC 无法打开这个视频，已切换系统播放器；仍无法播放请把 App 日志发给我"
+            }
+        }
+        vlcEngine.avSeekTo = { [weak p] seconds in
+            p?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
+        }
+        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
+            // Never fight the slider while scrubbing.
+            if !scrubbing {
+                current = t.seconds
+                // Alignment hold pauses the muted AVPlayer only;
+                // playback (VLC) is still playing for the user.
+                isPlaying = p.rate > 0 || (useVLC && vlcEngine.isHoldingAV)
+            }
+            if let d = p.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
+            if let currentItem = p.currentItem {
+                let statusKey = "\(currentItem.status.rawValue)|\(currentItem.error?.localizedDescription ?? "")|\(p.timeControlStatus.rawValue)"
+                if statusKey != lastItemStatusLog {
+                    lastItemStatusLog = statusKey
+                    AppLog.write("player", "av item status=\(currentItem.status.rawValue) timeControl=\(p.timeControlStatus.rawValue) duration=\(String(format: "%.1f", currentItem.duration.seconds.isFinite ? currentItem.duration.seconds : -1)) error=\(currentItem.error?.localizedDescription ?? "none") name=\(item.title)")
+                    if currentItem.status == .failed {
+                        playbackError = "播放失败：\(currentItem.error?.localizedDescription ?? "未知错误")（日志已记录）"
+                    } else if currentItem.status == .readyToPlay {
+                        playbackError = ""
+                    }
+                }
+            }
+            if useVLC && !vlcOnly {
+                p.volume = 0
+                vlcEngine.sync(url: item.url, time: t.seconds,
+                               playing: p.rate > 0, rate: speed)
+            }
+        }
+        loadResolution(item.url)
+        schedulePrecache()
+        // Existing local pregenerated track first; otherwise
+        // Apple streaming realtime. Generation is manual.
+        if useVLC {
+            // Load VLC directly, not via the AVPlayer time
+            // observer: for .ts etc. that observer never ticks
+            // (item failed), so VLC never even loaded.
+            vlcEngine.sync(url: item.url, time: 0, playing: true, rate: speed)
+        }
+        if loadLocalPregenIfExists() {
+            p.play(); isPlaying = true
+            loadRating()
+            return
+        }
+        applyTranslation() // prewarms recognizer + translation
+        p.play(); isPlaying = true // play immediately; subtitles follow
+        loadRating()
+    }
+    private func load(_ it: PlaylistItem) {
+        // Manual language override ends on swipe/episode change;
+        // manual off stays off for the whole player session.
+        manualLang = nil
+        seekSubtitleStartAt = nil
+        if controller.enabled { controller.stop() }
+        controller.clearSubtitles()
+        lastSent = ""
+        let cache = PlayerPrecacheManager.shared
+        let resume = cache.stopPosition(for: it.url)
+        current = resume; scrubValue = resume; duration = 0; resolution = ""
+        vlcFallbackToAV = false; playbackError = ""; lastItemStatusLog = ""
+        let nextItem = SMBStreaming.makeItem(for: it) ?? cache.preparedItem(for: it.url) ?? AVPlayerItem(url: it.url)
+        cache.configure(nextItem)
+        player?.replaceCurrentItem(with: nextItem)
+        if resume > 1 {
+            player?.seek(to: CMTime(seconds: resume, preferredTimescale: 600),
+                         toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
+                         toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
+        }
+        loadResolution(it.url)
+        showControls = true
+        vlcEngine.avUnsupported = vlcOnly
+        if useVLC {
+            vlcEngine.sync(url: it.url, time: resume, playing: true, rate: speed)
+        }
+        schedulePrecache()
+        pregenCues = []; pregenTrackModel = ""
+        if loadLocalPregenIfExists() {
+            isPlaying = true
+            player?.play(); if speed != 1 { player?.rate = speed }
+            loadRating()
+            return
+        }
+        applyTranslation() // prewarms recognizer + translation
+        isPlaying = true
+        player?.play(); if speed != 1 { player?.rate = speed } // play immediately; subtitles follow
+        loadRating()
+    }
+    /// Pre-cache next head + previous stop point; evict outside the
+    /// prev/current/next window; warm translation for the language.
+    private func schedulePrecache() {
+        let cache = PlayerPrecacheManager.shared
+        // v6.2: in VLC mode AV+VLC already stream the same file;
+        // precache downloads starved the muted AV subtitle
+        // source into a ~50s stall (log 03:14). Skip precache
+        // fetching in VLC mode; warm-up below still runs.
+        if cache.isEnabled && !useVLC {
+            var keep: Set<URL> = [item.url]
+            if items.indices.contains(index + 1) {
+                keep.insert(items[index + 1].url)
+                cache.prepareNext(url: items[index + 1].url)
+            }
+            if items.indices.contains(index - 1) {
+                keep.insert(items[index - 1].url)
+                cache.preparePrevious(url: items[index - 1].url, duration: duration)
+            }
+            cache.evict(keeping: keep)
+        }
+        // Pre-warm recognition + translation for this video and the
+        // next in order, before either starts playing.
+        if defaultTranslateEnabled && !manualOff {
+            if !vlcOnly { controller.warmUp(lang: effectiveLang) }
+            prewarmTranslation(lang: effectiveLang)
+            if items.indices.contains(index + 1) {
+                prewarmTranslation(lang: autoLang(for: items[index + 1]))
+            }
+        }
+    }
+
+    // MARK: Scrubbing (throttled preview seeks, no slider fighting)
+    private func beginScrub() {
+        scrubbing = true
+        vlcEngine.alignmentSuspended = true
+        scrubValue = current
+        wasPlayingBeforeScrub = vlcOnly ? isPlaying : (player?.rate ?? 0) > 0
+        wasSubtitleEnabledBeforeScrub = controller.enabled
+        player?.pause()
+        // The subtitle wait (no timeout) stays held while
+        // scrubbing; endScrub re-checks it. Clearing subtitles
+        // bumps the generation, so
+        // results from the old position can never land — the
+        // recognizer is restarted at the new position in endScrub.
+        translateSeq += 1; translateDebounce?.cancel()
+        controller.clearSubtitles()
+        lastSent = ""; pendingTranslationText = ""
+    }
+    private func previewSeek(to seconds: Double) {
+        guard scrubbing else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPreviewSeek) > 0.25 else { return }
+        lastPreviewSeek = now
+        seekGeneration += 1
+        let gen = seekGeneration
+        player?.currentItem?.cancelPendingSeeks()
+        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                     toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
+                     toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)) { _ in
+            Task { @MainActor in if gen == seekGeneration { current = seconds } }
+        }
+    }
+    private func endScrub() {
+        scrubbing = false
+        vlcEngine.alignmentSuspended = false
+        if vlcOnly {
+            current = scrubValue
+            vlcEngine.seek(to: scrubValue)
+            if wasPlayingBeforeScrub { vlcEngine.setUserPlaying(true) }
+            isPlaying = wasPlayingBeforeScrub
+            return
+        }
+        // Time from scrub release to the first translated subtitle
+        // at the new position (logged in onChange of translated;
+        // pregenerated tracks log immediately below).
+        seekSubtitleStartAt = Date()
+        seekSubtitleTarget = scrubValue
+        AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) waiting first translated subtitle")
+        translateSeq += 1; translateDebounce?.cancel()
+        controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
+        seekGeneration += 1
+        let gen = seekGeneration
+        let target = scrubValue
+        current = target
+        player?.currentItem?.cancelPendingSeeks()
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                     toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                     toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { [self] _ in
+            Task { @MainActor in
+                guard gen == seekGeneration, !scrubbing else { return }
+                // Restart recognition at the new position (the old
+                // pipeline was invalidated by the generation bump).
+                if !pregenCues.isEmpty && !manualOff {
+                    if let t0 = seekSubtitleStartAt {
+                        AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) source=pregen")
+                        seekSubtitleStartAt = nil
+                    }
+                    // Timestamped track: seek is exact, no restart.
+                    if wasPlayingBeforeScrub || pregenHoldPlayback {
+                        resumePlayback()
+                    } else { isPlaying = false }
+                    return
+                }
+                let wantSubtitles = !manualOff
+                    && (wasSubtitleEnabledBeforeScrub || defaultTranslateEnabled)
+                // 字幕就绪再播放 also applies after scrubbing: hold
+                // at the seek target until the first translated
+                // subtitle lands (no timeout; tap pill / play
+                // button starts manually). Only when playback was
+                // running (or
+                // an initial subtitle wait is already in progress);
+                // scrubbing while paused stays paused.
+                let holdForSubtitles = false // v5.8: scrub resume immediately, subtitles follow
+                if holdForSubtitles {
+                    waitingForSubtitles = true; isPlaying = false; player?.pause()
+                }
+                if wantSubtitles {
+                    applyTranslation(force: wasSubtitleEnabledBeforeScrub)
+                }
+                if holdForSubtitles && waitingForSubtitles {
+                    // Re-check the (timeout-free) wait for the
+                    // restarted pipeline; checkSubtitleReady plays
+                    // as soon as the first translated subtitle
+                    // lands. (applyTranslation may already have
+                    // finished the wait if subtitles failed to start.)
+                    beginSubtitleWait()
+                } else if !waitingForSubtitles {
+                    if wasPlayingBeforeScrub { player?.play(); if speed != 1 { player?.rate = speed } }
+                    isPlaying = wasPlayingBeforeScrub
+                } else {
+                    isPlaying = false
+                }
+            }
+        }
+    }
+    private func step(_ delta: Int) {
+        let next = index + delta
+        guard items.indices.contains(next) else { return }
+        rememberCurrent()
+        index = next; load(items[next])
+    }
+    private func rememberCurrent() {
+        guard let player else { return }
+        PlayerPrecacheManager.shared.remember(
+            item: player.currentItem, url: item.url,
+            position: player.currentTime().seconds)
+    }
+    /// Enter the subtitle-generation PiP: pause the video (both
+    /// engines) and make sure no video PiP is floating — only the
+    /// generation PiP shows. Playback stays paused until the user
+    /// taps play again after returning.
+    private func enterPregenPiP() {
+        player?.pause()
+        isPlaying = false
+        if useVLC || vlcOnly { vlcEngine.setUserPlaying(false) }
+        PiPManager.shared.stopIfActive()
+        vlcEngine.stopPiP()
+        PregenPiPManager.shared.start(percent: Int(pregenProgress * 100), title: item.title,
+                                      in: UIApplication.shared.connectedScenes
+                                        .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
+        AppLog.write("pregen", "pregen pip enter: video paused, video pip stopped")
+    }
+    private func togglePlay() {
+        guard let player else { return }
+        if waitingForSubtitles {
+            AppLog.write("subtitle", "wait released: manual play")
+            finishSubtitleWait(hint: nil); return
+        }
+        if vlcOnly {
+            let target = !isPlaying
+            isPlaying = target
+            vlcEngine.setUserPlaying(target)
+            if target { player.play() } else { player.pause() }
+            return
+        }
+        if player.rate > 0 || (useVLC && vlcEngine.isHoldingAV) {
+            player.pause(); isPlaying = false
+            if useVLC { vlcEngine.setUserPlaying(false) }
+        } else {
+            player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
+            // Also releases an alignment hold (manual override).
+            if useVLC { vlcEngine.setUserPlaying(true) }
+        }
+    }
+    private func close() { PregenPiPManager.shared.stop(); PiPManager.shared.stopIfActive(); pregenGeneration += 1; pregenTask?.cancel(); pregenGenerating = false; waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func rotate() {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        let target: UIInterfaceOrientationMask =
+            scene.interfaceOrientation.isPortrait ? .landscapeRight : .portrait
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+    }
+    private func loadResolution(_ u: URL) {
+        Task {
+            let asset = player?.currentItem?.asset ?? AVURLAsset(url: u)
+            if let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let size = try? await track.load(.naturalSize) {
+                let h = Int(min(abs(size.width), abs(size.height)))
+                if h > 0 { await MainActor.run { resolution = "\(h)P" } }
+            }
+        }
+    }
+    // MARK: Video rating (web -> server userdata, SMB -> local)
+    private var smbRatingKey: String? {
+        guard let id = item.smbServerID, let share = item.smbShare, let path = item.smbPath
+        else { return nil }
+        return "\(id.uuidString)|\(share)|\(path)"
+    }
+    private func loadRating() {
+        rating = 0
+        if let key = smbRatingKey {
+            let dict = UserDefaults.standard.dictionary(forKey: "smbVideoRatings") as? [String: Int] ?? [:]
+            rating = dict[key] ?? 0
+            return
+        }
+        guard let rel = item.rel, let bridge else { return }
+        let targetURL = item.url
+        Task {
+            // Protocol 0.1 §8.2: rating lives in userdata.videoRatings[rel].
+            let js = """
+            const r = await fetch('/api/userdata', {cache: 'no-store'});
+            const d = await r.json().catch(() => null);
+            if (!r.ok || !d || !d.ok || !d.userdata) return '0';
+            return String((d.userdata.videoRatings || {})[rel] || 0);
+            """
+            if let text = try? await bridge.eval(js, arguments: ["rel": rel]),
+               let value = Int(text), item.url == targetURL {
+                rating = value
+            }
+        }
+    }
+    private func saveEd2k() {
+        guard let rel = item.rel, let bridge else { return }
+        Task {
+            let js = """
+            const p = await fetch('/api/ed2k', {method:'POST', cache: 'no-store',
+              headers:{'Content-Type':'application/json'},
+              body: JSON.stringify({rel: rel})});
+            const d = await p.json().catch(() => null);
+            if (!p.ok || !d || !d.ok) return JSON.stringify({_status: p.status, data: d});
+            return JSON.stringify(d);
+            """
+            if let out = try? await bridge.eval(js, arguments: ["rel": rel]),
+               let data = out.data(using: .utf8),
+               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let link = (root["item"] as? [String: Any])?["link"] as? String {
+                UIPasteboard.general.string = link
+                AppLog.write("ed2k", "saved rel=\(rel)")
+            }
+        }
+    }
+
+    private func setRating(_ star: Int) {
+        // Tap the same star again to clear, matching the web page.
+        let value = (rating == star) ? 0 : star
+        rating = value
+        if let key = smbRatingKey {
+            var dict = UserDefaults.standard.dictionary(forKey: "smbVideoRatings") as? [String: Int] ?? [:]
+            if value == 0 { dict.removeValue(forKey: key) } else { dict[key] = value }
+            UserDefaults.standard.set(dict, forKey: "smbVideoRatings")
+            return
+        }
+        guard let rel = item.rel, let bridge else { return }
+        Task {
+            // Protocol 0.1 §8.2/§9.2: GET latest userdata, change
+            // only videoRatings[rel] (0 deletes the key), POST the
+            // whole userdata object; check status + ok before
+            // updating the page state.
+            let js = """
+            const r = await fetch('/api/userdata', {cache: 'no-store'});
+            const d = await r.json().catch(() => null);
+            if (!r.ok || !d || !d.ok || !d.userdata) return 'error ' + r.status;
+            const u = d.userdata;
+            if (!u.videoRatings || typeof u.videoRatings !== 'object') u.videoRatings = {};
+            if (val === 0) delete u.videoRatings[rel]; else u.videoRatings[rel] = val;
+            const p = await fetch('/api/userdata', {method:'POST', cache: 'no-store',
+              headers:{'Content-Type':'application/json'}, body: JSON.stringify(u)});
+            const pd = await p.json().catch(() => null);
+            if (!p.ok || !pd || !pd.ok) return 'error ' + p.status;
+            if (typeof videoRatings !== 'undefined') {
+              if (val === 0) delete videoRatings[rel]; else videoRatings[rel] = val;
+              try { localStorage.setItem('videoRatings.v1', JSON.stringify(videoRatings)); } catch(e) {}
+            }
+            const y = window.scrollY;
+            const m = location.hash.match(/^#actor=(.+)$/);
+            if (m) renderDetail(decodeURIComponent(m[1]), true);
+            else if (location.hash === '#unrated') renderUnrated();
+            else if (location.hash === '#frequent') renderFrequent();
+            else if (location.hash.startsWith('#studio=')) renderStudioDetail(decodeURIComponent(location.hash.slice(8)), true);
+            window.scrollTo(0, y);
+            return 'ok';
+            """
+            _ = try? await bridge.eval(js, arguments: ["rel": rel, "val": value])
+        }
+    }
+    func submitReport() {
+        let pos = player?.currentTime().seconds ?? 0
+        // Protocol 0.1 §8.9: file is the video rel; success is
+        // HTTP 200 + {ok:true, pending}, not just any response.
+        let js = """
+        const r = await fetch('/api/report', {method:'POST', cache: 'no-store',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({file: file, issue: issue, note: note, position: pos})});
+        const d = await r.json().catch(() => null);
+        if (r.status === 503 && d && d.maintenance) return 'maintenance';
+        return (r.ok && d && d.ok) ? 'ok' : 'error ' + r.status;
+        """
+        Task {
+            do {
+                guard let bridge else { reportStatus = "网页未登录，无法提交"; return }
+                let out = try await bridge.eval(js, arguments: ["file": item.rel ?? item.title, "issue": reportIssue, "note": reportNote, "pos": pos])
+                if out == "ok" {
+                    reportStatus = "已提交到修复队列"; showReport = false
+                } else if out == "maintenance" {
+                    reportStatus = "功能更新中，稍等一下再提交"
+                } else {
+                    reportStatus = "提交失败（\(out)），可重试"
+                }
+            } catch { reportStatus = "提交失败：\(error.localizedDescription)" }
+        }
+    }
+}

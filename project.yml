@@ -1,0 +1,61 @@
+name: YuanKuShell
+options:
+  bundleIdPrefix: com.scott
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2
+    exactVersion: 4.0.3
+  SwiftWhisper:
+    url: https://github.com/exPHAT/SwiftWhisper
+    branch: master
+  VLCKit:
+    url: https://code.videolan.org/videolan/VLCKit.git
+    revision: 55468e6a5363c9d168230e6301beeabc6a38dfdf # VLCKit 4 master 2026-12-21
+targets:
+  YuanKuShell:
+    type: application
+    platform: iOS
+    sources:
+      - YuanKuShell
+    dependencies:
+      - package: AMSMB2
+        embed: true
+      - package: SwiftWhisper
+        product: SwiftWhisper
+      - package: VLCKit
+        product: VLCKit
+    info:
+      path: YuanKuShell/Info.plist
+      properties:
+        CFBundleDisplayName: 源库
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        CFBundleName: 源库
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 访问家里的源库服务器和 SMB 共享
+        NSSpeechRecognitionUsageDescription: 本地转录视频语音用于实时翻译字幕
+        UIBackgroundModes:
+          - audio
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    preBuildScripts:
+      - name: Decode App Icon
+        script: |
+          /usr/bin/base64 -D -i "$SRCROOT/AppIcon.png.b64" -o "$SRCROOT/YuanKuShell/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.scott.yuanku
+        PRODUCT_NAME: YuanKuShell
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
