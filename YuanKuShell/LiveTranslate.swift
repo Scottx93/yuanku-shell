@@ -77,6 +77,16 @@ final class LiveTranslateController: ObservableObject {
     /// the view translates provisionals throttled and re-translates
     /// the completed sentence immediately, replacing the provisional.
     @Published var originalIsFinal = false
+    /// VLC clock (seconds) of the audio the current original
+    /// sentence came from, stamped from the analyzer's
+    /// audioTimeRange against the VLC-clock-stamped input
+    /// buffers (v1.0.6 timing alignment). -1 = unknown.
+    @Published var originalAudioEnd: Double = -1
+    /// Playback clock provider wired by the player view (VLC
+    /// single engine): stamps input buffers so recognised text
+    /// carries the position of the sound it came from.
+    var clockProvider: (() -> Double?)?
+    private var firstAudioAt: Date?
     /// Bumped on every original-text change and on finalisation;
     /// stale provisional translations are discarded by revision.
     private(set) var sentenceRevision = 0
@@ -253,6 +263,24 @@ final class LiveTranslateController: ObservableObject {
         startupTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled else { return }
+            // Timing alignment (v1.0.6): the no-result deadline
+            // runs from the FIRST AUDIO buffer, not from start().
+            // VLC's opening cache delayed first PCM ~4s in the
+            // 22:27 log, so 8s-from-start fired auto-recover after
+            // only ~4s of audio, replayed stale buffered speech
+            // and put subtitles ~8s behind the sound. Wait until
+            // 8s of actual audio has flowed (cap +8s extra).
+            for _ in 0..<16 {
+                let waitMore = await MainActor.run { () -> Bool in
+                    guard let self, self.enabled, self.generation == gen,
+                          self.original.isEmpty else { return false }
+                    guard let first = self.firstAudioAt else { return true }
+                    return Date().timeIntervalSince(first) < 8
+                }
+                if !waitMore { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+            }
             await MainActor.run {
                 guard let self, self.enabled, self.generation == gen,
                       self.original.isEmpty else { return }
@@ -378,7 +406,8 @@ final class LiveTranslateController: ObservableObject {
     /// as a sentence (pause-based 断句 for languages/results that
     /// rarely emit punctuation). The overlay only ever holds the
     /// latest sentence — nothing accumulates.
-    func updateOriginal(raw: String, recognizerFinal: Bool) {
+    func updateOriginal(raw: String, recognizerFinal: Bool, audioEnd: Double = -1) {
+        if audioEnd >= 0 { originalAudioEnd = audioEnd }
         let (text, punctuated) = Self.currentSentence(raw)
         guard !text.isEmpty else { return }
         let complete = recognizerFinal || punctuated
@@ -621,6 +650,8 @@ final class LiveTranslateController: ObservableObject {
         generation += 1
         if !autoRecoverRestart { autoRecoverCount = 0; consecutiveAutoRecovers = 0; lastAutoRecoverAt = .distantPast; autoRetried = false }
         startedAt = Date()
+        firstAudioAt = nil
+        originalAudioEnd = -1
         lastResultAt = .distantPast
         lastEnergyAt = .distantPast
         audioEnergyDetected = false
@@ -727,6 +758,7 @@ final class LiveTranslateController: ObservableObject {
                 guard let self else { return }
                 if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
                 self.audioReceived = true
+                if self.firstAudioAt == nil { self.firstAudioAt = Date() }
                 if self.original.isEmpty && !self.speechDetected {
                     if self.isReady { self.noteReadyWaitingForSpeech() }
                     else { self.startupStage = "已收到音频，识别启动中…" }
@@ -789,6 +821,7 @@ final class LiveTranslateController: ObservableObject {
                 guard let self else { return }
                 if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
                 self.audioReceived = true
+                if self.firstAudioAt == nil { self.firstAudioAt = Date() }
                 if self.original.isEmpty && !self.speechDetected {
                     if self.isReady { self.noteReadyWaitingForSpeech() }
                     else { self.startupStage = "已收到音频，识别启动中…" }
@@ -927,12 +960,22 @@ final class LiveTranslateController: ObservableObject {
             let finalAnalyzer = analyzer
             let finalFormat = format
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+            let clock = self.clockProvider
             box.setOnBuffer { buffer in
+                // Stamp each buffer with the VLC playback clock so
+                // result audioTimeRanges are in video time, not
+                // analyzer-feed time (replayed opening audio would
+                // otherwise look current). Buffered replay keeps
+                // the stamp of when it was emitted (TapBox).
+                let stamp = box.lastEmitClock
+                let startTime = stamp >= 0
+                    ? CMTime(seconds: stamp, preferredTimescale: 600) : nil
                 if let finalFormat, let converted = convert(buffer, to: finalFormat) {
-                    continuation.yield(AnalyzerInput(buffer: converted))
+                    continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: startTime))
                 } else {
-                    continuation.yield(AnalyzerInput(buffer: buffer))
+                    continuation.yield(AnalyzerInput(buffer: buffer, bufferStartTime: startTime))
                 }
+                _ = clock
             }
             let resultsTask = Task { [weak self] in
                 do {
@@ -941,8 +984,13 @@ final class LiveTranslateController: ObservableObject {
                         // Volatile = provisional sentence, final =
                         // completed sentence; punctuation/pause
                         // segmentation happens in updateOriginal.
+                        // Result.range is on the bufferStartTime
+                        // timeline = VLC clock (stamped above).
+                        let audioEnd = result.range.end.seconds.isFinite
+                            ? result.range.end.seconds : -1
                         self.updateOriginal(raw: String(result.text.characters),
-                                            recognizerFinal: result.isFinal)
+                                            recognizerFinal: result.isFinal,
+                                            audioEnd: audioEnd)
                     }
                 } catch {
                     let ns = error as NSError
@@ -1026,6 +1074,7 @@ final class LiveTranslateController: ObservableObject {
                 guard let self else { return }
                 if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
                 self.audioReceived = true
+                if self.firstAudioAt == nil { self.firstAudioAt = Date() }
                 if self.original.isEmpty && !self.speechDetected {
                     if self.isReady { self.noteReadyWaitingForSpeech() }
                     else { self.startupStage = "已收到音频，识别启动中…" }
@@ -1126,6 +1175,13 @@ final class PreparedAnalyzer {
 }
 
 final class TapBox {
+    /// Playback-clock provider (VLC seconds) + stamp of the most
+    /// recent emit; buffered buffers keep their emit stamp via
+    /// pendingStamps so replayed opening audio is recognisably
+    /// old and can be trimmed instead of shown seconds late.
+    var clockProvider: (() -> Double?)?
+    private(set) var lastEmitClock: Double = -1
+    private var pendingStamps: [Double] = []
     var format: AudioStreamBasicDescription?
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onFirstBuffer: (() -> Void)?
@@ -1148,21 +1204,46 @@ final class TapBox {
     func clearPending() {
         pendingLock.lock()
         pending = []; pendingFrames = 0; buffering = false
+        pendingStamps = []
         onBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
         pendingLock.unlock()
     }
     func setOnBuffer(_ handler: @escaping (AVAudioPCMBuffer) -> Void) {
         pendingLock.lock()
-        let queued = pending; pending = []; buffering = false
-        let frames = pendingFrames; pendingFrames = 0
+        var queued = pending; pending = []; buffering = false
+        var stamps = pendingStamps; pendingStamps = []
+        pendingFrames = 0
         onBuffer = handler
         pendingLock.unlock()
+        // Timing alignment (v1.0.6): replay only the freshest
+        // ~2s of buffered audio. Replaying the whole opening
+        // buffer after a restart made the recognizer transcribe
+        // speech from seconds ago while live audio queued behind
+        // it -- subtitles permanently behind the sound. Older
+        // buffered speech is dropped; live audio takes over.
+        let rate = queued.first?.format.sampleRate ?? 0
+        if rate > 0 {
+            var total = queued.reduce(0) { $0 + Int($1.frameLength) }
+            let keep = Int(rate * 2.0)
+            var dropped = 0
+            while total > keep, queued.count > 1 {
+                total -= Int(queued.removeFirst().frameLength)
+                if !stamps.isEmpty { stamps.removeFirst() }
+                dropped += 1
+            }
+            if dropped > 0 {
+                AppLog.write("subtitle", "trimmed stale buffered audio dropped=\(dropped) keptSeconds=\(String(format: "%.2f", Double(total) / rate))")
+            }
+        }
         if !queued.isEmpty {
-            let rate = queued.first?.format.sampleRate ?? 0
-            let secs = rate > 0 ? Double(frames) / rate : 0
+            let secs = rate > 0
+                ? Double(queued.reduce(0) { $0 + Int($1.frameLength) }) / rate : 0
             AppLog.write("subtitle", "replaying buffered opening audio buffers=\(queued.count) seconds=\(String(format: "%.2f", secs))")
         }
-        queued.forEach(handler)
+        for (i, buffer) in queued.enumerated() {
+            if i < stamps.count { lastEmitClock = stamps[i] }
+            handler(buffer)
+        }
     }
     func emit(bufferList: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
         guard var format else { return }
@@ -1226,10 +1307,12 @@ final class TapBox {
                 onSpeechEnergy?()
             }
         }
+        lastEmitClock = clockProvider?() ?? -1
         pendingLock.lock()
         let handler = onBuffer
         if handler == nil && buffering {
             pending.append(buffer)
+            pendingStamps.append(lastEmitClock)
             pendingFrames += Int(buffer.frameLength)
             // Cap by audio duration (~12s), not buffer count:
             // tap buffer sizes vary, a count cap silently held
@@ -1237,6 +1320,7 @@ final class TapBox {
             let cap = Int(buffer.format.sampleRate * 12)
             while pendingFrames > cap, !pending.isEmpty {
                 pendingFrames -= Int(pending.removeFirst().frameLength)
+                if !pendingStamps.isEmpty { pendingStamps.removeFirst() }
             }
         }
         pendingLock.unlock()
@@ -2273,6 +2357,19 @@ struct LivePlayerView: View {
                                   : (controller.original == text
                                      || controller.original.hasPrefix(text))
                     else { return }
+                    // Timing alignment: a translation whose audio
+                    // ended >6s behind the VLC clock is stale
+                    // (restart/replay backlog); showing it puts
+                    // subtitles behind the sound. Drop it -- the
+                    // next live sentence replaces it.
+                    let audioEnd = controller.originalAudioEnd
+                    if audioEnd >= 0, current - audioEnd > 6 {
+                        AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
+                        return
+                    }
+                    if audioEnd >= 0 {
+                        AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
+                    }
                     controller.translated = LiveTranslateController.latestUtterance(response.targetText)
                 }
             }
@@ -2316,6 +2413,13 @@ struct LivePlayerView: View {
     /// Languages enabled in 设置 › AI 字幕 (canonical order).
     private var enabledSubtitleLanguages: [String] {
         var enabled = Set(aiSubtitleLanguages.split(separator: ",").map(String.init))
+        // Downloaded models appear automatically (v1.0.6): a
+        // language whose model is already installed (downloaded
+        // here or by the system) is offered in the player even
+        // if its 设置 card was never toggled 已启用.
+        for (lang, status) in modelStatuses where status.isReady {
+            enabled.insert(lang)
+        }
         // Settings grid splits 中文 into 简体/繁体 cards; recognition
         // language in the player is still zh.
         if enabled.contains("zh-Hans") || enabled.contains("zh-Hant") { enabled.insert("zh") }
@@ -2573,7 +2677,9 @@ struct LivePlayerView: View {
         return modelStatuses[lang]?.menuLabel
     }
     private func refreshModelStatuses() async {
-        for lang in enabledSubtitleLanguages {
+        // Fetch every language so installed-but-not-enabled
+        // models can auto-appear in the menu above.
+        for lang in AISubtitleLanguage.all.map(\.id) {
             modelStatuses[lang] = await AIModelStatus.fetch(langId: lang, target: targetLanguage)
         }
     }
@@ -3030,6 +3136,14 @@ struct LivePlayerView: View {
         vlcEngine.avSetPlaying = nil
         vlcEngine.avSeekTo = nil
         vlcEngine.avUnsupported = useVLC
+        // Subtitle timing alignment (v1.0.6): stamp recognised
+        // audio with the VLC clock (the only clock).
+        let clockEngine = vlcEngine
+        controller.clockProvider = { [weak clockEngine] in
+            guard let clockEngine else { return nil }
+            return Double(clockEngine.player.time.intValue) / 1000
+        }
+        vlcEngine.subtitleAudioBox.clockProvider = controller.clockProvider
         // Capture the engine, not self: referencing vlcOnly here
         // captures the view struct and makes @State assignments
         // below illegal in this escaping closure.

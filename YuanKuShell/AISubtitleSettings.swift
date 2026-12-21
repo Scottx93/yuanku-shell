@@ -454,6 +454,20 @@ struct AISubtitleSettingsView: View {
         for lang in gridLanguages {
             states[lang.id] = await modelState(lang)
         }
+        // Downloaded = enabled (v1.0.6): an installed model
+        // (downloaded here or by the system) auto-enables so it
+        // appears in the player's subtitle options without the
+        // user having to tap the card as a second step.
+        var set = enabledLanguages
+        var changed = false
+        for lang in gridLanguages where states[lang.id] == .downloaded {
+            if !set.contains(lang.id) { set.insert(lang.id); changed = true }
+        }
+        if changed {
+            let ordered = gridLanguages.map(\.id).filter { set.contains($0) }
+            enabledLanguagesRaw = ordered.joined(separator: ",")
+            AppLog.write("subtitle", "auto-enabled downloaded models langs=\(enabledLanguagesRaw)")
+        }
     }
 
     /// Keep enabled languages reserved/installed. AssetInventory

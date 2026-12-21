@@ -926,14 +926,19 @@ struct SettingsTabView: View {
 
     // MARK: JS bridge actions (same APIs as the web page)
 
-    private func run(_ label: String, _ js: String, arguments: [String: Any] = [:]) async -> String? {
+    private func run(_ label: String, _ js: String, arguments: [String: Any] = [:],
+                     quiet: Bool = false) async -> String? {
         busy = true; defer { busy = false }
         do {
             let out = try await bridge.eval(js, arguments: arguments)
-            status = label + "完成"  // never dump raw JSON into the UI
+            if !quiet { status = label + "完成" }  // never dump raw JSON into the UI
             return out
         } catch {
-            status = label + "失败：" + error.localizedDescription
+            if quiet {
+                AppLog.write("settings", "background js failed label=\(label) error=\(error.localizedDescription)")
+            } else {
+                status = label + "失败：" + error.localizedDescription
+            }
             return nil
         }
     }
@@ -994,7 +999,7 @@ struct SettingsTabView: View {
         return JSON.stringify({u:u, s:s, b:b, us:us,
           lsLang:(localStorage.getItem('actorLang')||localStorage.getItem('language')||localStorage.getItem('lang')||'')});
         """
-        guard let out = await run("读取设置", js),
+        guard let out = await run("读取设置", js, quiet: true),
               let data = out.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         let uEnv = root["u"] as? [String: Any]
@@ -1551,13 +1556,23 @@ struct SettingsTabView: View {
     }
 
     private func ed2kStatus(updateStatus: Bool = true) async {
+        // try/catch inside JS (v1.0.6): when the web page is not
+        // on the server origin yet (blank/login/maintenance) the
+        // relative fetch throws, callAsyncJavaScript surfaces it
+        // as 发生 JavaScript 异常 and the background refresh
+        // painted that over the Settings header. Return an
+        // envelope instead; background checks stay silent.
         let js = """
-        const r = await fetch('/api/ed2k', {cache: 'no-store'});
-        const d = await r.json().catch(() => null);
-        if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
-        return JSON.stringify(Object.assign({_status: 200}, d));
+        try {
+          const r = await fetch('/api/ed2k', {cache: 'no-store'});
+          const d = await r.json().catch(() => null);
+          if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
+          return JSON.stringify(Object.assign({_status: 200}, d));
+        } catch (e) {
+          return JSON.stringify({_status: 0, data: null});
+        }
         """
-        guard let out = await run("视频保护器", js),
+        guard let out = await run("视频保护器", js, quiet: !updateStatus),
               let data = out.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         if let err = Self.apiErrorText(root) {
@@ -1633,12 +1648,14 @@ struct SettingsTabView: View {
         for _ in 0..<1800 {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             let poll = """
-            const r = await fetch('/api/ed2k', {cache: 'no-store'});
-            const d = await r.json().catch(() => null);
-            if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
-            return JSON.stringify(Object.assign({_status: 200}, d));
+            try {
+              const r = await fetch('/api/ed2k', {cache: 'no-store'});
+              const d = await r.json().catch(() => null);
+              if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
+              return JSON.stringify(Object.assign({_status: 200}, d));
+            } catch (e) { return JSON.stringify({_status: 0, data: null}); }
             """
-            guard let out = await run("视频保护器", poll),
+            guard let out = await run("视频保护器", poll, quiet: true),
                   let data = out.data(using: .utf8),
                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   Self.apiErrorText(root) == nil else {

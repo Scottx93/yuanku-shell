@@ -30,8 +30,8 @@ targets:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
-        CFBundleShortVersionString: "1.0.5"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "1.0.6"
+        CFBundleVersion: "7"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
