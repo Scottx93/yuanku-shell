@@ -776,7 +776,7 @@ final class LiveTranslateController: ObservableObject {
             }
         }
         whisperRecognizer = recognizer
-        box.setOnBuffer { buffer in recognizer.append(buffer) }
+        box.setOnBuffer { buffer, _ in recognizer.append(buffer) }
         status = "Whisper 本地识别中"
         // Ready once the model context is loaded (prewarmed usually).
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -960,22 +960,26 @@ final class LiveTranslateController: ObservableObject {
             let finalAnalyzer = analyzer
             let finalFormat = format
             let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-            let clock = self.clockProvider
-            box.setOnBuffer { buffer in
+            // Per-session monotonic stamp gate (code 17 fix):
+            // SpeechAnalyzer kills the results stream when an
+            // input's bufferStartTime overlaps or precedes the
+            // previous input. The raw VLC clock does exactly
+            // that -- it sits at 0 / updates coarsely while the
+            // sout PCM already flows in 0.2s units, and buffered
+            // replay stamps are older than live ones. The gate
+            // clamps every stamp to >= previous start+duration,
+            // so the timeline is strictly non-overlapping while
+            // still following the VLC clock whenever it is ahead.
+            let stampGate = MonotonicAudioStamp()
+            box.setOnBuffer { buffer, rawStamp in
                 // Stamp each buffer with the VLC playback clock so
                 // result audioTimeRanges are in video time, not
                 // analyzer-feed time (replayed opening audio would
                 // otherwise look current). Buffered replay keeps
                 // the stamp of when it was emitted (TapBox).
-                let stamp = box.lastEmitClock
-                let startTime = stamp >= 0
-                    ? CMTime(seconds: stamp, preferredTimescale: 600) : nil
-                if let finalFormat, let converted = convert(buffer, to: finalFormat) {
-                    continuation.yield(AnalyzerInput(buffer: converted, bufferStartTime: startTime))
-                } else {
-                    continuation.yield(AnalyzerInput(buffer: buffer, bufferStartTime: startTime))
-                }
-                _ = clock
+                let out = (finalFormat.flatMap { convert(buffer, to: $0) }) ?? buffer
+                let startTime = stampGate.stamp(raw: rawStamp, buffer: out)
+                continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: startTime))
             }
             let resultsTask = Task { [weak self] in
                 do {
@@ -1090,7 +1094,7 @@ final class LiveTranslateController: ObservableObject {
         request.shouldReportPartialResults = true
         if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
         recognitionRequest = request
-        box.setOnBuffer { buffer in request.append(buffer) }
+        box.setOnBuffer { buffer, _ in request.append(buffer) }
         status = ""
         let gen = generation
         recognitionTask = rec.recognitionTask(with: request) { [weak self] result, error in
@@ -1174,16 +1178,64 @@ final class PreparedAnalyzer {
     }
 }
 
+/// Monotonic bufferStartTime gate for one SpeechAnalyzer
+/// session. Raw stamps come from the VLC playback clock, which
+/// freezes at 0 during initial buffering and updates coarsely
+/// while PCM arrives every ~0.2s, so consecutive raw stamps
+/// repeat or go backwards; SpeechAnalyzer then fails the whole
+/// results stream with SFSpeechErrorDomain code 17 ("Audio
+/// input timestamp overlaps or precedes prior audio input") and
+/// subtitles never start. Clamp each stamp to at least the
+/// previous stamp + that buffer's exact duration (CMTime
+/// rational arithmetic, no rounding overlap); a raw clock ahead
+/// of the floor (normal playback, forward seek into a fresh
+/// session) is used as-is, so result ranges stay in video time.
+final class MonotonicAudioStamp {
+    private let lock = NSLock()
+    private var nextStart: CMTime?
+    private var corrections = 0
+    func stamp(raw: Double, buffer: AVAudioPCMBuffer) -> CMTime {
+        lock.lock()
+        defer { lock.unlock() }
+        var start = raw >= 0 && raw.isFinite
+            ? CMTime(seconds: raw, preferredTimescale: 60000)
+            : (nextStart ?? .zero)
+        if let floor = nextStart, CMTimeCompare(start, floor) < 0 {
+            corrections += 1
+            if corrections == 1 || corrections % 50 == 0 {
+                AppLog.write("subtitle", "timestamp monotonic correction count=\(corrections) raw=\(String(format: "%.3f", raw)) used=\(String(format: "%.3f", floor.seconds))")
+            }
+            start = floor
+        }
+        let rate = buffer.format.sampleRate
+        let duration = rate > 0
+            ? CMTime(value: Int64(buffer.frameLength),
+                     timescale: CMTimeScale(rate.rounded()))
+            : CMTime(seconds: 0.2, preferredTimescale: 60000)
+        nextStart = CMTimeAdd(start, duration)
+        return start
+    }
+}
+
 final class TapBox {
-    /// Playback-clock provider (VLC seconds) + stamp of the most
-    /// recent emit; buffered buffers keep their emit stamp via
-    /// pendingStamps so replayed opening audio is recognisably
-    /// old and can be trimmed instead of shown seconds late.
+    /// Playback-clock provider (VLC seconds); each emit is
+    /// stamped from it and buffered buffers keep their emit
+    /// stamp via pendingStamps so replayed opening audio is
+    /// recognisably old and can be trimmed instead of shown
+    /// seconds late.
     var clockProvider: (() -> Double?)?
-    private(set) var lastEmitClock: Double = -1
     private var pendingStamps: [Double] = []
     var format: AudioStreamBasicDescription?
-    var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    /// (buffer, emit-time playback-clock stamp). The stamp is
+    /// passed explicitly, never via shared mutable state: a
+    /// concurrent emit/replay used to overwrite it between
+    /// emit and handler, feeding the analyzer out-of-order
+    /// timestamps (code 17).
+    var onBuffer: ((AVAudioPCMBuffer, Double) -> Void)?
+    /// Serializes handler delivery: buffered replay and live
+    /// emits can never interleave (live-then-replayed-old was
+    /// another code 17 source). Lock order: delivery -> pending.
+    private let deliveryLock = NSLock()
     var onFirstBuffer: (() -> Void)?
     var onSpeechEnergy: (() -> Void)?
     private var lastEnergyReport = Date.distantPast
@@ -1202,13 +1254,17 @@ final class TapBox {
     /// stale buffers from the previous video/language must never
     /// replay into a fresh recognizer).
     func clearPending() {
+        deliveryLock.lock()
         pendingLock.lock()
         pending = []; pendingFrames = 0; buffering = false
         pendingStamps = []
         onBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
         pendingLock.unlock()
+        deliveryLock.unlock()
     }
-    func setOnBuffer(_ handler: @escaping (AVAudioPCMBuffer) -> Void) {
+    func setOnBuffer(_ handler: @escaping (AVAudioPCMBuffer, Double) -> Void) {
+        deliveryLock.lock()
+        defer { deliveryLock.unlock() }
         pendingLock.lock()
         var queued = pending; pending = []; buffering = false
         var stamps = pendingStamps; pendingStamps = []
@@ -1241,8 +1297,7 @@ final class TapBox {
             AppLog.write("subtitle", "replaying buffered opening audio buffers=\(queued.count) seconds=\(String(format: "%.2f", secs))")
         }
         for (i, buffer) in queued.enumerated() {
-            if i < stamps.count { lastEmitClock = stamps[i] }
-            handler(buffer)
+            handler(buffer, i < stamps.count ? stamps[i] : -1)
         }
     }
     func emit(bufferList: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
@@ -1307,12 +1362,13 @@ final class TapBox {
                 onSpeechEnergy?()
             }
         }
-        lastEmitClock = clockProvider?() ?? -1
+        let stamp = clockProvider?() ?? -1
+        deliveryLock.lock()
         pendingLock.lock()
         let handler = onBuffer
         if handler == nil && buffering {
             pending.append(buffer)
-            pendingStamps.append(lastEmitClock)
+            pendingStamps.append(stamp)
             pendingFrames += Int(buffer.frameLength)
             // Cap by audio duration (~12s), not buffer count:
             // tap buffer sizes vary, a count cap silently held
@@ -1324,7 +1380,8 @@ final class TapBox {
             }
         }
         pendingLock.unlock()
-        handler?(buffer)
+        handler?(buffer, stamp)
+        deliveryLock.unlock()
     }
 }
 
