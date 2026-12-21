@@ -40,6 +40,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Point the drawable wrapper at the host view currently on
     /// screen (called from VLCDrawableView make/update).
     func attachDrawableHost(_ host: UIView) {
+        // While PiP floats (or is starting), SwiftUI rebuilds
+        // must not re-point the drawable at the in-app host:
+        // didSet would steal the video view back and the PiP
+        // window goes black (user 2026-12-22, build 25).
+        if isPiPActive { return }
         pipDrawable.engine = self
         // Always assign: didSet re-attaches the retained video
         // view and re-frames it to the host's current bounds.
@@ -215,6 +220,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func seek(to seconds: Double) {
+        // Seeking to exactly 0 stalls VLC at time 0 (playing
+        // state, clock never advances, subtitles held future;
+        // user log 2026-12-22). Land at 0.5s instead.
+        let seconds = max(seconds, 0.5)
         pendingTime = seconds
         // Re-anchor PCM pacing at the target and buffer from now:
         // sout will race ahead into its cache, pacing holds that
@@ -268,6 +277,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 self.isPiPActive = started
+                if !started { self.pipDrawable.attachPendingVideoView() }
                 AppLog.write("player", "vlc pip \(started ? "will start" : "did stop")")
                 self.pipController?.invalidatePlaybackState()
             }
@@ -296,6 +306,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         pipController.invalidatePlaybackState()
+        // Set BEFORE start: the state-change handler is async,
+        // and any SwiftUI update in between re-attached the
+        // video view to the in-app host -> black PiP (build 25).
+        isPiPActive = true
         pipController.startPictureInPicture()
         AppLog.write("player", "vlc pip start requested")
     }
@@ -879,7 +893,7 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
         attachPendingVideoView()
     }
 
-    private func attachPendingVideoView() {
+    func attachPendingVideoView() {
         // While PiP floats, the system owns the video view:
         // re-adding it to the in-app host (SwiftUI rebuild /
         // bounds() calls) stole it back and PiP went black
@@ -896,7 +910,7 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
     }
 
     func bounds() -> CGRect {
-        if engine?.isPiPActive == true { return hostView?.bounds ?? .zero }
+        if engine?.isPiPActive == true { return videoView?.bounds ?? hostView?.bounds ?? .zero }
         // Keep the video view filling the host even when the
         // first attach happened at zero bounds.
         if let hostView, let videoView, videoView.superview === hostView,

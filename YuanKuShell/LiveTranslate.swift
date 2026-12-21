@@ -1622,7 +1622,9 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             controller = AVPictureInPictureController(playerLayer: layer)
             controller?.delegate = self
         }
-        controller?.canStartPictureInPictureAutomaticallyFromInline = UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
+        // Manual PiP only (user 2026-12-22): backgrounding pauses
+        // playback unless the user tapped the PiP button.
+        controller?.canStartPictureInPictureAutomaticallyFromInline = false
     }
     func toggle() {
         guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
@@ -1720,17 +1722,22 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // (user screenshot 2026-12-22). Tiny + near-transparent
         // host; the PiP window renders from the sample buffers.
         host.isUserInteractionEnabled = false
+        display.isOpaque = true
+        display.backgroundColor = UIColor.black.cgColor
         if let window {
-            // Full-size, fully opaque, parked just below the
-            // window: the old 2x2 alpha-0.01 host made the PiP
-            // window itself render black/transparent (user
-            // 2026-12-22). PiP mirrors this layer hierarchy,
-            // alpha included.
-            host.frame = CGRect(x: 0, y: window.bounds.height,
-                                width: 320, height: 88)
+            // Host fills the window BEHIND the root view (every
+            // screen paints an opaque background over it), with
+            // the sample-buffer layer centred on-screen. The
+            // build-24 host parked below the window left the
+            // layer outside the visible hierarchy and the PiP
+            // window rendered black (user 2026-12-22); the old
+            // 2x2 alpha-0.01 host was black for the same reason.
+            host.frame = window.bounds
             host.alpha = 1
-            display.frame = host.bounds
-            window.addSubview(host)
+            display.frame = CGRect(x: (window.bounds.width - 320) / 2,
+                                   y: (window.bounds.height - 88) / 2,
+                                   width: 320, height: 88)
+            window.insertSubview(host, at: 0)
         }
         // Sample-buffer PiP needs a running control timebase whose
         // clock the frame PTS follow; without it the system never
@@ -2248,6 +2255,7 @@ struct LivePlayerView: View {
     @State private var seekSubtitleTarget: Double = 0
     @State private var waitHint = ""
     @State private var translationReadyLangs: Set<String> = []
+    @Environment(\.scenePhase) private var scenePhase
     @State private var manualOff = false
     @State private var manualLang: String? = nil   // nil = 自动辨识
     @State private var showSubtitleMenu = false
@@ -2562,6 +2570,23 @@ struct LivePlayerView: View {
             }
         }
         .onAppear { start() }
+        .onChange(of: scenePhase) { _, phase in
+            // Backgrounding pauses playback (user 2026-12-22)
+            // unless the user manually entered video PiP.
+            // Generation PiP does not exempt the video: it
+            // pauses while generation continues floating.
+            guard phase == .background else { return }
+            if vlcEngine.isPiPActive || PiPManager.shared.isActive {
+                AppLog.write("player", "background with manual pip, keep playing")
+                return
+            }
+            if isPlaying {
+                AppLog.write("player", "background pause (no manual pip)")
+                vlcEngine.setUserPlaying(false)
+                player?.pause()
+                isPlaying = false
+            }
+        }
         .onDisappear { waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }
@@ -2979,6 +3004,18 @@ struct LivePlayerView: View {
         return "en"
     }
     private var effectiveLang: String { manualLang ?? autoLang(for: item) }
+    /// SMB has no region classification, so auto language
+    /// guessed wrong (Japanese video recognised as English,
+    /// user 2026-12-22): SMB subtitles stay OFF until the
+    /// user manually picks a language in the 字幕 menu.
+    private var isSMBItem: Bool {
+        item.smbServerID != nil || item.url.scheme == "yuanku-smb"
+    }
+    private var subtitlesNeedManualPick: Bool { isSMBItem && manualLang == nil }
+    private var subtitlesOnUI: Bool {
+        controller.enabled || !pregenCues.isEmpty
+            || (!manualOff && defaultTranslateEnabled && !subtitlesNeedManualPick)
+    }
     private var targetName: String { targetLanguage == "zh-Hant" ? "繁体中文" : "简体中文" }
     /// No translation session needed when source script == target
     /// (中文原声→简体, 粤语→繁体 show the original directly;
@@ -3001,7 +3038,9 @@ struct LivePlayerView: View {
                     Image(systemName: "sparkles").font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("AI 字幕").font(.title3.weight(.semibold))
-                        Text("\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
+                        Text(subtitlesNeedManualPick
+                             ? "未开启 · 请手动选择识别语言"
+                             : "\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
                             .font(.subheadline).foregroundColor(.secondary)
                     }
                     Spacer()
@@ -3013,7 +3052,7 @@ struct LivePlayerView: View {
                 .padding(.horizontal, 20).padding(.top, 22).padding(.bottom, 16)
                 Divider().padding(.horizontal, 20)
                 Button {
-                    if controller.enabled || !pregenCues.isEmpty || pregenGenerating || !manualOff && defaultTranslateEnabled {
+                    if subtitlesOnUI || pregenGenerating {
                         manualOff = true
                         translateGeneration += 1
                         controller.stop()
@@ -3029,14 +3068,14 @@ struct LivePlayerView: View {
                     }
                 } label: {
                     VStack(spacing: 6) {
-                        Image(systemName: (controller.enabled || !manualOff && defaultTranslateEnabled)
+                        Image(systemName: subtitlesOnUI
                               ? "stop.circle.fill" : "play.circle.fill")
                             .font(.system(size: 34))
-                        Text((controller.enabled || !manualOff && defaultTranslateEnabled)
+                        Text(subtitlesOnUI
                              ? "关闭 AI 字幕" : "开启 AI 字幕")
                             .font(.body.weight(.medium))
                     }
-                    .foregroundColor((controller.enabled || !manualOff && defaultTranslateEnabled) ? .red : .accentColor)
+                    .foregroundColor(subtitlesOnUI ? .red : .accentColor)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
                 }
@@ -3085,9 +3124,33 @@ struct LivePlayerView: View {
                         .padding(.horizontal, 20).padding(.bottom, 6)
                 }
                 if pregenGenerating {
-                    // Progress lives in Settings only (user
-                    // 2026-12-22): nothing over playback.
-                    Text("字幕生成中，进度在设置里看")
+                    // Progress in BOTH places (user 2026-12-22):
+                    // here in the 字幕 menu and in 设置 › AI 字幕;
+                    // never as an overlay over playback.
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(pregenPhase.isEmpty ? "生成字幕中…" : pregenPhase)
+                            .font(.footnote.weight(.semibold))
+                        ProgressView(value: pregenProgress)
+                        HStack {
+                            Text("\(Int(pregenProgress * 100))%")
+                                .font(.caption).foregroundColor(.secondary)
+                            Text(pregenManager.title)
+                                .font(.caption).foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            if pregenPiPEnabled {
+                                Button { enterPregenPiP() } label: {
+                                    Image(systemName: "pip.enter")
+                                }
+                                .accessibilityLabel("字幕生成小窗")
+                            }
+                            Button("取消") { cancelPregen(fallbackToLive: true) }
+                                .font(.footnote.weight(.semibold))
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                } else if subtitlesNeedManualPick {
+                    Text("SMB 播放请先在下方手动选择识别语言，再开启或生成字幕。")
                         .font(.footnote).foregroundColor(.secondary)
                         .padding(.horizontal, 20).padding(.vertical, 10)
                 } else {
@@ -3153,8 +3216,8 @@ struct LivePlayerView: View {
                     // Checkmark always sits on the language actually in
                     // use: the resolved auto language, or the manual pick.
                     modelRow(title: langName(lang), subtitle: nil,
-                             selected: effectiveLang == lang && !manualOff,
-                             autoBadge: manualLang == nil && effectiveLang == lang,
+                             selected: effectiveLang == lang && !manualOff && !subtitlesNeedManualPick,
+                             autoBadge: manualLang == nil && effectiveLang == lang && !isSMBItem,
                              statusLabel: statusLabel(for: lang)) {
                         manualLang = lang; manualOff = false
                         // 未下载: tapping triggers the system download
@@ -3318,7 +3381,7 @@ struct LivePlayerView: View {
     /// still happens solely from the 生成字幕 button.
     @discardableResult
     private func loadLocalPregenIfExists() -> Bool {
-        guard !manualOff, defaultTranslateEnabled else { return false }
+        guard !manualOff, defaultTranslateEnabled, !subtitlesNeedManualPick else { return false }
         // Highest remaining tier first; legacy Medium tracks
         // (model removed in v5.7) still load via the raw key.
         for modelRaw in ["small", "base", "medium"] {
@@ -3393,6 +3456,7 @@ struct LivePlayerView: View {
         controller.clearSubtitles()
         lastSent = ""; pendingTranslationText = ""
         guard defaultTranslateEnabled || force, !manualOff,
+              !subtitlesNeedManualPick,
               useVLC || player != nil else {
             if controller.enabled { controller.stop() }
             if waitingForSubtitles { finishSubtitleWait(hint: nil) }
@@ -3682,7 +3746,7 @@ struct LivePlayerView: View {
         }
         // Pre-warm recognition + translation for this video and the
         // next in order, before either starts playing.
-        if defaultTranslateEnabled && !manualOff {
+        if defaultTranslateEnabled && !manualOff && !subtitlesNeedManualPick {
             controller.warmUp(lang: effectiveLang) // prewarm kept in VLC mode too
             prewarmTranslation(lang: effectiveLang)
             if items.indices.contains(index + 1) {
@@ -3711,7 +3775,7 @@ struct LivePlayerView: View {
             // Prewarm while the user is still dragging so the
             // recognizer + translation session are hot on release
             // instead of cold-starting in endScrub.
-            if pregenCues.isEmpty && !manualOff {
+            if pregenCues.isEmpty && !manualOff && !subtitlesNeedManualPick {
                 controller.warmUp(lang: effectiveLang)
                 prewarmTranslation(lang: effectiveLang)
             }
@@ -3748,6 +3812,9 @@ struct LivePlayerView: View {
     private func endScrub() {
         scrubbing = false
         vlcEngine.alignmentSuspended = false
+        // Dragging to exactly 0 stalls VLC at time 0 (user log
+        // 2026-12-22); land at 0.5s.
+        if scrubValue < 0.5 { scrubValue = 0.5 }
         if useVLC {
             current = scrubValue
             seekSubtitleStartAt = Date()

@@ -423,7 +423,7 @@ struct SettingsTabView: View {
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
                         Toggle("字幕生成小窗模式", isOn: $pregenPiPEnabled)
-                        Text("视频小窗：VLC 播放时可小窗并切到其他 App（小窗只显示画面）。字幕生成小窗：生成字幕时点小窗图标进入加高小窗，显示 App 图标、标题和生成百分比，进入时视频暂停、只显示字幕小窗不开视频小窗，可切到其他 App 继续生成。")
+                        Text("视频小窗：播放时手动点小窗图标进入小窗并切到其他 App（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：生成字幕时点小窗图标进入加高小窗，显示 App 图标、标题和生成百分比，进入时视频暂停、只显示字幕小窗不开视频小窗，可切到其他 App 继续生成。生成进度在设置和播放页字幕菜单里都能看。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
