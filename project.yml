@@ -29,24 +29,23 @@ targets:
         product: SwiftWhisper
       - package: VLCKit
         product: VLCKit
+      # FFmpeg binary xcframeworks: no embed flag - Xcode auto-embeds dynamic
+      # SPM binary products in app targets (same as VLCKit above); XcodeGen
+      # embed:true adds a second copy phase and the embed copy fails.
       - package: FFmpegBuild
         product: AetherLibavformat
-        embed: true
       - package: FFmpegBuild
         product: AetherLibavcodec
-        embed: true
       - package: FFmpegBuild
         product: AetherLibavutil
-        embed: true
       - package: FFmpegBuild
         product: AetherLibswresample
-        embed: true
     info:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "12"
+        CFBundleVersion: "13"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
