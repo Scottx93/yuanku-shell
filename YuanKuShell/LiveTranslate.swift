@@ -1346,7 +1346,7 @@ final class TapBox {
         let rate = queued.first?.format.sampleRate ?? 0
         if rate > 0 {
             var total = queued.reduce(0) { $0 + Int($1.frameLength) }
-            let keep = Int(rate * 6.0) // seek/startup burst: future-hold gates display
+            let keep = Int(rate * 3.0) // seek burst: match 3s boost lead, not 6s ahead
             var dropped = 0
             while total > keep, queued.count > 1 {
                 total -= Int(queued.removeFirst().frameLength)
@@ -1398,7 +1398,10 @@ final class TapBox {
         var clock = clockProvider?() ?? .infinity
         let boosting = Date() < seekBoostUntil
         if boosting, let pacingBase { clock = max(clock, pacingBase) }
-        let lead = boosting ? 8.0 : pacingLeadSec
+        // Boost lead 3s (was 8s): 8s-ahead audio produced
+        // translations held so long the next seek superseded
+        // them and no subtitle ever showed (log 2026-12-22).
+        let lead = boosting ? 3.0 : pacingLeadSec
         var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
         while let head = pacingQueue.first, head.end <= clock + lead {
             out.append(head)
@@ -1718,8 +1721,15 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // host; the PiP window renders from the sample buffers.
         host.isUserInteractionEnabled = false
         if let window {
-            host.frame = CGRect(x: 0, y: window.bounds.height - 2, width: 2, height: 2)
-            host.alpha = 0.01
+            // Full-size, fully opaque, parked just below the
+            // window: the old 2x2 alpha-0.01 host made the PiP
+            // window itself render black/transparent (user
+            // 2026-12-22). PiP mirrors this layer hierarchy,
+            // alpha included.
+            host.frame = CGRect(x: 0, y: window.bounds.height,
+                                width: 320, height: 88)
+            host.alpha = 1
+            display.frame = host.bounds
             window.addSubview(host)
         }
         // Sample-buffer PiP needs a running control timebase whose
@@ -1794,7 +1804,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            self.hostView?.alpha = 0
+            // Never fade the host: PiP mirrors its alpha and
+            // the floating window goes black.
+            self.hostView?.alpha = 1
+            self.enqueueFrame()
             AppLog.write("pregen", "pregen pip will start")
         }
     }
@@ -2855,9 +2868,7 @@ struct LivePlayerView: View {
                     if Task.isCancelled { return }
                     let done = await MainActor.run { () -> Bool in
                         guard futureSubtitleGen == controller.generation,
-                              !futureSubtitleText.isEmpty,
-                              controller.original == futureSubtitleSource
-                                || controller.original.hasPrefix(futureSubtitleSource)
+                              !futureSubtitleText.isEmpty
                         else {
                             futureSubtitleText = ""; futureSubtitleSource = ""
                             futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
@@ -3074,28 +3085,11 @@ struct LivePlayerView: View {
                         .padding(.horizontal, 20).padding(.bottom, 6)
                 }
                 if pregenGenerating {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(pregenPhase.isEmpty ? "生成字幕中…" : pregenPhase)
-                            .font(.footnote.weight(.semibold))
-                        ProgressView(value: pregenProgress)
-                        if pregenManager.videoID != pregenVideoID {
-                            Text(pregenManager.title).font(.caption)
-                                .foregroundColor(.secondary).lineLimit(1)
-                        }
-                        HStack {
-                            Text("\(Int(pregenProgress * 100))%").font(.caption)
-                            Spacer()
-                            if pregenPiPEnabled {
-                                Button { enterPregenPiP() } label: {
-                                    Image(systemName: "pip.enter")
-                                }
-                                .accessibilityLabel("字幕生成小窗")
-                            }
-                            Button("取消") { cancelPregen(fallbackToLive: true) }
-                                .font(.footnote.weight(.semibold))
-                        }
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    // Progress lives in Settings only (user
+                    // 2026-12-22): nothing over playback.
+                    Text("字幕生成中，进度在设置里看")
+                        .font(.footnote).foregroundColor(.secondary)
+                        .padding(.horizontal, 20).padding(.vertical, 10)
                 } else {
                     Button {
                         showSubtitleMenu = false

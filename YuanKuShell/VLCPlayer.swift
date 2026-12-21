@@ -880,6 +880,11 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
     }
 
     private func attachPendingVideoView() {
+        // While PiP floats, the system owns the video view:
+        // re-adding it to the in-app host (SwiftUI rebuild /
+        // bounds() calls) stole it back and PiP went black
+        // (user 2026-12-22, video + generation PiP black).
+        guard engine?.isPiPActive != true else { return }
         guard let hostView, let view = videoView else { return }
         if view.superview !== hostView {
             hostView.addSubview(view)
@@ -891,6 +896,7 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
     }
 
     func bounds() -> CGRect {
+        if engine?.isPiPActive == true { return hostView?.bounds ?? .zero }
         // Keep the video view filling the host even when the
         // first attach happened at zero bounds.
         if let hostView, let videoView, videoView.superview === hostView,

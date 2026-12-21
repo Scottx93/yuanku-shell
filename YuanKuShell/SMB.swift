@@ -434,7 +434,8 @@ enum SMBStreaming {
     /// Build a player item that streams the SMB file by byte range, so
     /// seeking works without downloading the whole file. Only the ranges
     /// AVPlayer asks for are read; nothing is cached to disk here.
-    static func makeAsset(for item: PlaylistItem) -> AVURLAsset? {
+    static func makeAsset(for rawItem: PlaylistItem) -> AVURLAsset? {
+        let item = repaired(rawItem)
         guard let serverID = item.smbServerID,
               let share = item.smbShare, let path = item.smbPath,
               let config = SMBStore.configFromDefaults(id: serverID) else { return nil }
@@ -452,7 +453,30 @@ enum SMBStreaming {
         return asset
     }
 
-    static func descriptor(for item: PlaylistItem) -> SMBMediaDescriptor? {
+    /// Rebuild SMB fields from the yuanku-smb:// placeholder
+    /// when the playlist item lost them (cover presented before
+    /// the playlist state landed: VLC got the placeholder and
+    /// errored instantly, user 2026-12-22). Host = server UUID,
+    /// path = /share/relative/path.
+    static func repaired(_ item: PlaylistItem) -> PlaylistItem {
+        guard item.smbServerID == nil,
+              item.url.scheme == "yuanku-smb",
+              let host = item.url.host,
+              let serverID = UUID(uuidString: host) else { return item }
+        let parts = item.url.path.split(separator: "/").map {
+            String($0).removingPercentEncoding ?? String($0)
+        }
+        guard let share = parts.first, parts.count > 1 else { return item }
+        var fixed = item
+        fixed.smbServerID = serverID
+        fixed.smbShare = share
+        fixed.smbPath = parts.dropFirst().joined(separator: "/")
+        AppLog.write("player", "smb item repaired from placeholder share=\(share) name=\(item.title)")
+        return fixed
+    }
+
+    static func descriptor(for rawItem: PlaylistItem) -> SMBMediaDescriptor? {
+        let item = repaired(rawItem)
         guard let serverID = item.smbServerID,
               let share = item.smbShare, let path = item.smbPath,
               let config = SMBStore.configFromDefaults(id: serverID) else {
@@ -1109,7 +1133,18 @@ struct SMBBrowseView: View {
                 region: SMBClient.region(config: config, share: share, path: path, name: video.name),
                 smbServerID: config.id, smbShare: share, smbPath: videoPath, smbSize: video.size)
         }
-        playItem = playlist.first { $0.title == entry.name }
+        let chosen = playlist.first { $0.title == entry.name }
+        // Wait for the SMB connection to answer before
+        // presenting, and let the playlist state land first:
+        // presenting in the same update raced and the player
+        // sometimes got a bare placeholder item (2026-12-22).
+        Task { @MainActor in
+            _ = try? await SMBClient.listDirectory(
+                config: config, password: SMBKeychain.password(for: config.id),
+                share: share, path: path)
+            AppLog.write("player", "smb connection ready, presenting name=\(entry.name)")
+            playItem = chosen
+        }
     }
 }
 

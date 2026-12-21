@@ -191,32 +191,6 @@ struct ContentView: View {
             AddStorageView { url, list in playlist = list; playerURL = url }
         }
         .preferredColorScheme(preferredScheme)
-        // Background pregeneration progress while browsing
-        // (player closed): generation continues, cancel here.
-        .overlay(alignment: .bottom) {
-            if pregenManager.generating && playerURL == nil {
-                HStack(spacing: 10) {
-                    ProgressView(value: pregenManager.progress)
-                        .frame(width: 70)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("后台生成字幕 \(Int(pregenManager.progress * 100))%")
-                            .font(.footnote.weight(.semibold))
-                        Text(pregenManager.title)
-                            .font(.caption).foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    Button { pregenManager.enterPiP() } label: {
-                        Image(systemName: "pip.enter")
-                    }
-                    .accessibilityLabel("字幕生成小窗")
-                    Button("取消") { pregenManager.cancel() }
-                        .font(.footnote.weight(.semibold))
-                }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.horizontal, 16).padding(.bottom, 96)
-            }
-        }
         .onChange(of: scenePhase) { _, phase in
             // Leaving the app mid-generation: float the PiP so
             // iOS does not suspend the job (if enabled).
@@ -320,6 +294,7 @@ struct SettingsTabView: View {
     @State private var showAppLog = false
     @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
+    @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.colorScheme) private var colorScheme
 
 
@@ -389,6 +364,31 @@ struct SettingsTabView: View {
                         Label("AI 字幕翻译", systemImage: "sparkles").font(.headline)
                         Text("播放时在本机识别原声并翻译为简体或繁体中文字幕。")
                             .font(.footnote).foregroundColor(.secondary)
+                        if pregenManager.generating {
+                            // Generation progress lives here only
+                            // (user 2026-12-22), never over playback.
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(pregenManager.phase.isEmpty ? "生成字幕中…" : pregenManager.phase)
+                                    .font(.footnote.weight(.semibold))
+                                ProgressView(value: pregenManager.progress)
+                                HStack {
+                                    Text("\(Int(pregenManager.progress * 100))%")
+                                        .font(.caption).foregroundColor(.secondary)
+                                    Text(pregenManager.title)
+                                        .font(.caption).foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if pregenPiPEnabled {
+                                        Button { pregenManager.enterPiP() } label: {
+                                            Image(systemName: "pip.enter")
+                                        }
+                                        .accessibilityLabel("字幕生成小窗")
+                                    }
+                                    Button("取消") { pregenManager.cancel() }
+                                        .font(.footnote.weight(.semibold))
+                                }
+                            }
+                        }
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
