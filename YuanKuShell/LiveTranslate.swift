@@ -804,7 +804,7 @@ final class LiveTranslateController: ObservableObject {
                 AppLog.write("subtitle", "attach tap failed, loading tracks and retrying")
                 let gen0 = gen, lang0 = lang
                 Task { [weak self] in
-                    _ = try? await item.asset.loadTracks(withMediaType: .audio)
+                    _ = try? await item?.asset.loadTracks(withMediaType: .audio)
                     await MainActor.run {
                         guard let self, self.enabled, self.generation == gen0,
                               self.sourceLang == lang0 else { return }
