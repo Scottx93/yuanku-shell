@@ -3485,7 +3485,7 @@ struct LivePlayerView: View {
         vlcEngine.onFailed = {
             AppLog.write("player", "fallback to AVPlayer picture name=\(item.title)")
             vlcFallbackToAV = true
-            if player?.currentItem?.asset.url.scheme == "yuanku-empty" {
+            if (player?.currentItem?.asset as? AVURLAsset)?.url.scheme == "yuanku-empty" {
                 let real = SMBStreaming.makeItem(for: item)
                     ?? PlayerPrecacheManager.shared.preparedItem(for: item.url)
                     ?? AVPlayerItem(url: item.url)
