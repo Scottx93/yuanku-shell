@@ -30,14 +30,23 @@ targets:
       - package: VLCKit
         product: VLCKit
       - package: FFmpegBuild
-        product: AetherFFmpegBuild
+        product: AetherLibavformat
+        embed: true
+      - package: FFmpegBuild
+        product: AetherLibavcodec
+        embed: true
+      - package: FFmpegBuild
+        product: AetherLibavutil
+        embed: true
+      - package: FFmpegBuild
+        product: AetherLibswresample
         embed: true
     info:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "11"
+        CFBundleVersion: "12"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
