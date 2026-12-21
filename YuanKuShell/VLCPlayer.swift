@@ -571,41 +571,73 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func load(url: URL) {
         Task { @MainActor in
-            let cookies = await Self.cookies(for: url)
+            // Cookies only for HTTP(S), with a hard 2s cap:
+            // SMB/local never waited on the web cookie store,
+            // and a slow store must not delay first picture
+            // (black screen, build 17).
+            let isHTTP = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+            var cookies: [HTTPCookie] = []
+            if isHTTP {
+                cookies = await withTaskGroup(of: [HTTPCookie].self) { group in
+                    group.addTask { await Self.cookies(for: url) }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        return []
+                    }
+                    let first = await group.next() ?? []
+                    group.cancelAll()
+                    return first
+                }
+            }
             guard self.loadingURL == url else { return }
             self.loadingURL = nil
             self.currentURL = url
-            guard let media = VLCMedia(url: url) else {
+            // Small start cache: 10s network-caching made VLC
+            // buffer on a black screen before first picture.
+            // 2s LAN / 1.5s cellular starts fast; the stall
+            // watchdog + seek boost cover dips.
+            let cacheMs = PlayerPrecacheManager.shared.isCellular ? 1500 : 2000
+            func makeMedia(soutFIFO: String?, startTime: Double) -> VLCMedia? {
+                guard let media = VLCMedia(url: url) else { return nil }
+                if let host = url.host {
+                    for cookie in cookies {
+                        _ = media.storeCookie(
+                            "\(cookie.name)=\(cookie.value)", forHost: host,
+                            path: cookie.path.isEmpty ? "/" : cookie.path)
+                    }
+                }
+                media.addOption(":network-caching=\(cacheMs)")
+                media.addOption(":file-caching=\(cacheMs)")
+                media.addOption(":live-caching=\(cacheMs)")
+                media.addOption(":avcodec-hw=any")
+                if let fifo = soutFIFO {
+                    media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
+                }
+                if startTime > 1 {
+                    media.addOption(":start-time=\(Int(startTime))")
+                }
+                return media
+            }
+            guard let media = makeMedia(soutFIFO: nil,
+                                        startTime: self.pendingTime) else {
                 AppLog.write("player", "vlc media nil \(url.lastPathComponent)")
                 return
             }
-            // Login cookies: libVLC has its own cookie jar and
-            // ignores iOS/WKWebView storage, so without this the
-            // server redirects VLC to the login page.
-            if let host = url.host {
-                for cookie in cookies {
-                    _ = media.storeCookie("\(cookie.name)=\(cookie.value)",
-                                          forHost: host,
-                                          path: cookie.path.isEmpty ? "/" : cookie.path)
-                }
-            }
-            // Automatic cache (v1.0.3, Infuse-style): 10s on
-            // Wi-Fi/LAN rides out dips for 4K (500ms/3s starved
-            // it: black screen, length 0, stalls); 3s on
-            // cellular so playback starts sooner and less
-            // mobile data is buffered ahead. Dual-engine
-            // alignment holds the muted AVPlayer subtitle
-            // source until VLC sound catches up.
-            let cacheMs = PlayerPrecacheManager.shared.isCellular ? 3000 : 10000
-            media.addOption(":network-caching=\(cacheMs)")
-            media.addOption(":file-caching=\(cacheMs)")
-            media.addOption(":live-caching=\(cacheMs)")
-            media.addOption(":avcodec-hw=any")
-            // v2.0: independent FFmpeg audio pipeline first
-            // (real PTS, own seek/cancel, range-chunk cache).
-            // Wait briefly for it to open before starting VLC
-            // so the sout fallback decision is made in this
-            // load; LAN opens are fast, timeout = fallback.
+            guard !self.fallbackStopped else { return }
+            // Picture FIRST: VLC plays immediately; the FFmpeg
+            // subtitle pipeline opens concurrently instead of
+            // blocking first frame for up to 8s (build 17).
+            self.player.media = media
+            self.player.rate = self.pendingRate
+            self.player.audio?.isMuted = false
+            self.player.audio?.volume = 100
+            self.loadedAt = Date()
+            self.lastSeekAt = Date()
+            self.lastVlcTime = 0
+            self.lastVlcAdvanceAt = Date()
+            if self.pendingPlaying { self.player.play() }
+            AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", self.pendingTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil) cacheMs=\(cacheMs)")
+
             self.ffmpegAudio.stop()
             self.ffmpegActive = false
             let cookieHeader = cookies
@@ -625,58 +657,39 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.ffmpegAudio.onPCM = { data, pts in
                 box.emitPCM16(data, pts: pts)
             }
-            let ffmpegReady = await withCheckedContinuation {
-                (cont: CheckedContinuation<Bool, Never>) in
-                var resumed = false
-                let lock = NSLock()
-                func resumeOnce(_ v: Bool) {
-                    lock.lock()
-                    if resumed { lock.unlock(); return }
-                    resumed = true
-                    lock.unlock()
-                    cont.resume(returning: v)
+            let startAt = self.pendingTime
+            self.ffmpegAudio.start(
+                url: url, headers: headers, startTime: startAt,
+                smb: self.pendingSMB) { [weak self] ok in
+                Task { @MainActor in
+                    guard let self, self.currentURL == url,
+                          !self.fallbackStopped else { return }
+                    self.ffmpegActive = ok
+                    AppLog.write("player",
+                        "subtitle audio source=\(ok ? "ffmpeg-pts" : "sout-fallback") file=\(url.lastPathComponent)")
+                    if ok { return }
+                    // FFmpeg could not open: reload once with
+                    // the sout tap at the current position so
+                    // realtime subtitles still work. Picture
+                    // was never held waiting for this decision.
+                    guard let fifo = self.makeAudioFIFO(),
+                          let soutMedia = makeMedia(
+                            soutFIFO: fifo,
+                            startTime: max(Double(self.player.time.intValue) / 1000, startAt))
+                    else {
+                        AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
+                        return
+                    }
+                    self.startAudioTail(path: fifo)
+                    self.player.media = soutMedia
+                    self.player.rate = self.pendingRate
+                    self.player.audio?.isMuted = false
+                    self.player.audio?.volume = 100
+                    self.loadedAt = Date()
+                    if self.pendingPlaying { self.player.play() }
+                    AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", Double(self.player.time.intValue) / 1000))")
                 }
-                self.ffmpegAudio.start(
-                    url: url, headers: headers,
-                    startTime: self.pendingTime,
-                    smb: self.pendingSMB) { ok in
-                    resumeOnce(ok)
-                }
-                DispatchQueue.global().asyncAfter(
-                    deadline: .now() + 8) { resumeOnce(false) }
             }
-            guard self.currentURL == url else {
-                self.ffmpegAudio.stop()
-                return
-            }
-            self.ffmpegActive = ffmpegReady
-            AppLog.write("player",
-                "subtitle audio source=\(ffmpegReady ? "ffmpeg-pts" : "sout-fallback") file=\(url.lastPathComponent)")
-            if ffmpegReady {
-                // No sout branch: VLC decodes picture+sound only.
-            } else if let fifo = self.makeAudioFIFO() {
-                // No sout-keep (v1.0.8): a kept sout instance
-                // outlives the media/FIFO it was built for and can
-                // feed stale PCM into the next video's queue.
-                media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
-                self.startAudioTail(path: fifo)
-            } else {
-                AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
-            }
-            if self.pendingTime > 1 {
-                media.addOption(":start-time=\(Int(self.pendingTime))")
-            }
-            guard !self.fallbackStopped else { return }
-            self.player.media = media
-            self.player.rate = self.pendingRate
-            self.player.audio?.isMuted = false
-            self.player.audio?.volume = 100
-            self.loadedAt = Date()
-            self.lastSeekAt = Date()
-            self.lastVlcTime = 0
-            self.lastVlcAdvanceAt = .distantPast
-            if self.pendingPlaying { self.player.play() }
-            AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", self.pendingTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil)")
         }
     }
 
