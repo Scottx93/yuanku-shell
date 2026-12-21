@@ -12,10 +12,12 @@ import Darwin
 /// branch transcodes the same decoded audio to 16kHz mono s16le
 /// PCM written to a FIFO, which a tail reader feeds into the
 /// recognizer (TapBox.emitPCM16). No second muted AVPlayer
-/// streams the file, so there is no dual-clock alignment, no
-/// hold/seek correction and no dual-stream bandwidth contention
-/// -- the failure mode behind the 4K subtitle stalls. Recognizer
-/// prewarm is retained (controller.warmUp before start).
+/// streams the file. NOTE (v1.0.8): the sout branch is not a
+/// synchronous tap -- it decodes the network cache ahead at
+/// 4-5x realtime while the picture buffers, so TapBox paces PCM
+/// release against the picture clock and the view holds future
+/// subtitles; single-engine alone did not synchronise them.
+/// Recognizer prewarm is retained (controller.warmUp).
 /// AVPlayer remains only as a fallback if VLC fails to open.
 final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     let player = VLCMediaPlayer()
@@ -89,7 +91,26 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// subtitle controller consumes it in single-engine mode.
     let subtitleAudioBox = TapBox()
     private var audioFIFOPath: String?
-    private var audioTapGeneration = 0
+    /// FIFO reader generation, read on the reader thread and
+    /// bumped on the main thread (load/stop): lock-protected so a
+    /// stale reader can never emit previous-video PCM.
+    private let tapGenLock = NSLock()
+    private var _audioTapGeneration = 0
+    private var audioTapGeneration: Int {
+        get { tapGenLock.lock(); defer { tapGenLock.unlock() }
+              return _audioTapGeneration }
+        set { tapGenLock.lock(); _audioTapGeneration = newValue
+              tapGenLock.unlock() }
+    }
+    /// Seek state machine (v1.0.8): armed by seek(), landed when
+    /// the clock advances past the target playing; stalls nudge
+    /// play at 4s, re-seek once at 8s, give up at 16s (logged).
+    private var seekTarget: Double?
+    private var seekArmedAt = Date.distantPast
+    private var seekStage = 0
+    private var lastClockValue: Double = -1
+    private var lastClockAdvanceAt = Date()
+    private var lastStallNudgeAt = Date.distantPast
     private var pendingTime: Double = 0
     private var pendingPlaying = false
     private var pendingRate: Float = 1
@@ -107,10 +128,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             loadingURL = url
             retries = 0
             failedNotified = false
-            // New video: drop any PCM from the previous one and
+            // New video: drop any PCM from the previous one,
+            // re-anchor PCM pacing at the start position and
             // buffer opening audio until the recognizer attaches.
             subtitleAudioBox.clearPending()
+            subtitleAudioBox.resetPacing(baseTime: max(time, 0))
             subtitleAudioBox.buffering = true
+            seekTarget = nil; seekStage = 0
+            lastClockValue = -1; lastClockAdvanceAt = Date()
             if isHoldingAV { avSetPlaying?(true, rate) }
             isHoldingAV = false
             lastAvTime = -1
@@ -139,6 +164,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         userPlaying = playing
         pendingPlaying = playing
         isHoldingAV = false
+        // Seek made while paused: the stall watchdog clock starts
+        // when playback actually resumes, not at the seek.
+        if playing, seekTarget != nil {
+            seekArmedAt = Date(); seekStage = 0
+            lastClockAdvanceAt = Date()
+        }
         if playing {
             if !player.isPlaying { player.play() }
         } else {
@@ -157,8 +188,31 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func seek(to seconds: Double) {
         pendingTime = seconds
+        // Re-anchor PCM pacing at the target and buffer from now:
+        // sout will race ahead into its cache, pacing holds that
+        // audio until the picture clock advances from here.
+        subtitleAudioBox.resetPacing(baseTime: max(seconds, 0))
+        subtitleAudioBox.buffering = true
+        seekTarget = max(seconds, 0)
+        seekArmedAt = Date()
+        seekStage = 0
+        lastClockValue = -1
+        lastClockAdvanceAt = Date()
         player.time = VLCTime(int: Int32(max(seconds, 0) * 1000))
         lastSeekAt = Date()
+        AppLog.write("player", "vlc seek target=\(String(format: "%.1f", seconds)) state=\(Self.stateName(player.state))")
+    }
+    static func stateName(_ state: VLCMediaPlayerState) -> String {
+        switch state {
+        case .stopped: return "stopped"
+        case .opening: return "opening"
+        case .buffering: return "buffering"
+        case .playing: return "playing"
+        case .paused: return "paused"
+        case .stopping: return "stopping"
+        case .error: return "error"
+        @unknown default: return "unknown\(state.rawValue)"
+        }
     }
     func setRate(_ rate: Float) {
         pendingRate = rate
@@ -224,7 +278,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     // fresh (VideoLAN example does the same).
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
         pipController?.invalidatePlaybackState()
-        AppLog.write("player", "vlc state changed state=\(newState.rawValue) time=\(player.time.intValue) length=\(player.media?.length.intValue ?? 0)")
+        AppLog.write("player", "vlc state changed state=\(Self.stateName(newState))(\(newState.rawValue)) time=\(player.time.intValue) length=\(player.media?.length.intValue ?? 0)")
         if newState == .error {
             AppLog.write("player", "vlc ERROR url=\(currentURL?.lastPathComponent ?? "?")")
         }
@@ -268,6 +322,49 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let vlcDuration = Double(player.media?.length.intValue ?? 0) / 1000
         onClock?(vlcNow, vlcDuration,
                  player.state == .playing || player.isPlaying)
+        // Clock-advance tracking + seek/stall watchdog (v1.0.8).
+        // The old watchdog only fired near 0s, so a seek landing
+        // stuck at e.g. 137s buffered forever with subtitles
+        // running ahead. Runs in single-engine mode too.
+        if vlcNow > lastClockValue + 0.05 {
+            lastClockValue = vlcNow
+            lastClockAdvanceAt = Date()
+        }
+        if userPlaying, !alignmentSuspended {
+            let now = Date()
+            if let target = seekTarget {
+                let elapsed = now.timeIntervalSince(seekArmedAt)
+                if vlcNow > target + 0.3, player.state == .playing {
+                    AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
+                    seekTarget = nil; seekStage = 0
+                } else if elapsed > 4, seekStage == 0 {
+                    seekStage = 1
+                    if !player.isPlaying { player.play() }
+                    AppLog.write("player", "vlc seek stall nudge play target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", elapsed))")
+                } else if elapsed > 8, seekStage == 1 {
+                    seekStage = 2
+                    player.time = VLCTime(int: Int32(target * 1000))
+                    player.play()
+                    lastSeekAt = now
+                    AppLog.write("player", "vlc seek stall re-seek target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state))")
+                } else if elapsed > 16, seekStage == 2 {
+                    seekStage = 3
+                    seekTarget = nil
+                    AppLog.write("player", "vlc seek stall gave up target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state))")
+                }
+            } else if currentURL != nil,
+                      now.timeIntervalSince(lastClockAdvanceAt) > 5,
+                      now.timeIntervalSince(loadedAt) > 5,
+                      now.timeIntervalSince(lastStallNudgeAt) > 5,
+                      player.state != .playing {
+                // General stall (not a seek): picture clock frozen
+                // while the user wants playback. Nudge play; never
+                // reload/seek here (that rebuffers 4K).
+                lastStallNudgeAt = now
+                if !player.isPlaying { player.play() }
+                AppLog.write("player", "vlc stall nudge play vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) frozenSec=\(String(format: "%.1f", now.timeIntervalSince(lastClockAdvanceAt)))")
+            }
+        }
         if avUnsupported {
             // VLC-only: watchdog reload if it never starts, but
             // never hold/seek against the dead AVPlayer clock.
@@ -465,8 +562,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // tail reader feeds to the recognizer. Same decode,
             // same clock as the heard audio.
             if let fifo = self.makeAudioFIFO() {
+                // No sout-keep (v1.0.8): a kept sout instance
+                // outlives the media/FIFO it was built for and can
+                // feed stale PCM into the next video's queue.
                 media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
-                media.addOption(":sout-keep")
                 self.startAudioTail(path: fifo)
             } else {
                 AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
@@ -522,7 +621,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func startAudioTail(path: String) {
         let gen = audioTapGeneration
         let box = subtitleAudioBox
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // Opening a FIFO for reading blocks until VLC's sout
             // writer opens it; that is expected and off-main.
             let fd = open(path, O_RDONLY)
@@ -537,6 +636,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             while true {
                 let n = read(fd, &chunk, chunk.count)
                 if n > 0 {
+                    // Stale reader (new video / stop bumped the
+                    // generation): never emit previous-video PCM
+                    // into the current queue.
+                    if gen != (self?.audioTapGeneration ?? -1) {
+                        AppLog.write("player", "vlc audio tap stale reader dropped gen=\(gen) current=\(self?.audioTapGeneration ?? -1)")
+                        break
+                    }
                     total += n
                     pending.append(contentsOf: chunk[..<n])
                     // Emit ~0.2s units (6400 bytes @16kHz s16 mono)
@@ -565,6 +671,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         audioTapGeneration += 1
         if let path = audioFIFOPath { unlink(path); audioFIFOPath = nil }
         subtitleAudioBox.clearPending()
+        subtitleAudioBox.resetPacing(baseTime: nil)
+        seekTarget = nil; seekStage = 0
         stopPiP()
         pipController = nil
         timer?.invalidate()

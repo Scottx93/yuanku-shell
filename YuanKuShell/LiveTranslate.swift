@@ -1027,7 +1027,7 @@ final class LiveTranslateController: ObservableObject {
                 // (stall watchdog is the backstop for quiet scenes;
                 // autoRecover's exponential cooldown paces repeats).
                 if self.enabled, self.generation == gen {
-                    AppLog.write("subtitle", "analyzer stream ended while enabled, delayed check in 8s")
+                    AppLog.write("subtitle", "analyzer start returned, delayed liveness check in 8s")
                     Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 8_000_000_000)
                         await MainActor.run {
@@ -1217,43 +1217,96 @@ final class MonotonicAudioStamp {
     }
 }
 
+/// Audio buffer box between a producer (VLC sout PCM FIFO reader,
+/// or the AVPlayer tap fallback) and the recognizer.
+///
+/// PCM pacing (v1.0.8): the VLC sout duplicate branch is NOT a
+/// synchronous tap -- log 2026-12-21 23:07 showed it delivering
+/// PCM at 4-5x realtime (the ~10s network cache decoded ahead)
+/// while the picture was still buffering after a seek, so
+/// subtitles ran 6-11s AHEAD of the picture. Buffers therefore
+/// enter a pacing queue stamped on a content timeline (anchor =
+/// load/seek target, then cumulative frames) and are released to
+/// the recognizer only once their content end is within 2s ahead
+/// of the VLC picture clock. The recognizer still works ~2s
+/// ahead of the picture, so subtitles land on time; a buffering
+/// or paused picture simply holds the queue (bounded, oldest
+/// dropped past 15s) instead of letting subtitles race ahead.
+/// The content timeline survives recognizer restarts (queue
+/// cleared, timeline kept) so post-restart PCM keeps its true
+/// position; only load/seek re-anchor it.
 final class TapBox {
-    /// Playback-clock provider (VLC seconds); each emit is
-    /// stamped from it and buffered buffers keep their emit
-    /// stamp via pendingStamps so replayed opening audio is
-    /// recognisably old and can be trimmed instead of shown
-    /// seconds late.
+    /// Playback-clock provider (VLC seconds). Non-nil enables
+    /// pacing; the AVPlayer tap fallback leaves it nil and
+    /// delivers immediately with stamp -1 (realtime tap).
     var clockProvider: (() -> Double?)?
-    private var pendingStamps: [Double] = []
     var format: AudioStreamBasicDescription?
-    /// (buffer, emit-time playback-clock stamp). The stamp is
-    /// passed explicitly, never via shared mutable state: a
-    /// concurrent emit/replay used to overwrite it between
-    /// emit and handler, feeding the analyzer out-of-order
-    /// timestamps (code 17).
+    /// (buffer, content-timeline start stamp). Passed explicitly,
+    /// never via shared mutable state (code 17, v1.0.7).
     var onBuffer: ((AVAudioPCMBuffer, Double) -> Void)?
     /// Serializes handler delivery: buffered replay and live
-    /// emits can never interleave (live-then-replayed-old was
-    /// another code 17 source). Lock order: delivery -> pending.
+    /// emits can never interleave. Lock order: pacing -> pending
+    /// for checks; delivery -> pending for delivery.
     private let deliveryLock = NSLock()
-    var onFirstBuffer: (() -> Void)?
+    var onFirstBuffer: (() -> Void)? {
+        didSet {
+            // PCM may arrive before the recognizer session wires
+            // this up (external box buffers from load); fire
+            // immediately instead of losing the first-audio mark.
+            if sawBuffer, let onFirstBuffer { onFirstBuffer() }
+        }
+    }
     var onSpeechEnergy: (() -> Void)?
     private var lastEnergyReport = Date.distantPast
     private var sawBuffer = false
     /// While true and no consumer is attached yet, keep up to
     /// ~12s of opening audio so speech during analyzer startup
-    /// (locale/asset/prepare can take seconds on a cold start)
-    /// is replayed instead of lost — subtitles must cover the
-    /// video from the start, not from whenever the analyzer
-    /// happened to get ready. Flushed by setOnBuffer.
+    /// is replayed instead of lost. Flushed by setOnBuffer.
     var buffering = false
     private var pending: [AVAudioPCMBuffer] = []
+    private var pendingStamps: [Double] = []
     private var pendingFrames = 0
     private let pendingLock = NSLock()
+    // Pacing queue (content timeline).
+    private let pacingLock = NSLock()
+    private var pacingQueue: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
+    private var pacingNextContent: Double?
+    private var pacingTimer: DispatchSourceTimer?
+    private var pacingReceived = 0
+    private var pacingDropped = 0
+    /// Release audio whose content end is at most this far ahead
+    /// of the picture clock.
+    private let pacingLeadSec = 2.0
+    /// Hard bound on held audio; beyond it the oldest is dropped
+    /// (picture stalled far longer than any cache).
+    private let pacingCapSec = 15.0
+
+    /// Re-anchor the content timeline (new video / seek target)
+    /// and drop everything queued from the old position.
+    func resetPacing(baseTime: Double?) {
+        pacingLock.lock()
+        pacingQueue = []
+        pacingNextContent = baseTime
+        pacingReceived = 0
+        pacingDropped = 0
+        sawBuffer = false
+        pacingTimer?.cancel(); pacingTimer = nil
+        pacingLock.unlock()
+        if let baseTime {
+            AppLog.write("subtitle", "pcm pacing reset base=\(String(format: "%.1f", baseTime))")
+        }
+    }
     /// Drop buffered opening audio + callbacks (pipeline clean:
     /// stale buffers from the previous video/language must never
-    /// replay into a fresh recognizer).
+    /// replay into a fresh recognizer). The pacing timeline is
+    /// kept: PCM arriving after a recognizer restart is still at
+    /// its cumulative content position, not at the picture clock.
     func clearPending() {
+        pacingLock.lock()
+        pacingQueue = []
+        sawBuffer = false
+        pacingTimer?.cancel(); pacingTimer = nil
+        pacingLock.unlock()
         deliveryLock.lock()
         pendingLock.lock()
         pending = []; pendingFrames = 0; buffering = false
@@ -1271,12 +1324,10 @@ final class TapBox {
         pendingFrames = 0
         onBuffer = handler
         pendingLock.unlock()
-        // Timing alignment (v1.0.6): replay only the freshest
-        // ~2s of buffered audio. Replaying the whole opening
-        // buffer after a restart made the recognizer transcribe
-        // speech from seconds ago while live audio queued behind
-        // it -- subtitles permanently behind the sound. Older
-        // buffered speech is dropped; live audio takes over.
+        // Replay only the freshest ~2s of buffered audio (v1.0.6):
+        // replaying the whole opening buffer after a restart made
+        // the recognizer transcribe speech from seconds ago while
+        // live audio queued behind it.
         let rate = queued.first?.format.sampleRate ?? 0
         if rate > 0 {
             var total = queued.reduce(0) { $0 + Int($1.frameLength) }
@@ -1299,6 +1350,70 @@ final class TapBox {
         for (i, buffer) in queued.enumerated() {
             handler(buffer, i < stamps.count ? stamps[i] : -1)
         }
+    }
+    private func hasConsumer() -> Bool {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return onBuffer != nil || buffering
+    }
+    /// Deliver one released buffer to the handler, or into the
+    /// opening-audio pending buffer while no handler is attached.
+    private func deliver(_ buffer: AVAudioPCMBuffer, stamp: Double) {
+        deliveryLock.lock()
+        pendingLock.lock()
+        let handler = onBuffer
+        if handler == nil && buffering {
+            pending.append(buffer)
+            pendingStamps.append(stamp)
+            pendingFrames += Int(buffer.frameLength)
+            let cap = Int(buffer.format.sampleRate * 12)
+            while pendingFrames > cap, !pending.isEmpty {
+                pendingFrames -= Int(pending.removeFirst().frameLength)
+                if !pendingStamps.isEmpty { pendingStamps.removeFirst() }
+            }
+        }
+        pendingLock.unlock()
+        handler?(buffer, stamp)
+        deliveryLock.unlock()
+    }
+    /// Collect buffers releasable at the current picture clock.
+    /// Caller holds pacingLock.
+    private func collectReleasableLocked()
+        -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
+        let clock = clockProvider?() ?? .infinity
+        var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
+        while let head = pacingQueue.first, head.end <= clock + pacingLeadSec {
+            out.append(head)
+            pacingQueue.removeFirst()
+        }
+        if pacingQueue.isEmpty {
+            pacingTimer?.cancel(); pacingTimer = nil
+        }
+        return out
+    }
+    private func ensurePacingTimerLocked() {
+        guard pacingTimer == nil, !pacingQueue.isEmpty else { return }
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in self?.releasePaced() }
+        pacingTimer = timer
+        timer.resume()
+    }
+    /// Timer path: release held PCM as the picture clock catches
+    /// up, even when no new PCM is arriving (pause -> play).
+    private func releasePaced() {
+        guard hasConsumer() else {
+            pacingLock.lock()
+            pacingQueue = []
+            pacingTimer?.cancel(); pacingTimer = nil
+            pacingLock.unlock()
+            return
+        }
+        pacingLock.lock()
+        let releasable = collectReleasableLocked()
+        pacingLock.unlock()
+        for item in releasable { deliver(item.buffer, stamp: item.start) }
     }
     func emit(bufferList: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
         guard var format else { return }
@@ -1335,6 +1450,23 @@ final class TapBox {
         emit(buffer: buffer)
     }
     func emit(buffer: AVAudioPCMBuffer) {
+        // No consumer and not buffering (scrub isolation, stopped
+        // pipeline): drop instead of queueing stale-position PCM,
+        // but still advance the content timeline so PCM after a
+        // recognizer restart keeps its true position.
+        guard hasConsumer() else {
+            if clockProvider != nil {
+                let rate = buffer.format.sampleRate
+                let duration = rate > 0
+                    ? Double(buffer.frameLength) / rate : 0.2
+                pacingLock.lock()
+                if pacingNextContent != nil {
+                    pacingNextContent! += duration
+                }
+                pacingLock.unlock()
+            }
+            return
+        }
         if !sawBuffer {
             sawBuffer = true
             onFirstBuffer?()
@@ -1362,29 +1494,48 @@ final class TapBox {
                 onSpeechEnergy?()
             }
         }
-        let stamp = clockProvider?() ?? -1
-        deliveryLock.lock()
-        pendingLock.lock()
-        let handler = onBuffer
-        if handler == nil && buffering {
-            pending.append(buffer)
-            pendingStamps.append(stamp)
-            pendingFrames += Int(buffer.frameLength)
-            // Cap by audio duration (~12s), not buffer count:
-            // tap buffer sizes vary, a count cap silently held
-            // far less than intended and dropped the opening.
-            let cap = Int(buffer.format.sampleRate * 12)
-            while pendingFrames > cap, !pending.isEmpty {
-                pendingFrames -= Int(pending.removeFirst().frameLength)
-                if !pendingStamps.isEmpty { pendingStamps.removeFirst() }
-            }
+        guard clockProvider != nil else {
+            deliver(buffer, stamp: -1) // AV tap fallback: realtime
+            return
         }
-        pendingLock.unlock()
-        handler?(buffer, stamp)
-        deliveryLock.unlock()
+        let rate = buffer.format.sampleRate
+        let duration = rate > 0 ? Double(buffer.frameLength) / rate : 0.2
+        pacingLock.lock()
+        if pacingNextContent == nil {
+            // First PCM of an epoch without an explicit anchor
+            // (should not happen: load/seek reset): anchor at the
+            // picture clock.
+            pacingNextContent = max(clockProvider?() ?? 0, 0)
+        }
+        let start = pacingNextContent!
+        let end = start + duration
+        pacingNextContent = end
+        pacingQueue.append((buffer, start, end))
+        pacingReceived += 1
+        // Bound the held queue: picture stalled beyond the cap
+        // drops the oldest audio; the timeline stays truthful
+        // for what remains.
+        var droppedNow = 0
+        while let first = pacingQueue.first, let last = pacingQueue.last,
+              last.end - first.start > pacingCapSec, pacingQueue.count > 1 {
+            pacingQueue.removeFirst()
+            droppedNow += 1
+        }
+        if droppedNow > 0 {
+            pacingDropped += droppedNow
+            AppLog.write("subtitle", "pcm pacing dropped oldest count=\(droppedNow) totalDropped=\(pacingDropped) queueSec=\(String(format: "%.1f", (pacingQueue.last?.end ?? end) - (pacingQueue.first?.start ?? start)))")
+        }
+        if pacingReceived % 25 == 0 {
+            let queueSec = (pacingQueue.last?.end ?? end)
+                - (pacingQueue.first?.start ?? end)
+            AppLog.write("subtitle", "pcm pacing received=\(pacingReceived) queueSec=\(String(format: "%.1f", max(queueSec, 0))) clock=\(String(format: "%.1f", clockProvider?() ?? -1)) nextContent=\(String(format: "%.1f", end))")
+        }
+        let releasable = collectReleasableLocked()
+        ensurePacingTimerLocked()
+        pacingLock.unlock()
+        for item in releasable { deliver(item.buffer, stamp: item.start) }
     }
 }
-
 func convert(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
     if buffer.format == format { return buffer }
     guard let converter = AVAudioConverter(from: buffer.format, to: format) else { return nil }
@@ -1839,6 +1990,15 @@ struct LivePlayerView: View {
     @State private var lastProvisionalSentAt = Date.distantPast
     @State private var provisionalScheduled = false
     @State private var pendingTranslationSentAt = Date.distantPast
+    /// Future-subtitle hold (v1.0.8): a translation whose audio
+    /// ends >1.5s ahead of the picture clock is stashed here and
+    /// shown when the picture catches up, never early. Pacing
+    /// should make this rare; it is the display-side backstop.
+    @State private var futureSubtitleText = ""
+    @State private var futureSubtitleSource = ""
+    @State private var futureSubtitleAudioEnd: Double = -1
+    @State private var futureSubtitleGen = -1
+    @State private var futureSubtitleTask: Task<Void, Never>?
     /// Language the current translationConfig/session was built for;
     /// same-language swipes reuse the warm session instead of
     /// recreating it (a cold session delays the first translation).
@@ -2194,7 +2354,7 @@ struct LivePlayerView: View {
         .onChange(of: controller.isReady) { _ in checkSubtitleReady() }
         .onChange(of: controller.translated) { text in
             if !text.isEmpty, let t0 = seekSubtitleStartAt {
-                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) source=live")
+                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) audioEnd=\(String(format: "%.1f", controller.originalAudioEnd)) source=live")
                 seekSubtitleStartAt = nil
             }
             checkSubtitleReady()
@@ -2414,24 +2574,83 @@ struct LivePlayerView: View {
                                   : (controller.original == text
                                      || controller.original.hasPrefix(text))
                     else { return }
-                    // Timing alignment: a translation whose audio
-                    // ended >6s behind the VLC clock is stale
-                    // (restart/replay backlog); showing it puts
-                    // subtitles behind the sound. Drop it -- the
-                    // next live sentence replaces it.
-                    let audioEnd = controller.originalAudioEnd
-                    if audioEnd >= 0, current - audioEnd > 6 {
-                        AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
-                        return
-                    }
-                    if audioEnd >= 0 {
-                        AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
-                    }
-                    controller.translated = LiveTranslateController.latestUtterance(response.targetText)
+                    presentTranslated(
+                        LiveTranslateController.latestUtterance(response.targetText),
+                        source: text)
                 }
             }
         }
         #endif
+    }
+
+    /// Display gate for every translated subtitle (session,
+    /// cache hit, same-script): stale (>6s behind picture) is
+    /// dropped, future (>1.5s ahead of picture) is held until
+    /// the picture catches up -- subtitles must never run ahead
+    /// of the sound the user hears (v1.0.7 log: lagSec -6..-11).
+    private func presentTranslated(_ text: String, source: String) {
+        let audioEnd = controller.originalAudioEnd
+        if audioEnd >= 0, current - audioEnd > 6 {
+            AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
+            return
+        }
+        if audioEnd >= 0, audioEnd - current > 1.5 {
+            futureSubtitleText = text
+            futureSubtitleSource = source
+            futureSubtitleAudioEnd = audioEnd
+            futureSubtitleGen = controller.generation
+            AppLog.write("subtitle", "held future subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) aheadSec=\(String(format: "%.1f", audioEnd - current))")
+            futureSubtitleTask?.cancel()
+            futureSubtitleTask = Task { [self] in
+                // Poll the picture clock; release on catch-up,
+                // drop on supersede/seek (generation/source moved
+                // on) or after 30s (long pause / dead clock).
+                for _ in 0..<120 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if Task.isCancelled { return }
+                    let done = await MainActor.run { () -> Bool in
+                        guard futureSubtitleGen == controller.generation,
+                              !futureSubtitleText.isEmpty,
+                              controller.original == futureSubtitleSource
+                                || controller.original.hasPrefix(futureSubtitleSource)
+                        else {
+                            futureSubtitleText = ""; futureSubtitleSource = ""
+                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                            return true
+                        }
+                        if current >= futureSubtitleAudioEnd - 1.5 {
+                            let held = futureSubtitleText
+                            let end = futureSubtitleAudioEnd
+                            futureSubtitleText = ""; futureSubtitleSource = ""
+                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                            AppLog.write("subtitle", "released future subtitle audioEnd=\(String(format: "%.1f", end)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - end))")
+                            controller.translated = held
+                            return true
+                        }
+                        if current - futureSubtitleAudioEnd > 6 {
+                            AppLog.write("subtitle", "dropped held subtitle audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd)) vlc=\(String(format: "%.1f", current))")
+                            futureSubtitleText = ""; futureSubtitleSource = ""
+                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                            return true
+                        }
+                        return false
+                    }
+                    if done { return }
+                }
+                await MainActor.run {
+                    if !futureSubtitleText.isEmpty {
+                        AppLog.write("subtitle", "future subtitle hold timeout dropped audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd)) vlc=\(String(format: "%.1f", current))")
+                    }
+                    futureSubtitleText = ""; futureSubtitleSource = ""
+                    futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                }
+            }
+            return
+        }
+        if audioEnd >= 0 {
+            AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
+        }
+        controller.translated = text
     }
 
     private func sendForTranslation(_ text: String, final: Bool) {
@@ -2440,19 +2659,23 @@ struct LivePlayerView: View {
         let key = (final ? "F:" : "P:") + text
         guard key != lastSent else { return }
         lastSent = key
+        // A newer sentence supersedes any held future subtitle.
+        futureSubtitleTask?.cancel(); futureSubtitleTask = nil
+        futureSubtitleText = ""; futureSubtitleSource = ""
+        futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
         pendingTranslationSentAt = Date()
         pendingTranslationText = text
         pendingTranslationRevision = controller.sentenceRevision
         pendingTranslationFinal = final
         if !needsTranslation(controller.sourceLang) {
             // Same script: show original (中文原声→简体 / 粤语→繁体).
-            controller.translated = text; return
+            presentTranslated(text, source: text); return
         }
         // Repeated phrase: serve from cache, no session round-trip.
         let cacheKey = "\(controller.sourceLang)|\(targetLanguage)|\(text)"
         if let cached = translationCache[cacheKey] {
-            controller.translated = cached
             AppLog.write("translate", "cache hit chars=\(text.count) final=\(final) latencyMs=0")
+            presentTranslated(cached, source: text)
             return
         }
         #if canImport(Translation)
@@ -3347,7 +3570,21 @@ struct LivePlayerView: View {
         wasPlayingBeforeScrub = useVLC ? isPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
         player?.pause()
-        if useVLC { vlcEngine.setUserPlaying(false) }
+        if useVLC {
+            vlcEngine.setUserPlaying(false)
+            // Seek isolation (v1.0.8): stop recognition now and
+            // drop the PCM queue, so old-position audio/results
+            // can never land at the new position. PCM arriving
+            // during the scrub is dropped by the box (no consumer);
+            // endScrub re-anchors pacing at the target and
+            // restarts recognition there.
+            if controller.enabled { controller.stop() }
+            vlcEngine.subtitleAudioBox.clearPending()
+            futureSubtitleTask?.cancel(); futureSubtitleTask = nil
+            futureSubtitleText = ""; futureSubtitleSource = ""
+            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+            AppLog.write("subtitle", "scrub begin isolate vlc=\(String(format: "%.1f", current)) wasPlaying=\(wasPlayingBeforeScrub) wasSubtitle=\(wasSubtitleEnabledBeforeScrub)")
+        }
         // The subtitle wait (no timeout) stays held while
         // scrubbing; endScrub re-checks it. Clearing subtitles
         // bumps the generation, so
@@ -3381,6 +3618,11 @@ struct LivePlayerView: View {
             seekSubtitleTarget = scrubValue
             translateSeq += 1; translateDebounce?.cancel()
             controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
+            AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) wasPlaying=\(wasPlayingBeforeScrub)")
+            // Engine seek re-anchors PCM pacing at the target and
+            // arms the seek-stall watchdog; recognition restarts
+            // immediately and pacing holds its audio until the
+            // picture clock actually advances from the target.
             vlcEngine.seek(to: scrubValue)
             // Restart recognition at the new position: pre-seek PCM
             // in the box is cleared by applyTranslation's stop().

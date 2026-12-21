@@ -316,10 +316,6 @@ struct SettingsTabView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("设置").font(.system(size: 40, weight: .bold)).padding(.top, 24)
-                    Text("客户端设置在本机 · 媒体服务器设置点源库进入").font(.subheadline.weight(.semibold)).foregroundColor(.secondary)
-                    if !status.isEmpty {
-                        Text(status).font(.footnote).foregroundColor(.secondary)
-                    }
 
                     categoryHeader("客户端", "只保存在这台设备，不与服务端同步。端侧字幕翻译也在这一类。")
 
