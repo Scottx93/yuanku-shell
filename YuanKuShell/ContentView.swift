@@ -72,12 +72,18 @@ struct ContentView: View {
                            : Color(red: 0.957, green: 0.961, blue: 0.969)
     }
 
-    /// Official tab bar, built with the iOS 26 SDK (Xcode 26 on
-    /// macos-latest). The + entry is an
-    /// ordinary bottom tab labelled 新增; tapping it is intercepted
-    /// below to present AddStorageView and restore the previous
-    /// tab, so it behaves as an action, not a page. No custom bar,
-    /// so nothing overlaps the system tab bar.
+    /// Official tab bar, built with the iOS 27 SDK (Xcode 27 on
+    /// the xcode-27 runner). On iOS 27 the + entry uses
+    /// TabRole.prominent (separate glass circle beside the tab
+    /// pill); on older systems it is an ordinary bottom tab.
+    /// Tapping it is intercepted below to present AddStorageView
+    /// and restore the previous tab, so it behaves as an action,
+    /// not a page. No custom bar, so nothing overlaps the
+    /// system tab bar.
+    private var addTabRole: TabRole? {
+        if #available(iOS 27.0, *) { return .prominent }
+        return nil
+    }
     @State private var lastTab: ShellTab = .library
 
     var body: some View {
@@ -163,7 +169,7 @@ struct ContentView: View {
                 selectedTab = .library
             }
             }
-            Tab("新增", systemImage: "plus", value: ShellTab.add) {
+            Tab("新增", systemImage: "plus", value: ShellTab.add, role: addTabRole) {
                 Color.clear
             }
         }
