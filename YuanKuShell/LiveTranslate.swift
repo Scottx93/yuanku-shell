@@ -3523,6 +3523,7 @@ struct LivePlayerView: View {
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
         p.volume = useVLC ? 0 : 1
+        p.isMuted = useVLC // VLC owns sound; AV never audible in VLC mode
         // Single-engine VLC (v1.0.4): AVPlayer is never played in
         // VLC mode (kept only as a fallback if VLC fails to open);
         // no alignment wiring, VLC clock is the only clock.
@@ -3554,6 +3555,9 @@ struct LivePlayerView: View {
         }
         vlcEngine.onFailed = {
             AppLog.write("player", "fallback to AVPlayer picture name=\(item.title)")
+            // Single audio: stop+mute VLC BEFORE AVPlayer makes
+            // any sound; watchdog/PiP cannot restart it.
+            vlcEngine.stopForFallback()
             vlcFallbackToAV = true
             if (player?.currentItem?.asset as? AVURLAsset)?.url.scheme == "yuanku-empty" {
                 let real = SMBStreaming.makeItem(for: item)
@@ -3562,8 +3566,14 @@ struct LivePlayerView: View {
                 PlayerPrecacheManager.shared.configure(real)
                 player?.replaceCurrentItem(with: real)
             }
+            player?.isMuted = false
             player?.volume = 1
             player?.play()
+            // Realtime subtitles switch to the AVPlayer tap now
+            // that VLC/FFmpeg PCM is stopped.
+            if pregenCues.isEmpty && !manualOff && defaultTranslateEnabled {
+                applyTranslation(force: true)
+            }
             if duration <= 0 {
                 playbackError = "VLC 无法打开这个视频，已用备用方式重试；仍无法播放请把 App 日志发给我"
             }
@@ -3638,6 +3648,8 @@ struct LivePlayerView: View {
         vlcEngine.avUnsupported = useVLC
         if useVLC {
             player?.pause() // single engine: AVPlayer never streams
+            player?.isMuted = true
+            player?.volume = 0
             vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it))
         }
         schedulePrecache()
@@ -3854,7 +3866,9 @@ struct LivePlayerView: View {
             finishSubtitleWait(hint: nil); return
         }
         if useVLC {
-            // Single engine: only VLC plays/pauses.
+            // Single engine: only VLC plays/pauses; AV stays
+            // paused+muted so the two never sound together.
+            player?.pause(); player?.isMuted = true; player?.volume = 0
             let target = !isPlaying
             isPlaying = target
             vlcEngine.setUserPlaying(target)

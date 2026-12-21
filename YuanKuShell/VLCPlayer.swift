@@ -116,8 +116,32 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var pendingRate: Float = 1
 
     private var pendingSMB: SMBMediaDescriptor?
+    /// AVPlayer fallback owns picture+sound: VLC must stay
+    /// muted+stopped and no watchdog/PiP/load completion may
+    /// restart it (double audio, user 2026-12-22). Cleared by
+    /// sync() for a NEW url (next video back in VLC mode).
+    private(set) var fallbackStopped = false
+    func stopForFallback() {
+        fallbackStopped = true
+        userPlaying = false
+        pendingPlaying = false
+        player.audio?.isMuted = true
+        player.audio?.volume = 0
+        ffmpegAudio.stop()
+        ffmpegActive = false
+        timer?.invalidate(); timer = nil
+        player.stop()
+        AppLog.write("player", "vlc stopped+muted for AVPlayer fallback (single audio)")
+    }
     func sync(url: URL, time: Double, playing: Bool, rate: Float,
               smb: SMBMediaDescriptor? = nil) {
+        if fallbackStopped {
+            // Same video: fallback owns it, never restart VLC.
+            // New video: explicit sync re-enters VLC mode.
+            guard url != currentURL else { return }
+            fallbackStopped = false
+            player.audio?.isMuted = false
+        }
         pendingSMB = smb
         pendingTime = time
         pendingPlaying = playing
@@ -164,6 +188,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Manual play/pause from the UI. Also drives VLC directly,
     /// since the AVPlayer time observer may not tick while held.
     func setUserPlaying(_ playing: Bool) {
+        if fallbackStopped && playing { return }
         userPlaying = playing
         pendingPlaying = playing
         isHoldingAV = false
@@ -319,6 +344,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func tick() {
+        if fallbackStopped { return }
         if isPiPActive, Date().timeIntervalSince(lastPiPInvalidateAt) > 1 {
             lastPiPInvalidateAt = Date()
             pipController?.invalidatePlaybackState()
@@ -627,8 +653,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if self.pendingTime > 1 {
                 media.addOption(":start-time=\(Int(self.pendingTime))")
             }
+            guard !self.fallbackStopped else { return }
             self.player.media = media
             self.player.rate = self.pendingRate
+            self.player.audio?.isMuted = false
             self.player.audio?.volume = 100
             self.loadedAt = Date()
             self.lastSeekAt = Date()
