@@ -13,6 +13,9 @@ packages:
   VLCKit:
     url: https://code.videolan.org/videolan/VLCKit.git
     revision: 55468e6a5363c9d168230e6301beeabc6a38dfdf # VLCKit 4 master 2026-12-21
+  FFmpegBuild:
+    url: https://github.com/superuser404notfound/FFmpegBuild
+    from: 4.2.2
 targets:
   YuanKuShell:
     type: application
@@ -26,12 +29,15 @@ targets:
         product: SwiftWhisper
       - package: VLCKit
         product: VLCKit
+      - package: FFmpegBuild
+        product: AetherFFmpegBuild
+        embed: true
     info:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
-        CFBundleShortVersionString: "1.0.8"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "10"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

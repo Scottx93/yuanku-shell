@@ -253,6 +253,10 @@ struct SettingsTabView: View {
     // only 预缓存图片 is a user switch. Options stay folded
     // until 缓存管理 is tapped.
     @AppStorage("preCacheImagesEnabled") private var preCacheImagesEnabled: Bool = true
+    // dd-style cache limits (v2.0).
+    @AppStorage("preCacheWiFiSizeMB") private var preCacheWiFiSizeMB: Int = 2048
+    @AppStorage("preCacheCellularSizeMB") private var preCacheCellularSizeMB: Int = 256
+    @AppStorage("imageCacheSizeMB") private var imageCacheSizeMB: Int = 200
     @ObservedObject private var preCache = PlayerPrecacheManager.shared
     @State private var imageCacheBytes: Int64 = 0
     @State private var showCacheOptions = false
@@ -374,8 +378,8 @@ struct SettingsTabView: View {
                         Divider()
 
                         Text("播放引擎").font(.subheadline.weight(.semibold))
-                        Text("VLC / FFmpeg（单引擎）").foregroundColor(.primary)
-                        Text("只用 VLC（VLCKit 4，内含 FFmpeg 解码）一个引擎播放：源库、SMB、本机档案都走 VLC，画面、声音和实时 AI 字幕用同一次解码（解码音频直接喂识别器，保留预热），支持小窗和 MKV/WMV/AVI/TS 等广格式。")
+                        Text("VLC 画面 + FFmpeg 音频管线（2.0）").foregroundColor(.primary)
+                        Text("VLC（VLCKit 4）只负责画面和声音；独立 FFmpeg 管线打开同一媒体、只解码音频、带真实时间戳喂实时 AI 字幕识别（保留预热），拖动时间轴时字幕管线独立 seek/取消，不被画面缓冲拖累。源库（媒体协议）、SMB、本机档案都支持，含 MKV/WMV/AVI/TS 等广格式和小窗。FFmpeg 打开失败时自动回退旧音频通道。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
@@ -405,24 +409,49 @@ struct SettingsTabView: View {
 
                             Divider()
 
+                            // dd-style cache management (v2.0):
+                            // usage/limit/progress per class,
+                            // Wi-Fi vs cellular caps, clear.
                             HStack {
-                                Text("影片缓存").foregroundColor(.primary)
+                                Text("影片预缓存").foregroundColor(.primary)
                                 Spacer()
-                                Text(preCache.usageText)
+                                Text("\(preCache.usageText) / \(preCache.limitText)")
                                     .font(.footnote).foregroundColor(.secondary)
                             }
+                            ProgressView(value: preCache.usageFraction)
+                            Picker("Wi-Fi 上限", selection: $preCacheWiFiSizeMB) {
+                                Text("512 MB").tag(512)
+                                Text("1 GB").tag(1024)
+                                Text("2 GB").tag(2048)
+                                Text("4 GB").tag(4096)
+                            }
+                            Picker("行动数据上限", selection: $preCacheCellularSizeMB) {
+                                Text("128 MB").tag(128)
+                                Text("256 MB").tag(256)
+                                Text("512 MB").tag(512)
+                                Text("1 GB").tag(1024)
+                            }
+                            Button("清理影片预缓存", role: .destructive) {
+                                preCache.clearAll()
+                            }
+                            Divider()
                             HStack {
                                 Text("图片缓存").foregroundColor(.primary)
                                 Spacer()
                                 Text(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))
                                     .font(.footnote).foregroundColor(.secondary)
                             }
-                            Button("清理影片缓存", role: .destructive) { preCache.clearAll() }
+                            Picker("图片缓存上限", selection: $imageCacheSizeMB) {
+                                Text("200 MB").tag(200)
+                                Text("500 MB").tag(500)
+                                Text("1 GB").tag(1024)
+                                Text("2 GB").tag(2048)
+                            }
                             Button("清理图片缓存", role: .destructive) {
                                 SMBThumbnails.clearAll()
                                 imageCacheBytes = SMBThumbnails.usageBytes()
                             }
-                            Text("播放缓存自动管理，不用手动设置：按当前网络自动调整缓冲大小，Wi-Fi/局域网深缓冲让 4K 等高码率视频顺畅播放，行动数据浅缓冲省流量；播放时预先准备下一部开头、保留上一部停止点，划过后只保留上一部/当前/下一部，退出播放自动清空。只缓存片段，不缓存整部视频。")
+                            Text("影片预缓存按当前网络自动切换上限（Wi-Fi/行动数据）：播放与字幕音频管线的分段缓存、下一部开头预准备都计入，超限自动清理最旧片段，只缓存片段不缓存整部视频。")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
                     }

@@ -3,8 +3,8 @@ import AVFoundation
 import CryptoKit
 import Network
 
-/// Automatic streaming cache (v1.0.3, Infuse-style): not
-/// user-adjustable. The forward buffer and the bounded disk
+/// Streaming cache (v2.0, dd-style limits): user-set
+/// Wi-Fi/cellular caps in Settings, automatic otherwise. The forward buffer and the bounded disk
 /// segments size themselves from the current network path —
 /// deep on Wi-Fi/LAN so 4K rides out dips, shallow on cellular
 /// so mobile data is not burned — plus next/previous warming.
@@ -35,6 +35,8 @@ final class PlayerPrecacheManager: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isCellular != expensive else { return }
                 self.isCellular = expensive
+                UserDefaults.standard.set(expensive,
+                                          forKey: "preCacheIsCellular")
                 self.enforceLimit()
                 self.refreshUsage()
             }
@@ -55,9 +57,18 @@ final class PlayerPrecacheManager: ObservableObject {
     /// Always on: like Infuse, streaming cache is automatic
     /// and has no user switch or size picker.
     var isEnabled: Bool { true }
-    var limitBytes: Int64 {
-        Int64(isCellular ? 256 : 2048) * 1024 * 1024
+    /// dd-style cache limits (v2.0): user-set in Settings
+    /// 缓存管理, Wi-Fi default 2GB / cellular 256MB, applied
+    /// to the pre-cache segments and the FFmpeg range-chunk
+    /// cache alike, switched by the current network path.
+    nonisolated static func cacheLimitBytes() -> Int64 {
+        let d = UserDefaults.standard
+        let wifiMB = d.object(forKey: "preCacheWiFiSizeMB") as? Int ?? 2048
+        let cellMB = d.object(forKey: "preCacheCellularSizeMB") as? Int ?? 256
+        let cellular = d.bool(forKey: "preCacheIsCellular")
+        return Int64(cellular ? cellMB : wifiMB) * 1024 * 1024
     }
+    var limitBytes: Int64 { Self.cacheLimitBytes() }
     /// Forward-buffer seconds for the current path.
     var bufferSeconds: Int { isCellular ? 20 : 60 }
     var limitText: String {
@@ -159,11 +170,13 @@ final class PlayerPrecacheManager: ObservableObject {
         preparedItems.removeAll()
         stopPositions.removeAll()
         try? FileManager.default.removeItem(at: cacheDir)
+        RangeChunkCache.clearAll()
         refreshUsage()
     }
 
     func refreshUsage() {
-        var total: Int64 = 0
+        // Usage covers pre-cache segments + FFmpeg range chunks.
+        var total: Int64 = RangeChunkCache.usageBytes()
         if let files = try? FileManager.default.contentsOfDirectory(
             at: cacheDir, includingPropertiesForKeys: [.fileSizeKey]) {
             for file in files {

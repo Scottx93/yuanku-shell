@@ -464,8 +464,12 @@ enum SMBThumbnails {
         }
     }
     private static let gate = Gate()
-    /// Internal cap, not user-adjustable (Infuse-style).
-    private static var diskLimit: Int64 { 200 * 1024 * 1024 }
+    /// dd-style image cache cap, user-set in Settings.
+    private static var diskLimit: Int64 {
+        let mb = UserDefaults.standard
+            .object(forKey: "imageCacheSizeMB") as? Int ?? 200
+        return Int64(mb) * 1024 * 1024
+    }
     /// 预缓存图片 (Settings 缓存管理, default on): thumbnails
     /// are generated ahead and kept on disk. Off = on-demand
     /// only, memory cache, nothing written to disk (already

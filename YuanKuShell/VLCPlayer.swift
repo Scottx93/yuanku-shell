@@ -6,18 +6,15 @@ import VLCKit
 import Darwin
 #endif
 
-/// VLC / FFmpeg single engine (v1.0.4, user direction: like
-/// ddPlayer). One VLC instance decodes everything: picture +
-/// audible sound via the display output, and a sout duplicate
-/// branch transcodes the same decoded audio to 16kHz mono s16le
-/// PCM written to a FIFO, which a tail reader feeds into the
-/// recognizer (TapBox.emitPCM16). No second muted AVPlayer
-/// streams the file. NOTE (v1.0.8): the sout branch is not a
-/// synchronous tap -- it decodes the network cache ahead at
-/// 4-5x realtime while the picture buffers, so TapBox paces PCM
-/// release against the picture clock and the view holds future
-/// subtitles; single-engine alone did not synchronise them.
-/// Recognizer prewarm is retained (controller.warmUp).
+/// VLC picture + independent FFmpeg audio pipeline (v2.0,
+/// ddPlayer-style structure, own implementation). VLC renders
+/// picture + audible sound; FFmpegAudioPipeline opens the same
+/// media (源库 protocol URL + cookies / SMB range / local file),
+/// decodes only audio and feeds the recognizer PCM with real
+/// PTS, seeking/cancelling independently of the picture. The
+/// v1.0.4 sout duplicate FIFO tap remains only as fallback when
+/// FFmpeg cannot open the media (it had no PTS and raced ahead
+/// of the picture after seeks). Recognizer prewarm retained.
 /// AVPlayer remains only as a fallback if VLC fails to open.
 final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     let player = VLCMediaPlayer()
@@ -90,6 +87,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Decoded-PCM box fed by the sout FIFO tail reader; the
     /// subtitle controller consumes it in single-engine mode.
     let subtitleAudioBox = TapBox()
+    /// Independent FFmpeg audio pipeline (v2.0).
+    let ffmpegAudio = FFmpegAudioPipeline()
+    private var ffmpegActive = false
     private var audioFIFOPath: String?
     /// FIFO reader generation, read on the reader thread and
     /// bumped on the main thread (load/stop): lock-protected so a
@@ -199,6 +199,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         lastClockValue = -1
         lastClockAdvanceAt = Date()
         player.time = VLCTime(int: Int32(max(seconds, 0) * 1000))
+        // FFmpeg pipeline seeks independently (generation +
+        // av_seek_frame on its own thread); it does not wait
+        // for the picture to land.
+        if ffmpegActive { ffmpegAudio.seek(to: max(seconds, 0)) }
         lastSeekAt = Date()
         AppLog.write("player", "vlc seek target=\(String(format: "%.1f", seconds)) state=\(Self.stateName(player.state))")
     }
@@ -556,12 +560,59 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             media.addOption(":file-caching=\(cacheMs)")
             media.addOption(":live-caching=\(cacheMs)")
             media.addOption(":avcodec-hw=any")
-            // Single-engine subtitle PCM: duplicate the decoded
-            // stream -- display (picture+sound) plus a transcode
-            // branch writing 16kHz mono s16le to a FIFO that the
-            // tail reader feeds to the recognizer. Same decode,
-            // same clock as the heard audio.
-            if let fifo = self.makeAudioFIFO() {
+            // v2.0: independent FFmpeg audio pipeline first
+            // (real PTS, own seek/cancel, range-chunk cache).
+            // Wait briefly for it to open before starting VLC
+            // so the sout fallback decision is made in this
+            // load; LAN opens are fast, timeout = fallback.
+            self.ffmpegAudio.stop()
+            self.ffmpegActive = false
+            let cookieHeader = cookies
+                .map { "\($0.name)=\($0.value)" }
+                .joined(separator: "; ")
+            var headers: [String: String] = [:]
+            if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
+            self.ffmpegAudio.clockProvider = { [weak self] in
+                guard let self else { return nil }
+                let t = Double(self.player.time.intValue) / 1000.0
+                return t >= 0 ? t : nil
+            }
+            self.ffmpegAudio.playingProvider = { [weak self] in
+                self?.userPlaying ?? false
+            }
+            let box = self.subtitleAudioBox
+            self.ffmpegAudio.onPCM = { data, pts in
+                box.emitPCM16(data, pts: pts)
+            }
+            let ffmpegReady = await withCheckedContinuation {
+                (cont: CheckedContinuation<Bool, Never>) in
+                var resumed = false
+                let lock = NSLock()
+                func resumeOnce(_ v: Bool) {
+                    lock.lock()
+                    if resumed { lock.unlock(); return }
+                    resumed = true
+                    lock.unlock()
+                    cont.resume(returning: v)
+                }
+                self.ffmpegAudio.start(
+                    url: url, headers: headers,
+                    startTime: self.pendingTime) { ok in
+                    resumeOnce(ok)
+                }
+                DispatchQueue.global().asyncAfter(
+                    deadline: .now() + 8) { resumeOnce(false) }
+            }
+            guard self.currentURL == url else {
+                self.ffmpegAudio.stop()
+                return
+            }
+            self.ffmpegActive = ffmpegReady
+            AppLog.write("player",
+                "subtitle audio source=\(ffmpegReady ? "ffmpeg-pts" : "sout-fallback") file=\(url.lastPathComponent)")
+            if ffmpegReady {
+                // No sout branch: VLC decodes picture+sound only.
+            } else if let fifo = self.makeAudioFIFO() {
                 // No sout-keep (v1.0.8): a kept sout instance
                 // outlives the media/FIFO it was built for and can
                 // feed stale PCM into the next video's queue.
@@ -668,6 +719,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func stop() {
+        ffmpegAudio.stop()
+        ffmpegActive = false
         audioTapGeneration += 1
         if let path = audioFIFOPath { unlink(path); audioFIFOPath = nil }
         subtitleAudioBox.clearPending()

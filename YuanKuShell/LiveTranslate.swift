@@ -1449,7 +1449,28 @@ final class TapBox {
         }
         emit(buffer: buffer)
     }
-    func emit(buffer: AVAudioPCMBuffer) {
+    /// FFmpeg pipeline PCM (v2.0): same 16kHz mono s16le, but
+    /// stamped with the frame's real PTS instead of the
+    /// cumulative content timeline the sout tap had to guess.
+    func emitPCM16(_ data: Data, pts: Double) {
+        let frames = data.count / 2
+        guard frames > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                      sampleRate: 16000, channels: 1,
+                                      interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: fmt,
+                                            frameCapacity: AVAudioFrameCount(frames)),
+              let dst = buffer.int16ChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(dst, base, frames * 2)
+            }
+        }
+        emit(buffer: buffer, pts: pts)
+    }
+    func emit(buffer: AVAudioPCMBuffer) { emit(buffer: buffer, pts: nil) }
+    func emit(buffer: AVAudioPCMBuffer, pts: Double?) {
         // No consumer and not buffering (scrub isolation, stopped
         // pipeline): drop instead of queueing stale-position PCM,
         // but still advance the content timeline so PCM after a
@@ -1501,6 +1522,15 @@ final class TapBox {
         let rate = buffer.format.sampleRate
         let duration = rate > 0 ? Double(buffer.frameLength) / rate : 0.2
         pacingLock.lock()
+        if let pts {
+            // Real PTS: trust it over the cumulative timeline.
+            // A backward jump means a seek the queue has not
+            // seen; drop held audio from the old position.
+            if let next = pacingNextContent, pts < next - 1.0 {
+                pacingQueue = []
+            }
+            pacingNextContent = pts
+        }
         if pacingNextContent == nil {
             // First PCM of an epoch without an explicit anchor
             // (should not happen: load/seek reset): anchor at the
