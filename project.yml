@@ -40,12 +40,20 @@ targets:
         product: AetherLibavutil
       - package: FFmpegBuild
         product: AetherLibswresample
+      # Transitive deps of libavformat/libavcodec (dav1d AV1 decoder, libzvbi
+      # teletext): their binaries link @rpath/AetherLibdav1d + AetherLibzvbi,
+      # so both must be embedded too or dyld kills the app at launch
+      # (build 13 crash). Link-only, not imported from Swift.
+      - package: FFmpegBuild
+        product: AetherLibdav1d
+      - package: FFmpegBuild
+        product: AetherLibzvbi
     info:
       path: YuanKuShell/Info.plist
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "13"
+        CFBundleVersion: "14"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
