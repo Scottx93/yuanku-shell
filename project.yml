@@ -16,6 +16,9 @@ packages:
   FFmpegBuild:
     url: https://github.com/superuser404notfound/FFmpegBuild
     from: 4.2.2
+  WhisperKit:
+    url: https://github.com/argmaxinc/argmax-oss-swift
+    exactVersion: 1.2.0
 targets:
   YuanKuShell:
     type: application
@@ -27,6 +30,8 @@ targets:
         embed: true
       - package: SwiftWhisper
         product: SwiftWhisper
+      - package: WhisperKit
+        product: WhisperKit
       - package: VLCKit
         product: VLCKit
       # FFmpeg binary xcframeworks: no embed flag - Xcode auto-embeds dynamic
@@ -53,12 +58,14 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "14"
+        CFBundleVersion: "15"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: 访问家里的源库服务器和 SMB 共享
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         NSSpeechRecognitionUsageDescription: 本地转录视频语音用于实时翻译字幕
         UIBackgroundModes:
           - audio

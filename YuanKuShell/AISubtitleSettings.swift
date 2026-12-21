@@ -162,6 +162,7 @@ struct AISubtitleSettingsView: View {
     @AppStorage("aiSubtitleEngine") private var engine: String = "apple"
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("whisperModel") private var whisperModelRaw: String = "base"
+    @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     @State private var pregenCacheText = PregenSubtitleCache.usageText
     @ObservedObject private var whisperModel = WhisperModelManager.shared
     @State private var states: [String: AIModelState] = [:]
@@ -268,6 +269,15 @@ struct AISubtitleSettingsView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
                                 Text("Whisper 所选模型只用于预生成字幕，不参与播放实时字幕。")
+                                    .font(.footnote).foregroundColor(.secondary)
+                                Picker("预生成引擎", selection: $pregenEngine) {
+                                    Text("Whisper.cpp").tag("whispercpp")
+                                    Text("WhisperKit").tag("whisperkit")
+                                }
+                                .pickerStyle(.segmented)
+                                Text(pregenEngine == "whisperkit"
+                                     ? "WhisperKit（CoreML 神经引擎，v1.2.0）：首次生成自动下载对应模型，整段消失问题已修复；与 Whisper.cpp 二选一，不冲突。"
+                                     : "Whisper.cpp：使用下面已下载的 ggml 模型 + CoreML 加速包。")
                                     .font(.footnote).foregroundColor(.secondary)
                                 ForEach(WhisperModel.allCases) { model in
                                     HStack(spacing: 10) {
@@ -454,20 +464,8 @@ struct AISubtitleSettingsView: View {
         for lang in gridLanguages {
             states[lang.id] = await modelState(lang)
         }
-        // Downloaded = enabled (v1.0.6): an installed model
-        // (downloaded here or by the system) auto-enables so it
-        // appears in the player's subtitle options without the
-        // user having to tap the card as a second step.
-        var set = enabledLanguages
-        var changed = false
-        for lang in gridLanguages where states[lang.id] == .downloaded {
-            if !set.contains(lang.id) { set.insert(lang.id); changed = true }
-        }
-        if changed {
-            let ordered = gridLanguages.map(\.id).filter { set.contains($0) }
-            enabledLanguagesRaw = ordered.joined(separator: ",")
-            AppLog.write("subtitle", "auto-enabled downloaded models langs=\(enabledLanguagesRaw)")
-        }
+        // Downloaded alone does not enable (user 2026-12-22):
+        // player menu shows only downloaded AND checked.
     }
 
     /// Keep enabled languages reserved/installed. AssetInventory

@@ -260,6 +260,9 @@ struct SettingsTabView: View {
     @ObservedObject private var preCache = PlayerPrecacheManager.shared
     @State private var imageCacheBytes: Int64 = 0
     @State private var showCacheOptions = false
+    @State private var showEngineInfo = false
+    @AppStorage("autoSubtitleEnabled") private var autoSubtitleEnabled: Bool = true
+    @State private var autoSubtitleRulesText: String = "亚洲 → 日语 · 欧美 → 英语 · 其他 → 英语"
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -318,10 +321,10 @@ struct SettingsTabView: View {
             ).ignoresSafeArea()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     Text("设置").font(.system(size: 40, weight: .bold)).padding(.top, 24)
 
-                    categoryHeader("客户端", "只保存在这台设备，不与服务端同步。端侧字幕翻译也在这一类。")
+                    categoryHeader("客户端", "")
 
                     card {
                         Label("外观", systemImage: "circle.lefthalf.filled").font(.headline)
@@ -377,10 +380,24 @@ struct SettingsTabView: View {
 
                         Divider()
 
-                        Text("播放引擎").font(.subheadline.weight(.semibold))
-                        Text("VLC 画面 + FFmpeg 音频管线（2.0）").foregroundColor(.primary)
-                        Text("VLC（VLCKit 4）只负责画面和声音；独立 FFmpeg 管线打开同一媒体、只解码音频、带真实时间戳喂实时 AI 字幕识别（保留预热），拖动时间轴时字幕管线独立 seek/取消，不被画面缓冲拖累。源库（媒体协议）、SMB、本机档案都支持，含 MKV/WMV/AVI/TS 等广格式和小窗。FFmpeg 打开失败时自动回退旧音频通道。")
-                            .font(.footnote).foregroundColor(.secondary)
+                        Button {
+                            withAnimation { showEngineInfo.toggle() }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("播放引擎").font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: showEngineInfo ? "chevron.down" : "chevron.right")
+                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if showEngineInfo {
+                            Text("VLC 画面 + FFmpeg 音频管线（2.0）").foregroundColor(.primary)
+                            Text("VLC（VLCKit 4）只负责画面和声音；独立 FFmpeg 管线打开同一媒体、只解码音频、带真实时间戳喂实时 AI 字幕识别（保留预热），拖动时间轴时字幕管线独立 seek/取消，不被画面缓冲拖累。源库（媒体协议）、SMB、本机档案都支持，含 MKV/WMV/AVI/TS 等广格式和小窗。FFmpeg 打开失败时自动回退旧音频通道。")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
 
                         Divider()
 
@@ -462,8 +479,6 @@ struct SettingsTabView: View {
 
                     card {
                         Label("本机来源", systemImage: "externaldrive").font(.headline)
-                        Text("媒体服务器/SMB/本机档案/Wi-Fi 传输：点底部导航栏右侧 + 新增网络储存。连接信息只保存在这台设备。")
-                            .font(.footnote).foregroundColor(.secondary)
                     }
 
                     card {
@@ -554,6 +569,16 @@ struct SettingsTabView: View {
                         .pickerStyle(.segmented)
                         .onChange(of: language) { newValue in Task { await setLanguage(newValue) } }
                         Text("与网页设置同步，保存在服务端。").font(.footnote).foregroundColor(.secondary)
+                    }
+
+                    card {
+                        Label("字幕自动识别", systemImage: "captions.bubble").font(.headline)
+                        Toggle("自动识别字幕语言", isOn: Binding(
+                            get: { autoSubtitleEnabled },
+                            set: { v in autoSubtitleEnabled = v
+                                   Task { await saveAutoSubtitle(v) } }))
+                        Text("识别规则（由源库媒体协议下发）：\(autoSubtitleRulesText)。只在连接源库播放时显示「自动辨识」；SMB/本机播放不显示。")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
@@ -932,7 +957,9 @@ struct SettingsTabView: View {
     private func categoryHeader(_ title: String, _ note: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.title2.weight(.bold))
-            Text(note).font(.footnote).foregroundColor(.secondary)
+            if !note.isEmpty {
+                Text(note).font(.footnote).foregroundColor(.secondary)
+            }
         }
         .padding(.top, 10)
     }
@@ -946,7 +973,7 @@ struct SettingsTabView: View {
                         in: RoundedRectangle(cornerRadius: 24))
             .overlay(RoundedRectangle(cornerRadius: 24)
                 .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 1))
-            .shadow(color: .black.opacity(0.06), radius: 12, x: 0, y: 4)
+            .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
     }
 
     // MARK: JS bridge actions (same APIs as the web page)
@@ -1021,7 +1048,8 @@ struct SettingsTabView: View {
         const s = await j('/api/sources');
         const b = await j('/api/backup/latest');
         const us = await j('/api/users');
-        return JSON.stringify({u:u, s:s, b:b, us:us,
+        const sa = await j('/api/subtitle-auto');
+        return JSON.stringify({u:u, s:s, b:b, us:us, sa:sa,
           lsLang:(localStorage.getItem('actorLang')||localStorage.getItem('language')||localStorage.getItem('lang')||'')});
         """
         guard let out = await run("读取设置", js, quiet: true),
@@ -1050,6 +1078,21 @@ struct SettingsTabView: View {
             meExpiresAt = (me["expiresAt"] as? NSNumber)?.doubleValue
             users = (usData?["users"] as? [[String: Any]]) ?? []
         }
+        if let sa = ((root["sa"] as? [String: Any])?["data"] as? [String: Any])?["autoSubtitle"] as? [String: Any] {
+            if let en = sa["enabled"] as? Bool { autoSubtitleEnabled = en }
+            if let rules = sa["rules"] as? [[String: Any]], !rules.isEmpty {
+                let names = ["asia": "亚洲", "west": "欧美"]
+                var parts = rules.compactMap { r -> String? in
+                    guard let region = r["region"] as? String,
+                          let lang = r["lang"] as? String else { return nil }
+                    return "\(names[region] ?? region) → \(AISubtitleLanguage.name(for: lang))"
+                }
+                if let fb = sa["fallback"] as? String {
+                    parts.append("其他 → \(AISubtitleLanguage.name(for: fb))")
+                }
+                if !parts.isEmpty { autoSubtitleRulesText = parts.joined(separator: " · ") }
+            }
+        }
         // Maintenance / auth / offline are different states (§3.6, §9.4).
         if let err = Self.apiErrorText(uEnv) {
             status = err == "服务端无响应"
@@ -1057,6 +1100,25 @@ struct SettingsTabView: View {
                 : err
         } else {
             status = "设置已与网页同步读取"
+        }
+    }
+
+    /// Protocol: POST /api/subtitle-auto {enabled} (admin);
+    /// rules are issued by the server, client only toggles.
+    private func saveAutoSubtitle(_ enabled: Bool) async {
+        let js = """
+        const p = await fetch('/api/subtitle-auto', {method:'POST', cache:'no-store',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({enabled: enabled})});
+        const d = await p.json().catch(() => null);
+        return JSON.stringify({_status: p.status, data: d});
+        """
+        let out = await run("字幕自动识别", js, arguments: ["enabled": enabled], quiet: true)
+        if let out, let data = out.data(using: .utf8),
+           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = Self.apiErrorText(root) {
+            status = "字幕自动识别：" + err
+            autoSubtitleEnabled = !enabled
         }
     }
 
@@ -1908,8 +1970,10 @@ struct WebView: UIViewRepresentable {
         let bg: UIColor = webTheme == "dark"
             ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1)   // #111318
             : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1)   // #f4f5f7
+        wv.isOpaque = true
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
+        wv.underPageBackgroundColor = bg
         wv.evaluateJavaScript("window.__yuankuSetTheme && window.__yuankuSetTheme('\(webTheme)')", completionHandler: nil)
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {

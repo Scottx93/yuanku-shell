@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import WhisperKit
 import CryptoKit
 import SwiftWhisper
 import VLCKit
@@ -187,14 +188,19 @@ enum PregenTranscriber {
         defer {
             AppLog.write("pregen", "whisper generate end elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(genT0))) cancelled=\(isCancelled())")
         }
-        guard WhisperModelManager.isDownloaded(model) else {
+        let useKit = UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit"
+        guard useKit || WhisperModelManager.isDownloaded(model) else {
             AppLog.write("pregen", "whisper generate failed model missing model=\(model.rawValue)")
             throw PregenError.modelMissing
         }
-        phase("加载 Whisper 模型（首次较慢）")
-        await Task.detached(priority: .userInitiated) {
-            _ = WhisperRecognizer.loadShared(model: model)
-        }.value
+        phase(useKit ? "加载 WhisperKit 模型（首次自动下载）" : "加载 Whisper 模型（首次较慢）")
+        if useKit {
+            _ = try? await WhisperKitPregen.shared.pipeline(model: model)
+        } else {
+            await Task.detached(priority: .userInitiated) {
+                _ = WhisperRecognizer.loadShared(model: model)
+            }.value
+        }
         if isCancelled() { throw PregenError.cancelled }
         let scheme = sourceURL.scheme?.lowercased() ?? ""
         if scheme == "http" || scheme == "https" {
@@ -491,7 +497,7 @@ enum PregenTranscriber {
             chunkStartSample = totalSamples
             chunkIndex += 1
             let chunkT0 = Date()
-            let segments: [Segment]
+            let segments: [(start: Double, end: Double, text: String)]
             do {
                 segments = try await transcribeChunk(samples, lang: lang, model: model)
             } catch {
@@ -508,8 +514,8 @@ enum PregenTranscriber {
             for seg in segments {
                 let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
-                let start = offset + Double(seg.startTime) / 1000.0
-                var end = offset + Double(seg.endTime) / 1000.0
+                let start = offset + seg.start
+                var end = offset + seg.end
                 if end <= start { end = start + 2 }
                 cues.append(PregenCue(start: start, end: end, original: text, translated: ""))
             }
@@ -552,8 +558,12 @@ enum PregenTranscriber {
     }
 
     private static func transcribeChunk(_ samples: [Float], lang: String,
-                                        model: WhisperModel) async throws -> [Segment] {
-        try await withCheckedThrowingContinuation { continuation in
+                                        model: WhisperModel) async throws -> [(start: Double, end: Double, text: String)] {
+        if UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit" {
+            return try await WhisperKitPregen.shared.transcribe(
+                samples: samples, lang: lang, model: model)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let whisper = WhisperRecognizer.loadShared(model: model) else {
                     continuation.resume(throwing: PregenError.modelMissing)
@@ -576,7 +586,11 @@ enum PregenTranscriber {
                     semaphore.signal()
                 }
                 semaphore.wait()
-                continuation.resume(with: result)
+                continuation.resume(with: result.map { segs in
+                    segs.map { (start: Double($0.startTime) / 1000.0,
+                                end: Double($0.endTime) / 1000.0,
+                                text: $0.text) }
+                })
             }
         }
     }
@@ -660,5 +674,44 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         if let moveError { finish(.failure(moveError)); return }
         if let error { finish(.failure(error)); return }
         finish(.success(()))
+    }
+}
+
+/// WhisperKit pre-generation engine (v1.2.0 baseline: CoreML
+/// prediction queue capped at 2 on non-macOS, fixing whole
+/// segments vanishing on the Neural Engine). Settings toggle
+/// pregenEngine=whisperkit; realtime subtitles stay Apple.
+actor WhisperKitPregen {
+    static let shared = WhisperKitPregen()
+    private var pipe: WhisperKit?
+    private var loadedModel: WhisperModel?
+
+    func pipeline(model: WhisperModel) async throws -> WhisperKit {
+        if let pipe, loadedModel == model { return pipe }
+        let name = model == .small ? "openai_whisper-small" : "openai_whisper-base"
+        AppLog.write("pregen", "whisperkit loading model=\(name)")
+        let config = WhisperKitConfig(model: name, download: true)
+        let p = try await WhisperKit(config)
+        pipe = p; loadedModel = model
+        AppLog.write("pregen", "whisperkit loaded model=\(name)")
+        return p
+    }
+
+    func transcribe(samples: [Float], lang: String,
+                    model: WhisperModel) async throws -> [(start: Double, end: Double, text: String)] {
+        let p = try await pipeline(model: model)
+        let options = DecodingOptions(
+            task: .transcribe,
+            language: lang == "yue" ? "zh" : lang,
+            temperature: 0,
+            detectLanguage: false,
+            chunkingStrategy: .vad)
+        let results = try await p.transcribe(audioArray: samples,
+                                             decodeOptions: options)
+        return results.flatMap { r in
+            r.segments.map { (start: Double($0.start),
+                              end: Double($0.end),
+                              text: $0.text) }
+        }
     }
 }

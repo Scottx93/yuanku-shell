@@ -1944,6 +1944,8 @@ struct LivePlayerView: View {
     // player session; manual language lasts until the next swipe.
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
+    @AppStorage("autoSubtitleEnabled") private var autoSubtitleEnabled: Bool = true
+    @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
     /// opening/switching/scrubbing holds playback until the first
     /// translated subtitle is displayed — no timeout; only that
@@ -2722,20 +2724,25 @@ struct LivePlayerView: View {
     }
     /// Languages enabled in 设置 › AI 字幕 (canonical order).
     private var enabledSubtitleLanguages: [String] {
+        // Only languages downloaded AND checked (已启用) in
+        // 设置 › AI 字幕 show in the player menu (user
+        // 2026-12-22). Downloaded-but-unchecked and
+        // checked-but-not-downloaded both stay hidden; before
+        // statuses load, checked languages show so the menu is
+        // never empty on first open.
         var enabled = Set(aiSubtitleLanguages.split(separator: ",").map(String.init))
-        // Downloaded models appear automatically (v1.0.6): a
-        // language whose model is already installed (downloaded
-        // here or by the system) is offered in the player even
-        // if its 设置 card was never toggled 已启用.
-        for (lang, status) in modelStatuses where status.isReady {
-            enabled.insert(lang)
-        }
-        // Settings grid splits 中文 into 简体/繁体 cards; recognition
-        // language in the player is still zh.
         if enabled.contains("zh-Hans") || enabled.contains("zh-Hant") { enabled.insert("zh") }
-        let ordered = AISubtitleLanguage.all.map(\.id).filter { enabled.contains($0) }
-        return ordered.isEmpty ? ["en", "ja", "ko", "zh"] : ordered
+        let ordered = AISubtitleLanguage.all.map(\.id).filter { lang in
+            guard enabled.contains(lang) else { return false }
+            guard let status = modelStatuses[lang] else { return true }
+            return status.isReady || (controller.enabled && controller.sourceLang == lang)
+        }
+        return ordered
     }
+    /// 自动辨识 is a 源库 protocol feature: only shown when
+    /// connected to a 源库 server (bridge present) and the
+    /// server-issued switch is on. SMB/local hide it.
+    private var showAutoSubtitleRow: Bool { bridge != nil && autoSubtitleEnabled }
     /// 自动辨识: west -> English, asia -> Japanese (actor/studio
     /// classification already baked into item.region by the scrape).
     private func autoLang(for it: PlaylistItem) -> String {
@@ -2916,12 +2923,14 @@ struct LivePlayerView: View {
                     .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 6)
                 // Header, checkmark and this label all read the one
                 // resolved language (manual pick, else auto by region).
+                if showAutoSubtitleRow {
                 modelRow(title: "自动辨识",
                          subtitle: "欧美英语 · 亚洲日语 · 当前\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）")",
                          selected: manualLang == nil && !manualOff, statusLabel: nil) {
                     manualLang = nil; manualOff = false
                     pregenCues = []; pregenTrackModel = ""
                     if !loadLocalPregenIfExists() { applyTranslation(force: true) }
+                }
                 }
                 ForEach(enabledSubtitleLanguages, id: \.self) { lang in
                     // Checkmark always sits on the language actually in
@@ -3428,9 +3437,14 @@ struct LivePlayerView: View {
     private func start() {
         guard player == nil else { return }
         index = items.firstIndex(where: { $0.url == url }) ?? 0
-        let firstItem = SMBStreaming.makeItem(for: item)
-            ?? PlayerPrecacheManager.shared.preparedItem(for: item.url)
-            ?? AVPlayerItem(url: item.url)
+        // VLC mode: no AVPlayerItem at all until fallback.
+        // Creating one starts its resource loader streaming
+        // the same file (SMB range reads / HTTP), competing
+        // with VLC + FFmpeg for the session/bandwidth.
+        let firstItem = useVLC ? AVPlayerItem(asset: AVURLAsset(url: URL(string: "yuanku-empty://none")!))
+            : (SMBStreaming.makeItem(for: item)
+               ?? PlayerPrecacheManager.shared.preparedItem(for: item.url)
+               ?? AVPlayerItem(url: item.url))
         // Deep forward buffer on the FIRST item too (v8.1): it
         // previously had no explicit buffer, so 4K LAN playback
         // stalled while ddPlayer (large cache) played smoothly.
@@ -3471,6 +3485,13 @@ struct LivePlayerView: View {
         vlcEngine.onFailed = {
             AppLog.write("player", "fallback to AVPlayer picture name=\(item.title)")
             vlcFallbackToAV = true
+            if player?.currentItem?.asset.url.scheme == "yuanku-empty" {
+                let real = SMBStreaming.makeItem(for: item)
+                    ?? PlayerPrecacheManager.shared.preparedItem(for: item.url)
+                    ?? AVPlayerItem(url: item.url)
+                PlayerPrecacheManager.shared.configure(real)
+                player?.replaceCurrentItem(with: real)
+            }
             player?.volume = 1
             player?.play()
             if duration <= 0 {
@@ -3533,7 +3554,8 @@ struct LivePlayerView: View {
         let resume = cache.stopPosition(for: it.url)
         current = resume; scrubValue = resume; duration = 0; resolution = ""
         vlcFallbackToAV = false; playbackError = ""; lastItemStatusLog = ""
-        let nextItem = SMBStreaming.makeItem(for: it) ?? cache.preparedItem(for: it.url) ?? AVPlayerItem(url: it.url)
+        let nextItem = useVLC ? AVPlayerItem(asset: AVURLAsset(url: URL(string: "yuanku-empty://none")!))
+            : (SMBStreaming.makeItem(for: it) ?? cache.preparedItem(for: it.url) ?? AVPlayerItem(url: it.url))
         cache.configure(nextItem)
         player?.replaceCurrentItem(with: nextItem)
         if resume > 1 {
