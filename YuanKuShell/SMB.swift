@@ -640,10 +640,17 @@ enum SMBThumbnails {
             }
         }
         for t in [seconds, 5.0, 1.0, 0.5] {
+            if Task.isCancelled { return nil }
             let time = CMTime(seconds: t, preferredTimescale: 600)
-            if let cg = try? await generator.image(at: time).image {
-                return UIImage(cgImage: cg)
+            // Playback starting cancels thumbnail tasks; make
+            // the generator itself stop so its SMB range reads
+            // release the session immediately, not at timeout.
+            let cg = await withTaskCancellationHandler {
+                try? await generator.image(at: time).image
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
             }
+            if let cg { return UIImage(cgImage: cg) }
         }
         return nil
     }

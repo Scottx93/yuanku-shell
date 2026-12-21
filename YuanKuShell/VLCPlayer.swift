@@ -642,6 +642,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 return
             }
             guard !self.fallbackStopped else { return }
+            if self.pendingSMB != nil {
+                // Stop thumbnails/preview loaders before VLC +
+                // FFmpeg open (also on swipe/next, not only
+                // from the SMB list): competing range reads
+                // intermittently broke FFmpeg subtitle open.
+                SMBThumbnails.cancelAll()
+                SMBStreaming.cancelLoaders()
+                AppLog.write("player", "smb thumbnails/loaders cancelled before play")
+            }
             // Picture FIRST: VLC plays immediately; the FFmpeg
             // subtitle pipeline opens concurrently instead of
             // blocking first frame for up to 8s (build 17).
@@ -676,38 +685,60 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 box.emitPCM16(data, pts: pts)
             }
             let startAt = self.pendingTime
-            self.ffmpegAudio.start(
-                url: url, headers: headers, startTime: startAt,
-                smb: self.pendingSMB) { [weak self] ok in
-                Task { @MainActor in
-                    guard let self, self.currentURL == url,
-                          !self.fallbackStopped else { return }
-                    self.ffmpegActive = ok
-                    AppLog.write("player",
-                        "subtitle audio source=\(ok ? "ffmpeg-pts" : "sout-fallback") file=\(url.lastPathComponent)")
-                    if ok { return }
-                    // FFmpeg could not open: reload once with
-                    // the sout tap at the current position so
-                    // realtime subtitles still work. Picture
-                    // was never held waiting for this decision.
-                    guard let fifo = self.makeAudioFIFO(),
-                          let soutMedia = makeMedia(
-                            soutFIFO: fifo,
-                            startTime: max(Double(self.player.time.intValue) / 1000, startAt))
-                    else {
-                        AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
-                        return
+            var startFFmpeg: ((Int) -> Void)!
+            startFFmpeg = { [weak self] attempt in
+                guard let self else { return }
+                self.ffmpegAudio.start(
+                    url: url, headers: headers,
+                    startTime: attempt == 0 ? startAt : max(Double(self.player.time.intValue) / 1000, startAt),
+                    smb: self.pendingSMB) { [weak self] ok in
+                    Task { @MainActor in
+                        guard let self, self.currentURL == url,
+                              !self.fallbackStopped else { return }
+                        self.ffmpegActive = ok
+                        AppLog.write("player",
+                            "subtitle audio source=\(ok ? "ffmpeg-pts" : "sout-fallback") file=\(url.lastPathComponent)")
+                        if ok { return }
+                        // SMB FFmpeg open can lose a race with
+                        // thumbnail/loader cancellation: retry
+                        // twice (1s/2s) before sout fallback.
+                        if self.pendingSMB != nil, attempt < 2 {
+                            SMBThumbnails.cancelAll()
+                            SMBStreaming.cancelLoaders()
+                            AppLog.write("player", "ffmpeg smb open retry attempt=\(attempt + 1)")
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + Double(attempt + 1)) { [weak self] in
+                                guard let self, self.currentURL == url,
+                                      !self.fallbackStopped,
+                                      self.pendingSMB != nil else { return }
+                                startFFmpeg(attempt + 1)
+                            }
+                            return
+                        }
+                        // FFmpeg could not open: reload once with
+                        // the sout tap at the current position so
+                        // realtime subtitles still work. Picture
+                        // was never held waiting for this decision.
+                        guard let fifo = self.makeAudioFIFO(),
+                              let soutMedia = makeMedia(
+                                soutFIFO: fifo,
+                                startTime: max(Double(self.player.time.intValue) / 1000, startAt))
+                        else {
+                            AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
+                            return
+                        }
+                        self.startAudioTail(path: fifo)
+                        self.player.media = soutMedia
+                        self.player.rate = self.pendingRate
+                        self.player.audio?.isMuted = false
+                        self.player.audio?.volume = 100
+                        self.loadedAt = Date()
+                        if self.pendingPlaying { self.player.play() }
+                        AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", Double(self.player.time.intValue) / 1000))")
                     }
-                    self.startAudioTail(path: fifo)
-                    self.player.media = soutMedia
-                    self.player.rate = self.pendingRate
-                    self.player.audio?.isMuted = false
-                    self.player.audio?.volume = 100
-                    self.loadedAt = Date()
-                    if self.pendingPlaying { self.player.play() }
-                    AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", Double(self.player.time.intValue) / 1000))")
                 }
             }
+            startFFmpeg(0)
         }
     }
 

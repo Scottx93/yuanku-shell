@@ -2391,43 +2391,13 @@ struct LivePlayerView: View {
                     .padding(.bottom, showControls ? 120 : 40)
                 }
             }
-            // pre-generation progress (cancel / play-first)
+            // Generation progress/options live folded inside
+            // the 字幕 menu only (user 2026-12-22): no overlay
+            // card over the video. Completion/error handlers
+            // stay attached invisibly.
             if pregenGenerating {
-                VStack {
-                    Spacer()
-                    VStack(spacing: 10) {
-                        Text(pregenManager.videoID == pregenVideoID
-                             ? (pregenPhase.isEmpty ? "后台生成字幕中" : pregenPhase)
-                             : "后台生成：\(pregenManager.title)")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                        ProgressView(value: pregenProgress).frame(width: 220)
-                        Text("\(Int(pregenProgress * 100))%").font(.caption)
-                        // Background generation: playback (this
-                        // or another video, realtime subtitles)
-                        // continues; cancel stops the job.
-                        HStack(spacing: 18) {
-                            if pregenPiPEnabled {
-                                Button { enterPregenPiP() } label: {
-                                    Image(systemName: "pip.enter")
-                                        .font(.body.weight(.semibold))
-                                        .frame(width: 44, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .accessibilityLabel("字幕生成小窗")
-                            }
-                            Button("取消") { cancelPregen(fallbackToLive: true) }
-                                .font(.footnote.weight(.semibold))
-                        }
-                    }
-                    .foregroundColor(.white)
-                    .padding(16)
-                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.bottom, showControls ? 150 : 70)
-                }
+                Color.clear.frame(width: 0, height: 0)
                 .onChange(of: pregenManager.completedRevision) { _, _ in
-                    // Finished (maybe while another video was
-                    // playing): pick the track up if it is ours.
                     if pregenManager.videoID == pregenVideoID, !manualOff {
                         _ = loadLocalPregenIfExists()
                     }
@@ -3108,9 +3078,19 @@ struct LivePlayerView: View {
                         Text(pregenPhase.isEmpty ? "生成字幕中…" : pregenPhase)
                             .font(.footnote.weight(.semibold))
                         ProgressView(value: pregenProgress)
+                        if pregenManager.videoID != pregenVideoID {
+                            Text(pregenManager.title).font(.caption)
+                                .foregroundColor(.secondary).lineLimit(1)
+                        }
                         HStack {
                             Text("\(Int(pregenProgress * 100))%").font(.caption)
                             Spacer()
+                            if pregenPiPEnabled {
+                                Button { enterPregenPiP() } label: {
+                                    Image(systemName: "pip.enter")
+                                }
+                                .accessibilityLabel("字幕生成小窗")
+                            }
                             Button("取消") { cancelPregen(fallbackToLive: true) }
                                 .font(.footnote.weight(.semibold))
                         }
@@ -3380,7 +3360,7 @@ struct LivePlayerView: View {
             // Local-track hit: load it now.
             _ = loadLocalPregenIfExists()
         } else {
-            waitHint = "后台生成字幕中，可继续看其他视频"
+            // Progress folded into 字幕 menu; no hint overlay.
         }
     }
     private func cancelPregen(fallbackToLive: Bool) {

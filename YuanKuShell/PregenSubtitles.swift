@@ -12,6 +12,20 @@ struct PregenCue: Codable, Equatable {
     var end: Double
     var original: String
     var translated: String
+    /// Whisper/WhisperKit can leak timestamp tokens such as
+    /// <|6.50|> into segment text (user screenshot
+    /// 2026-12-22); strip them wherever cues enter/leave.
+    static func clean(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"<\|[^|]*\|>"#, with: "",
+            options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var cleaned: PregenCue {
+        PregenCue(start: start, end: end,
+                  original: Self.clean(original),
+                  translated: Self.clean(translated))
+    }
 }
 
 /// Pre-generated subtitle track cache: one JSON per
@@ -37,7 +51,9 @@ enum PregenSubtitleCache {
         guard let data = try? Data(contentsOf: fileURL(key: key)),
               let cues = try? JSONDecoder().decode([PregenCue].self, from: data),
               !cues.isEmpty else { return nil }
-        return cues
+        let cleaned = cues.map(\.cleaned)
+            .filter { !$0.original.isEmpty || !$0.translated.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned
     }
     struct Meta: Codable {
         var title: String
@@ -56,7 +72,8 @@ enum PregenSubtitleCache {
         var bytes: Int
         var modified: Date
     }
-    static func save(_ cues: [PregenCue], key: String, meta: Meta? = nil) {
+    static func save(_ rawCues: [PregenCue], key: String, meta: Meta? = nil) {
+        let cues = rawCues.map(\.cleaned)
         let url = fileURL(key: key)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
@@ -512,7 +529,7 @@ enum PregenTranscriber {
                 ? Int(min(100, doneSec / duration * 100)) : -1
             AppLog.write("pregen", "whisper chunk index=\(chunkIndex) offsetSec=\(String(format: "%.1f", offset)) audioSec=\(String(format: "%.1f", audioSec)) inferSec=\(String(format: "%.2f", inferSec)) speedX=\(inferSec > 0 ? String(format: "%.1f", audioSec / inferSec) : "?") segments=\(segments.count) cuesSoFar=\(cues.count) progressPct=\(pct) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(readerT0)))")
             for seg in segments {
-                let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = PregenCue.clean(seg.text)
                 guard !text.isEmpty else { continue }
                 let start = offset + seg.start
                 var end = offset + seg.end
