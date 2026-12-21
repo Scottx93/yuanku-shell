@@ -4,6 +4,8 @@ import AetherLibavformat
 import AetherLibavcodec
 import AetherLibavutil
 import AetherLibswresample
+import AMSMB2
+import Darwin
 
 /// Independent FFmpeg audio pipeline (v2.0, ddPlayer-style
 /// structure, own implementation): VLC renders picture + audible
@@ -480,7 +482,7 @@ final class FFmpegAudioPipeline {
             return
         }
         ctx.pointee.pb = avio
-        ctx.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+        ctx.pointee.flags |= 0x0080 // AVFMT_FLAG_CUSTOM_IO
         ctx.pointee.interrupt_callback = AVIOInterruptCB(
             callback: { opaque in
                 guard let opaque else { return 0 }
@@ -528,7 +530,8 @@ final class FFmpegAudioPipeline {
         guard avcodec_parameters_to_context(codecCtx, codecpar) >= 0,
               avcodec_open2(codecCtx, codec, nil) >= 0 else {
             fail("codec open")
-            avcodec_free_context(&codecCtx)
+            var codecCtxOpt: UnsafeMutablePointer<AVCodecContext>? = codecCtx
+            avcodec_free_context(&codecCtxOpt)
             cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
             return
         }
@@ -551,7 +554,8 @@ final class FFmpegAudioPipeline {
             av_frame_free(&frame)
             if swr != nil { swr_free(&swr) }
             av_channel_layout_uninit(&outLayout)
-            avcodec_free_context(&codecCtx)
+            var codecCtxOpt: UnsafeMutablePointer<AVCodecContext>? = codecCtx
+            avcodec_free_context(&codecCtxOpt)
             cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
             AppLog.write("player", "ffmpeg audio pipeline closed gen=\(gen)")
         }
@@ -651,7 +655,7 @@ final class FFmpegAudioPipeline {
                 var newSwr: OpaquePointer?
                 let sr = swr_alloc_set_opts2(
                     &newSwr, &outLayout, AVSampleFormat(rawValue: 1),
-                    16000, &inLayout, frame.pointee.format,
+                    16000, &inLayout, AVSampleFormat(rawValue: frame.pointee.format),
                     frame.pointee.sample_rate, 0, nil)
                 if sr >= 0, let newSwr, swr_init(newSwr) >= 0 {
                     swr = newSwr
@@ -673,11 +677,16 @@ final class FFmpegAudioPipeline {
                 var outPlanes: [UnsafeMutablePointer<UInt8>?] =
                     [outPtr.baseAddress]
                 outPlanes.withUnsafeMutableBufferPointer { planes in
-                    let inData = UnsafePointer<UnsafePointer<UInt8>?>(
-                        OpaquePointer(frame.pointee.extended_data))
-                    converted = swr_convert(
-                        swrCtx, planes.baseAddress, outCapacity,
-                        inData, inSamples)
+                    converted = frame.pointee.extended_data
+                        .withMemoryRebound(
+                            to: UnsafePointer<UInt8>?.self,
+                            capacity: max(Int(frame.pointee
+                                .ch_layout.nb_channels), 1)
+                        ) { inData in
+                            swr_convert(
+                                swrCtx, planes.baseAddress,
+                                outCapacity, inData, inSamples)
+                        }
                 }
             }
             if converted > 0 {
