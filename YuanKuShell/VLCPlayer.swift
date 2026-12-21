@@ -210,7 +210,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         switch state {
         case .stopped: return "stopped"
         case .opening: return "opening"
-        case .buffering: return "buffering"
         case .playing: return "playing"
         case .paused: return "paused"
         case .stopping: return "stopping"

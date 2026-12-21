@@ -520,7 +520,11 @@ final class FFmpegAudioPipeline {
             cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
             return
         }
-        let codecpar = stream.pointee.codecpar
+        guard let codecpar = stream.pointee.codecpar else {
+            fail("no codec parameters")
+            cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
+            return
+        }
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id),
               var codecCtx = avcodec_alloc_context3(codec) else {
             fail("no decoder codec=\(codecpar.pointee.codec_id.rawValue)")
