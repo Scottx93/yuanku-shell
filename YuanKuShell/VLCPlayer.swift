@@ -125,7 +125,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         fallbackStopped = true
         userPlaying = false
         pendingPlaying = false
-        player.audio?.muted = true
+        player.audio?.isMuted = true
         player.audio?.volume = 0
         ffmpegAudio.stop()
         ffmpegActive = false
@@ -140,7 +140,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // New video: explicit sync re-enters VLC mode.
             guard url != currentURL else { return }
             fallbackStopped = false
-            player.audio?.muted = false
+            player.audio?.isMuted = false
         }
         pendingSMB = smb
         pendingTime = time
@@ -647,7 +647,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // blocking first frame for up to 8s (build 17).
             self.player.media = media
             self.player.rate = self.pendingRate
-            self.player.audio?.muted = false
+            self.player.audio?.isMuted = false
             self.player.audio?.volume = 100
             self.loadedAt = Date()
             self.lastSeekAt = Date()
@@ -701,7 +701,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.startAudioTail(path: fifo)
                     self.player.media = soutMedia
                     self.player.rate = self.pendingRate
-                    self.player.audio?.muted = false
+                    self.player.audio?.isMuted = false
                     self.player.audio?.volume = 100
                     self.loadedAt = Date()
                     if self.pendingPlaying { self.player.play() }
