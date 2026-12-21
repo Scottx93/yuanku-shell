@@ -437,7 +437,23 @@ enum SMBThumbnails {
         }
     }
     private static let gate = Gate()
-    private static let diskLimit: Int64 = 200 * 1024 * 1024
+    private static var diskLimit: Int64 {
+        let mb = UserDefaults.standard.object(forKey: "imageCacheSizeMB") as? Int ?? 200
+        return Int64(max(mb, 50)) * 1024 * 1024
+    }
+
+    /// Total bytes of cached thumbnail images (Settings cache
+    /// management, ddPlayer-style image cache row).
+    static func usageBytes() -> Int64 {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: diskDir, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        return files.reduce(Int64(0)) {
+            $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    /// Apply a just-changed image-cache limit immediately.
+    static func enforceLimit() { pruneDisk() }
 
     private static var diskDir: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first

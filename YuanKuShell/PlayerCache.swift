@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CryptoKit
+import Network
 
 /// Bounded pre-cache for swipe playback, sized like ddPlayer:
 /// a deep forward buffer on the playing item itself (default
@@ -12,7 +13,9 @@ import CryptoKit
 /// retained at its stop point, so swiping either way starts immediately.
 /// Disk path: only bounded Range segments (next video head, previous video
 /// around its stop point) are stored under Caches/YuanKuPreCache, LRU-evicted
-/// to the user-selected limit (default 1 GB). Whole files are never cached:
+/// to the user-selected limit (Wi-Fi default 2 GB, cellular
+/// default 256 MB, following the current network path like
+/// ddPlayer's cache management). Whole files are never cached:
 /// if the server ignores Range and returns 200 with an oversized body, the
 /// download is discarded. Everything is cleared when the player exits, and
 /// items outside the prev/current/next window are evicted while swiping.
@@ -21,6 +24,23 @@ final class PlayerPrecacheManager: ObservableObject {
     static let shared = PlayerPrecacheManager()
 
     @Published private(set) var usageBytes: Int64 = 0
+    /// True on an expensive (cellular) path: the smaller
+    /// cellular cache limit applies instead of the Wi-Fi one.
+    @Published private(set) var isCellular = false
+    private let pathMonitor = NWPathMonitor()
+
+    private init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let expensive = path.isExpensive
+            Task { @MainActor in
+                guard let self, self.isCellular != expensive else { return }
+                self.isCellular = expensive
+                self.enforceLimit()
+                self.refreshUsage()
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "yuanku.precache.path"))
+    }
 
     private var preparedItems: [URL: AVPlayerItem] = [:]
     private var stopPositions: [URL: Double] = [:]
@@ -36,8 +56,21 @@ final class PlayerPrecacheManager: ObservableObject {
         UserDefaults.standard.object(forKey: "preCacheEnabled") as? Bool ?? true
     }
     var limitBytes: Int64 {
-        let mb = UserDefaults.standard.object(forKey: "preCacheSizeMB") as? Int ?? 1024
+        let key = isCellular ? "preCacheCellularSizeMB" : "preCacheWiFiSizeMB"
+        let fallback = isCellular ? 256 : 2048
+        let mb = UserDefaults.standard.object(forKey: key) as? Int ?? fallback
         return Int64(max(mb, 64)) * 1024 * 1024
+    }
+    var limitText: String {
+        ByteCountFormatter.string(fromByteCount: limitBytes, countStyle: .file)
+    }
+    var usageFraction: Double {
+        min(Double(usageBytes) / Double(max(limitBytes, 1)), 1)
+    }
+    /// Apply a just-changed limit immediately (Settings pickers).
+    func enforceLimitNow() {
+        enforceLimit()
+        refreshUsage()
     }
     var preCacheSeconds: Int {
         let sec = UserDefaults.standard.object(forKey: "preCacheSeconds") as? Int ?? 60

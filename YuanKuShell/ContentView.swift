@@ -90,8 +90,6 @@ struct ContentView: View {
                         Text("尚未添加媒体来源").font(.headline)
                         Text("点击右下角 + 添加源库媒体服务器、SMB 或本机档案。")
                             .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                        Button("点 + 添加") { showAddStorage = true }.font(.body.weight(.semibold))
-                        Button("去设置") { selectedTab = .settings }
                     }.padding(24)
                 } else {
                 WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme)
@@ -255,9 +253,12 @@ struct SettingsTabView: View {
     @State private var expiryDate: [String: Date] = [:]
     // Player pre-cache (local only, default on)
     @AppStorage("preCacheEnabled") private var preCacheEnabled: Bool = true
-    @AppStorage("preCacheSizeMB") private var preCacheSizeMB: Int = 1024
+    @AppStorage("preCacheWiFiSizeMB") private var preCacheWiFiSizeMB: Int = 2048
+    @AppStorage("preCacheCellularSizeMB") private var preCacheCellularSizeMB: Int = 256
+    @AppStorage("imageCacheSizeMB") private var imageCacheSizeMB: Int = 200
     @AppStorage("preCacheSeconds") private var preCacheSeconds: Int = 60
     @ObservedObject private var preCache = PlayerPrecacheManager.shared
+    @State private var imageCacheBytes: Int64 = 0
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -272,58 +273,32 @@ struct SettingsTabView: View {
 
     private var museGuideText: String {
         """
-把这一整段复制给你的 Muse，它就能按下面的接口帮你操作你自己的源库。
+把这一整段复制给你的 Muse，它就能帮你操作你自己的源库。
 
-一、先说清你的环境（复制时把尖括号换成你的）
+一、我的环境（复制时把尖括号换成你的）
 - 我的源库服务器地址：__SERVER__
-- 运行服务器的电脑：<Windows 电脑名/IP，如 192.168.1.10>，源库数据在 <源库数据目录>\\，视频在 <视频目录>\\（如不同请改）
-- 服务端程序：C:\\Users\\<用户名>\\.actor-browser\\server.py，端口 8765，计划任务 ActorBrowserServer
+- 运行服务器的电脑：<电脑名/IP>，源库数据与视频目录：<你自己的目录>
 - 我是管理员 / 普通用户：<管理员>
-- 你可以通过 SSH / 远程桌面 / 已登录的浏览器操作这台电脑；需要密码时走安全入口，不要让我把密码发在聊天里，也不要保存或复述密码。
+- 你可以通过我授权的方式操作这台电脑；需要密码时走安全入口，不要让我把密码发在聊天里，也不要保存或复述密码。
+- 服务只在局域网使用，不要把端口转发到公网。
 
-二、系统结构
-- 页面颜色跟随系统外观：网页端按浏览器/系统的浅色/夜间（prefers-color-scheme）自动切换，App 设置里的外观（跟随系统/浅色/夜间）同时作用于内嵌网页（给 html 设置 data-theme），改外观不要写死深色、黄色强调保留。网页端和 App 共用同一服务端；评分、标签、评价、观看次数、地区分类、照片覆盖都存在服务端 userdata.json，不要只改浏览器 localStorage。演员分类在「演员设置」里选自动/亚洲/欧美后要点「保存」才锁定（保存自动会把系统判断结果写成 actorRegionOverrides 手动覆盖，重新扫描/文件夹变化不会改）；没保存就关闭会丢弃选择。自动判断顺序：公开信息出生地/国家 → 名字文字（假名/谚文/汉字）→ 亚洲厂牌 → 视频文件夹多数，文件夹只是兜底（例如出生日本神户的 Zen Goken 即使视频在欧美文件夹也判亚洲）；已锁定的手动分类永远优先，不要覆盖。 厂牌页签（演员右边）：厂牌按视频文件夹第二级自动识别（悠斗/KAKA/ZEN 是演员名文件夹不是厂牌，永不列为厂牌，其视频按番号归属如 OND/XIK→G@MES，识别不了归未识别；通用文件夹用文件名前缀兜底，识别不了只归「亚洲未识别厂牌」/「欧美未识别厂牌」两组）；未识别演员的视频同样只分「亚洲未识别演员」/「欧美未识别演员」两组（按顶层文件夹分，不按厂牌拆组，rescan.py 生成、前端也会合并旧数据），分亚洲/欧美（按顶层文件夹自动判断）；厂牌 logo 在 logos/、简介在 index.html 的 STUDIO_INFO（只填官方可靠来源，缺失显示暂无公开资料+首字母头像，不要猜）；管理员点厂牌详情的 logo 可手动上传并自由裁切（拖动+滑杆缩放），经 POST /api/studio-logo?id=<asia:厂牌名|west:厂牌名>（JPEG 原始字节 ≤5MB，普通用户 403）写入 logos/custom-*.jpg，覆盖路径存 userdata.json 的 studioLogoOverrides（键同 studioTags），重新扫描/部署不丢失，备份 zip 含 logos/ 与 userdata.json；厂牌标签显示在详情亚洲/欧美徽标旁，列表卡片同样；厂牌详情影片默认按清晰度逆序（高→低），可切换按文件大小或按日期，排序旁有正序/逆序切换（正序为低→高/小→大/旧→新，逆序反之，默认逆序保持原方向），演员详情视频排序含按文件大小、同样有正序/逆序，播放顺序跟随显示顺序；「未评分」页签保留全部/亚洲/欧美选项，排序一行（「视频排序」小标识在这一排左上方）：排序下拉（按分辨率/按文件大小/按日期）+ 正序/逆序 + 厂牌下拉（默认项就叫「厂牌」/已有厂牌不带部数、按首字母 A-Z 排序（中文名按拼音排在字母名后，未分类最后）且选项不再显示亚洲/欧美后缀，地区由上方全部/亚洲/欧美大分类决定/亚洲与欧美未分类厂牌保留区分，这是唯一额外筛选）+ 部数，不要再加清晰度/演员状态/搜索等筛选栏，播放顺序跟随筛选后的显示顺序；筛选/排序按钮宽度随选中文字动态变化（两字标签小框、长厂牌名才变宽；装得下时完整显示，只有整排会超出容器时才截断：未评分筛选行永不换行、无横向滚动（排序+正序/逆序+厂牌+部数同一排，框宽=文字实测宽×1.03+内边距（含自绘箭头区，appearance:none 去掉 iOS 原生 select 额外内边距）+边框+8px 缓冲；超宽时先缩厂牌框、再缩排序框，省略号截断）），演员/厂牌详情排序行同样按文字定宽；厂牌分类和演员一样在「厂牌设置」弹窗里可选自动/亚洲/欧美（厂牌详情顶部设置旁的「厂牌设置」按钮，无齿轮；详情页不再有内嵌分类卡），点保存才锁定，没保存关闭丢弃选择，存 userdata.json 的 studioRegionOverrides（键为厂牌稳定 id「asia:厂牌名」/「west:厂牌名」，id 不随分类改变，所以厂牌标签/logo 自动跟随，徽标和亚洲/欧美筛选按锁定分类，重新扫描不回退；未识别厂牌两组不设分类）；App 播放器 AI 字幕默认开启翻译并跟随视频地区自动辨识（欧美英语→简体中文、亚洲日语→简体中文，演员锁定分类优先，如 Zen Goken 按亚洲；设置里「默认开启翻译」可关，播放器手动关闭本次播放有效，手动选语言只对当前视频有效、滑动后恢复自动）；字幕菜单按系统 AI 字幕样式（AI 字幕标题+当前语言→简体中文、红色关闭 AI 字幕、将字幕翻译为简体中文、影片原声识别模型：自动辨识/英语/日语/韩语/中文，模型未下载要标注，中文原声直接显示原文）；字幕语言判定必须按当前视频确定性解析（视频自身演员分类严格多数→所属页面演员→手动厂牌地区→厂牌→文件夹→页签，隐藏列表链接不进播放列表），切换/手动选语言只重启一次且迟到异步结果按 generation+视频 URL 丢弃；AI 字幕菜单勾选落在实际使用的语言（自动辨识解析出的英语/日语带「自动」标记，手动选择立即移动勾选）；字幕必须是滚动字幕：只显示最新一句（最近约3.5秒语音段、按标点切分取最后一句），中文最多2行+原文1行，新句替换旧句永不堆积，约2.5秒无新语音自动清屏，final 后更快清；端侧字幕遵循苹果官方规范：iOS 26+ 用 SpeechAnalyzer+SpeechTranscriber（volatile 结果替换、final 为最新句）、AssetInventory 查状态/预留/下载/释放预留、Translation LanguageAvailability+prepareTranslation，SFSpeechRecognizer 只作旧系统兜底，管理页用系统术语（已安装/可下载/释放预留），不造假模型状态；设置卡片只保留功能说明+默认开启翻译+管理端侧翻译选项入口；端侧设置可参考 LiveTranscriber（iamwilliamli，Source Available License 1.0，非 OSI；只借鉴 API 用法/模式如 installedLocales 快速检查、Automatic 优先 Apple Speech，不复制其代码，商业衍生需署名）和 KSPlayer（只参考 UI 行为，付费功能不复制）；字幕低延迟：SpeechTranscriber volatile+fastResults、音频 tap 直通、翻译 partial 约150ms 节流并取消过期任务（序号+原文校验丢弃迟到结果）、预热识别与翻译 session、停顿分段、拖动/倍速变化清屏重同步，目标延迟预算识别约0.3-0.8s+节流0.15s+翻译约0.1-0.4s；App 设置有「AI 字幕」页：将字幕翻译为简体中文、开启影片时自动启用 AI 字幕开关（默认开）、影片原声识别模型网格（英语/日语/韩语/中文/粤语/法语/德语/西班牙语等，点卡片启用/停用并持久化，播放器菜单只显示已启用语言；已下载绿勾+删除、未下载可下载，状态查系统真实接口 SFSpeechRecognizer 本地支持+Translation LanguageAvailability，iOS 26+ 另查/下载 AssetInventory 语音模型；模型由系统管理只在本机运行，删除只能释放 App 预留并说明、不要造假删除翻译模型）；App 设置分「客户端」（上，只存本机：外观/AI 字幕/播放/本机来源/App 日志/开源许可）与「媒体服务器」（下，点「源库」展开源库设置：服务器地址/用户管理/语言/媒体来源/数据备份/Muse 说明，与网页同步）；新增网络储存分媒体服务器（源库/Emby/Jellyfin/Plex/飞牛，后四者尚未接入）/局域网存储 SMB/本机，云端储存/FTP/开启连结入口已关闭；源库「媒体来源」卡管来源文件夹与重新扫描，客户端「本机来源」提示 SMB 等连接：可添加多台 SMB2/3 服务器（地址/用户名/密码/名称，进阶设定端口默认 445、共享名称选填留空先列共享、路径、域；密码只存本机钥匙串，不要写进 UserDefaults/日志/备份），有服务器时底部导航自动出现 SMB 页签（资源库/SMB/设置），SMB 页多台服务器卡片网格、长按编辑/连接测试/删除，浏览共享和文件夹，视频用现有播放器按当前文件夹顺序上下滑播放、AI 字幕按路径/共享名推断地区，播放走 AMSMB2 字节范围流式读取可拖动、不整部下载；SMB 文件夹页右上角排序菜单：文件夹排序（名称/日期/大小/类型，勾选当前项，状态持久化）+ 文件夹降序/升序切换 + 刷新（下拉也可刷新），文件夹永远在前、组内按所选排序；顶部搜索当前文件夹只过滤当前列表；视频行左缩略图（AVAssetImageGenerator 经 SMB 资源加载器取约 10% 处帧，内存+磁盘缓存上限 200MB、并发 2、占位图）、文件名、大小 · 日期；播放列表跟随排序/搜索后的显示顺序；播放器底部控制上方左侧有「评分」玻璃胶囊五星：显示当前视频评分、点星评分、再点同星清除、上下滑更新；网页视频经 bridge 写服务端 userdata videoRatings 并刷新页面状态，SMB 视频评分按服务器+共享+路径存本机；经常观看页演员先显示 3 排（按当前网格列数算，点「更多」每次再加 3 排）、视频先显示 10 个（点「更多」每次再加 10 个），都按观看次数降序，播放顺序跟随显示顺序；每部视频行的「复制路径/修改/删除」按钮永远同一排成组，空间不够整组下移右对齐，永不拆开；厂牌标签存在 userdata.json 的 studioTags（键为「asia:厂牌名」/「west:厂牌名」），与演员标签 tags 是两个独立命名空间，筛选互不混合，不要把厂牌标签写进 tags。
-- App 播放与小窗：设置「播放」卡含播放控制栏（视频小窗/字幕生成小窗开关，默认开）、播放引擎（系统播放器默认 / VLC 广格式）、播放缓存。系统播放器与 VLC 都支持视频小窗（顶栏小窗图标；小窗只显示画面、不显示字幕浮层，点小窗回 App，点关闭会先停小窗）。VLC 小窗靠官方 VLCKit 4（当前 4.0.0-b1，VideoLAN 官方 SPM，product 与 import 都是 VLCKit）的 VLCPictureInPictureDrawable：drawable 必须实现 mediaController 与 pictureInPictureReady，PiP 里的播放/暂停/快进退要同时驱动 VLC 与静音同步的 AVPlayer 字幕源；不要降回 MobileVLCKit 3.x（如 tylerjonesio 包），3.x 没有 PiP。VLC 模式双引擎：VLC 出画面+声音，AVPlayer 静音同步、音频 tap 喂苹果流式识别（v5.6 字幕基准不变，不要改管线）；选系统播放器时 AVPlayer 打不开的格式（WMV/TS/MKV 等）自动改用 VLC 独立播放、不用手动切换设置并后台自动生成字幕（libVLC sout 抽音频到本机、Whisper 识别、苹果翻译，存本机，生成完按 VLC 时钟显示，退出播放器会取消生成）；正常格式预生成仍只靠手动「生成字幕」，生成字幕只存本机并优先于实时字幕，正常播放始终苹果流式、Whisper 只做预生成（Base/Small，CoreML 加速）。字幕生成小窗是加高 PiP，显示半高 App 图标、视频标题、百分比和底部进度线，进入时视频暂停、只显示字幕小窗不开视频小窗，可切其他 App 继续生成；与视频小窗不能同时存在。LiveContainer 里 PiP 可能测不了，要正式签名安装后真机验证。资源库与设置都是顶部下拉刷新（切 tab 不自动刷新，设置底部没有刷新按钮）。数据备份卡：备份到本地/下载备份/分享备份带进度条；视频保护（ed2k）是开关，服务端计算保存、App 端不计算，完整备份含 ed2k.json；独立「备份 ed2k 链接」按真实厂牌拆分，未分类归亚洲未分类厂牌/欧美未分类厂牌；全部生成显示服务端真实进度；导出/导入已删除（与备份重复）。
-- <源库数据目录>\\index.html 网页；data.js 演员/视频数据（const DATA = {...}，actors[] 含 name/count/videos/photo/info，photo 为 null 表示没头像）；info.json 公开信息；reviews.json 网友评价；photos\\ 头像；backups\\ 本地备份；reports.json 播放问题报告队列。
-- 登录凭据在 C:\\Users\\<用户名>\\.actor-browser\\auth.txt（主管理员）和 users.json（其他用户，密码哈希）；备份不含凭据，不要把凭据写进备份或发给任何人。
-- 只在局域网使用，不要把 8765 端口转发到公网（HTTP 明文）。
+二、操作规矩
+- 先看清现状再动手：接口与数据格式以我提供的服务端协议文档为准，没有文档就先只读检查、向我确认，不要猜接口。
+- 改任何数据文件前先备份，改完核对条数没丢，并验证页面和主要功能正常。
+- 修改期间显示「功能更新中」，不要让用户看到白屏或半成品。
+- 不要改动现有排版和已定的交互，除非我明确要求；只改我点名的那一处。
+- 删除、覆盖、批量改名等不可逆操作，先给我清单确认再执行；视频删除是永久删除、不能恢复。
+- 整理视频只看文件名/大小/参数，不打开看内容；临时扫描清单用完删除，不要把文件名记进长期记忆。
+- 身份不确定的演员/厂牌信息不要猜，宁可留空并报告；公开信息只用可靠来源。
 
-三、接口（都要登录；管理员接口普通用户会返回 403。完整规范见服务端协议 0.1 server/PROTOCOL-0.1.md：先看 HTTP 状态码再解析 JSON，503 且 maintenance:true 是功能更新中、不要误报账号失效；API 读取用 no-store）
-- GET /api/users 当前账号，管理员还能看到用户列表
-- POST /api/users 用户管理（管理员；设置页只显示当前用户，点「用户管理」进下一级，改用户名/改密码/角色/授权时长/删除在「授权管理」里，添加用户在「授权管理 › 新建用户」里），JSON：action=create/delete/setRole/setPassword/rename/setExpiry/changeOwnPassword，字段 username/password/role(user|admin)，rename 另带 newUsername（可改主管理员；改名/改密后该用户现有会话立即失效，改自己需重新登录）；普通用户可设授权到期 expiresAt（epoch 秒，null=永久）或 durationDays（天数），过期后不能登录、现有会话立即失效，管理员无到期
-- GET/POST /api/userdata 读/写评分、标签、视频评分、评价、观看次数等：GET 返回 {ok,userdata}；POST 是整份允许字段替换（不是 patch），必须先 GET、保留不改的分区、再提交完整 userdata 对象，省略分区可能被清空；videoActorOverrides/videoStudioOverrides/actorRenames 以服务端为准
-- GET /api/sources 来源文件夹；POST /api/sources {action:add|remove,path}（管理员，路径须在 D 盘且存在）
-- POST /api/rescan 重新扫描来源文件夹重建 data.js（管理员，同步长请求、无进度接口，只能显示已等待秒数；成功 {ok,output,error}，视频/演员计数只在 output 文本里、不是顶层字段）
-- POST /api/backup 生成完整本地备份 zip（管理员）；GET /api/backup/latest 最近备份；GET /api/backup/download?name=xxx 下载
-- POST /api/studio-logo?id=<asia:厂牌名|west:厂牌名> 上传厂牌 logo（管理员，普通用户 403）：请求体 JPEG 原始字节 ≤5MB，写入 logos/custom-*.jpg 并把覆盖路径写进 userdata.json 的 studioLogoOverrides，返回 path
-- POST /api/photo?name=<演员名> 上传头像（管理员）：请求体是 JPEG 原始字节，≤5MB；写入 photos\\<slug>.jpg 并返回 path，但不会自动改 data.js，写入后把 photoOverrides[<演员名>] = \"<path>?t=<epoch>\" 同步到 userdata
-- POST /api/actor/rename {old,new} 演员改名（管理员）：同步评分/标签/评价/照片/公开信息，MP4 演员标签后台更新；改成已存在的演员名会被拒绝，不合并
-- POST /api/video/edit {rel,studio:{name,region:asia|west},actors:[...]} 修改单个视频厂牌/演员（管理员，普通用户 403）：视频行「修改」按钮，厂牌在「已有厂牌选择」列表搜索点选（带亚洲/欧美和视频数），或在「手动添加新厂牌」手动输入（空且未点选=未分类厂牌，亚洲/欧美未分类常驻），演员搜索已有添加或手动输入、支持多位；存 userdata.json videoStudioOverrides/videoActorOverrides（键 rel，重新扫描保留），后台同步 MP4/MOV/M4V 元数据 artist/album/album_artist/grouping，MKV 等跳过。
-- POST /api/delete {rel} 删除视频（管理员）：只允许 <视频目录> 内，永久删除真实文件、不能恢复（不是移入「已删除」文件夹），调用前必须明确确认
-- POST /api/report 提交播放问题 {file:<视频rel>,issue,note,position:<秒>}；GET /api/reports 看报告队列（管理员）；POST /api/report/resolve {id} 标记已修复（管理员）
-- GET /api/ed2k 已保存链接+扫描进度；POST /api/ed2k {rel} 服务端计算保存单部；POST /api/ed2k/scan 后台全部生成后轮询 GET 进度（均管理员，App 端不计算哈希）
-
-四、你可以这样吩咐 Muse（例子）
-- 「帮我把没头像的演员从厂牌官网抓高清头像，人脸居中完整显示，写回源库」
-- 「整理 <视频目录>：按 厂牌 番号 标题 演员 改名，4K 加前缀，查重复和损坏，修不了的标损」
-- 「看看播放问题报告队列，把有问题的视频修复后标记完成」
-- 「把 Zen Goken 和 OnlyFans Zen Goken 合并成一个人」
+三、你可以这样吩咐 Muse（例子）
+- 「帮我把没头像的演员补上高清头像，人脸居中完整显示，写回源库」
+- 「整理我的视频目录：按规则改名，查重复和损坏，修不了的标记出来」
+- 「看看播放问题报告，把有问题的视频修复后标记完成」
 - 「备份一次源库并验证能恢复」「给我加一个普通用户账号」
 
-五、抓头像的规矩
-- 优先厂牌官网/演员本人官网，其次官方宣传图；身份不确定的不要猜，宁可留空并报告。
-- 裁成正方形（600×600 或更高），人脸居中、完整在圆框内，只露脸/脖子/肩膀。
-- 写回用 POST /api/photo，再把返回 path 以 photoOverrides[<演员名>]=\"<path>?t=<epoch>\" 同步到 userdata（不要只改 data.js 的 photo）；改数据文件前先备份，改完验证页面能打开、头像显示。
-
-六、改网页/服务端时的规矩
-- 修改期间先挂「功能更新中」页面，不要让用户看到白屏或半成品；改完验证登录页和主要功能正常再恢复。
-- 改任何数据文件前先备份（带日期后缀），改完核对条数（演员/视频/评分/标签/照片数）没丢。
-- 不要改动现有排版和已定的交互，除非我明确要求；只改我点名的那一处。
-- 删除、覆盖、批量改名、动电池/系统设置等不可逆操作，先给我清单确认再执行；视频删除是永久删除、不能恢复。
-- 整理视频只看文件名/大小/参数，不打开看内容；临时扫描清单用完删除，不要把文件名记进长期记忆。
-
-七、完成后这样汇报
-- 做了什么、改了哪些文件、备份在哪、验证结果（页面状态码/条数/抽查）、没做成的和原因、下一步需要我确认什么。
+四、完成后这样汇报
+- 做了什么、改了哪些文件、备份在哪、验证结果、没做成的和原因、下一步需要我确认什么。
 - 长任务分段报告进度：已完成/总数、当前阶段、失败数，不要让我猜是不是卡住了。
 """.replacingOccurrences(of: "__SERVER__", with: serverURL)
     }
@@ -415,29 +390,71 @@ struct SettingsTabView: View {
 
                         Divider()
 
-                        Text("播放缓存").font(.subheadline.weight(.semibold))
+                        Text("缓存管理").font(.subheadline.weight(.semibold))
                         Toggle("预先缓存", isOn: $preCacheEnabled)
-                        Picker("缓存上限", selection: $preCacheSizeMB) {
-                            Text("256 MB").tag(256)
+
+                        Text("影片预缓存").font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                        HStack {
+                            Text(preCache.usageText).font(.title3.weight(.bold))
+                            Text("/ \(preCache.limitText)（\(preCache.isCellular ? "行动数据" : "Wi-Fi")）")
+                                .font(.footnote).foregroundColor(.secondary)
+                            Spacer()
+                        }
+                        ProgressView(value: preCache.usageFraction)
+                        Picker("Wi-Fi 容量上限", selection: $preCacheWiFiSizeMB) {
                             Text("512 MB").tag(512)
                             Text("1 GB").tag(1024)
                             Text("2 GB").tag(2048)
+                            Text("4 GB").tag(4096)
                         }
+                        .onChange(of: preCacheWiFiSizeMB) { _, _ in preCache.enforceLimitNow() }
+                        Picker("行动数据容量上限", selection: $preCacheCellularSizeMB) {
+                            Text("128 MB").tag(128)
+                            Text("256 MB").tag(256)
+                            Text("512 MB").tag(512)
+                            Text("1 GB").tag(1024)
+                        }
+                        .onChange(of: preCacheCellularSizeMB) { _, _ in preCache.enforceLimitNow() }
                         Picker("预缓存时长", selection: $preCacheSeconds) {
                             Text("15 秒").tag(15)
                             Text("30 秒").tag(30)
                             Text("60 秒").tag(60)
                             Text("120 秒").tag(120)
                         }
+                        Button("清理影片预缓存", role: .destructive) { preCache.clearAll() }
+
+                        Divider()
+
+                        Text("图片缓存").font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                         HStack {
-                            Text("当前缓存：\(preCache.usageText)").font(.footnote).foregroundColor(.secondary)
+                            Text(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))
+                                .font(.title3.weight(.bold))
+                            Text("/ \(imageCacheSizeMB >= 1024 ? "\(imageCacheSizeMB / 1024) GB" : "\(imageCacheSizeMB) MB")")
+                                .font(.footnote).foregroundColor(.secondary)
                             Spacer()
-                            Button("清空缓存") { preCache.clearAll() }
                         }
-                        Text("默认开启，大缓存（默认 1 GB / 预缓存 60 秒）让 4K 等高码率视频在局域网也顺畅播放，接近 ddPlayer 的缓冲水平。播放时预先准备下一部开头、保留上一部停止点，并预热字幕翻译；划过后只保留上一部/当前/下一部，退出播放自动清空。只缓存片段，不缓存整部视频。")
+                        ProgressView(value: min(Double(imageCacheBytes) / Double(max(imageCacheSizeMB, 1) * 1024 * 1024), 1))
+                        Picker("图片缓存容量上限", selection: $imageCacheSizeMB) {
+                            Text("200 MB").tag(200)
+                            Text("500 MB").tag(500)
+                            Text("1 GB").tag(1024)
+                            Text("2 GB").tag(2048)
+                        }
+                        .onChange(of: imageCacheSizeMB) { _, _ in
+                            SMBThumbnails.enforceLimit()
+                            imageCacheBytes = SMBThumbnails.usageBytes()
+                        }
+                        Button("清理图片缓存", role: .destructive) {
+                            SMBThumbnails.clearAll()
+                            imageCacheBytes = SMBThumbnails.usageBytes()
+                        }
+                        Text("默认开启预先缓存：Wi-Fi 上限 2 GB、行动数据上限 256 MB，按当前网络自动切换；预缓存 60 秒让 4K 等高码率视频在局域网也顺畅播放。播放时预先准备下一部开头、保留上一部停止点，并预热字幕翻译；划过后只保留上一部/当前/下一部，退出播放自动清空。只缓存片段，不缓存整部视频。图片缓存是 SMB 视频缩略图。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    .onAppear { preCache.refreshUsage() }
+                    .onAppear {
+                        preCache.refreshUsage()
+                        imageCacheBytes = SMBThumbnails.usageBytes()
+                    }
 
                     card {
                         Label("本机来源", systemImage: "externaldrive").font(.headline)
@@ -631,7 +648,7 @@ struct SettingsTabView: View {
 
                     card {
                         Label("如何用 Muse 操作", systemImage: "sparkles").font(.headline)
-                        Text("把下面整段说明复制给你的 Muse，它就能按接口帮你操作你自己的源库（抓头像、整理视频、修播放问题、备份、用户管理）。服务器地址已自动填好，尖括号里换成你自己的。")
+                        Text("把下面整段说明复制给你的 Muse，它就能帮你操作你自己的源库。服务器地址已自动填好，尖括号里换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
                             UIPasteboard.general.string = museGuideText
@@ -1401,8 +1418,8 @@ struct SettingsTabView: View {
     /// video/<亚洲|欧美>/<厂牌文件夹>/<file> — v6.7 took component[1]
     /// (the region) as the studio, so 131 Asian links showed as
     /// "1 个厂牌" (v6.9 fix). Generic folders （新建文件夹/其他/Other)
-    /// and actor-name folders （悠斗/KAKA/ZEN) are NOT studios: filename
-    /// prefix / OND-XIK code fallback, else unclassified, split into
+    /// and actor-name folders are NOT studios: filename
+    /// prefix / code fallback, else unclassified, split into
     /// 亚洲未分类厂牌 / 欧美未分类厂牌 exactly like the web.
     static func ed2kStudioBucket(rel: String, override: [String: Any]?) -> String {
         let parts = rel.split(separator: "/").map(String.init)
@@ -1924,7 +1941,7 @@ struct WebView: UIViewRepresentable {
                     // i.e. the page's current sort/filter order. Each item
                     // also carries region/studio/actors for default
                     // translation: current actor's locked classification
-                    // first (Zen Goken is Asia despite the west folder),
+                    // first (a locked actor classification beats the folder),
                     // then the video's actors, studio classification,
                     // folder （亚洲/欧美）, page region tab, filename script.
                     let js = """
