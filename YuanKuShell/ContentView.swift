@@ -915,6 +915,16 @@ struct SettingsTabView: View {
                         Toggle("视频小窗", isOn: $videoPiPEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+                            .onChange(of: videoPiPEnabled) { _, on in
+                                // Off = no video PiP at all
+                                // (build 46): stop a window
+                                // already floating right now.
+                                // Task PiP is separate, untouched.
+                                if !on {
+                                    PiPManager.shared.stopIfActive()
+                                    VLCEngine.stopActiveVideoPiP()
+                                }
+                            }
                     }
                     .padding(.vertical, 4)
                     VStack(alignment: .leading, spacing: 4) {

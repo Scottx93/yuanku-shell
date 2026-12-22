@@ -27,6 +27,29 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Strong: player.drawable is untyped id; the wrapper must
     /// outlive every host view. It weakly references us back.
     let pipDrawable = VLCPiPDrawable()
+    /// Build 46: plain (non-PiP) drawable used whenever the
+    /// 视频小窗 switch is off. libVLC only creates its
+    /// AVPictureInPictureController -- with automatic
+    /// start-from-inline enabled inside VLCKit, which the
+    /// window-controlling protocol gives us no switch for --
+    /// when the drawable conforms to
+    /// VLCPictureInPictureDrawable. That internal auto-start
+    /// bypassed the manual toggle guard: switch off, video
+    /// still floated by itself on backgrounding (Scott,
+    /// build 45). With the plain drawable no controller is
+    /// ever created, so neither auto nor manual video PiP
+    /// can start. The task （任务小窗） PiP is a separate
+    /// sample-buffer controller and is unaffected.
+    let plainDrawable = VLCPlainDrawable()
+    /// Latest engine, so Settings can stop a floating video
+    /// PiP the moment the switch is turned off.
+    nonisolated(unsafe) private(set) static weak var current: VLCEngine?
+    static var videoPiPEnabled: Bool {
+        UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
+    }
+    @MainActor static func stopActiveVideoPiP() {
+        current?.stopPiP()
+    }
     /// Any VLC video PiP currently floating (build 27): the
     /// generation PiP must never steal/conflict with a manually
     /// started video PiP when the app backgrounds.
@@ -46,7 +69,27 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         super.init()
         player.delegate = self
         pipDrawable.engine = self
-        player.drawable = pipDrawable
+        plainDrawable.engine = self
+        Self.current = self
+        player.drawable = Self.videoPiPEnabled ? pipDrawable : plainDrawable
+    }
+
+    /// Pick the drawable matching the 视频小窗 switch. Only
+    /// swapped before a load starts (init / load), never
+    /// mid-playback: swapping the drawable under a live vout
+    /// could drop the picture. A switch flipped mid-play is
+    /// covered by the state-change auto-stop below and by
+    /// Settings stopping any floating window immediately.
+    private func applyDrawableSelection() {
+        Self.current = self
+        let wanted: VLCBaseDrawable = Self.videoPiPEnabled ? pipDrawable : plainDrawable
+        if (player.drawable as? VLCBaseDrawable) !== wanted {
+            player.drawable = wanted
+            AppLog.write("player", "vlc drawable -> \(Self.videoPiPEnabled ? "pip" : "plain (videoPiPEnabled off)")")
+        }
+        if let host = pipDrawable.hostView ?? plainDrawable.hostView {
+            wanted.hostView = host
+        }
     }
 
     /// Point the drawable wrapper at the host view currently on
@@ -57,13 +100,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // didSet would steal the video view back and the PiP
         // window goes black (user 2026-12-22, build 25).
         if isPiPActive { return }
+        Self.current = self
         pipDrawable.engine = self
+        plainDrawable.engine = self
+        // Before any load, (re)select per the switch; during
+        // playback keep the drawable the vout was built with.
+        if currentURL == nil && loadingURL == nil {
+            applyDrawableSelection()
+        }
+        let active = (player.drawable as? VLCBaseDrawable) ?? pipDrawable
         // Always assign: didSet re-attaches the retained video
         // view and re-frames it to the host's current bounds.
-        pipDrawable.hostView = host
-        if (player.drawable as? VLCPiPDrawable) !== pipDrawable {
-            player.drawable = pipDrawable
-        }
+        active.hostView = host
     }
     /// AVPlayer clock + play/pause, wired by the player view.
     /// The muted AVPlayer is the subtitle source, so holding it
@@ -125,6 +173,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var seekTarget: Double?
     private var seekArmedAt = Date.distantPast
     private var seekStage = 0
+    /// Build 46: logged once per seek when the tick has to
+    /// re-assert play because VLC landed paused after a scrub
+    /// release that should have resumed playback.
+    private var seekResumeLogged = false
+    /// User's play intent (not VLC's transient state): a scrub
+    /// begun during a buffering pause must still resume.
+    var userWantsPlaying: Bool { userPlaying }
     private var lastClockValue: Double = -1
     private var lastClockAdvanceAt = Date()
     private var lastStallNudgeAt = Date.distantPast
@@ -468,7 +523,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         timer = t
     }
 
-    func seek(to seconds: Double) {
+    /// resumePlaying (build 46): scrub release passes the
+    /// pre-drag state explicitly. Playing before the drag ->
+    /// play is re-asserted after the seek is issued (and by
+    /// the tick watchdog if VLC lands paused, device log
+    /// 2026-12-23 07:19:01 seek state=playing then paused);
+    /// paused before -> stays paused. nil keeps current intent
+    /// (PiP seek etc.).
+    func seek(to seconds: Double, resumePlaying: Bool? = nil) {
         // Seeking to exactly 0 stalls VLC at time 0 (playing
         // state, clock never advances, subtitles held future;
         // user log 2026-12-22). Land at 0.5s instead.
@@ -483,9 +545,17 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         markExpectedSeek(to: seconds, grace: 10)
         seekArmedAt = Date()
         seekStage = 0
+        seekResumeLogged = false
+        if let resumePlaying {
+            userPlaying = resumePlaying
+            pendingPlaying = resumePlaying
+        }
         lastClockValue = -1
         lastClockAdvanceAt = Date()
         player.time = VLCTime(int: Int32(max(seconds, 0) * 1000))
+        // Re-assert AFTER issuing the seek: play() sent before
+        // it can be dropped by the seek landing paused.
+        if userPlaying { player.play() } else { player.pause() }
         // FFmpeg pipeline seeks independently (generation +
         // av_seek_frame on its own thread); it does not wait
         // for the picture to land.
@@ -544,6 +614,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         controller.stateChangeEventHandler = { [weak self] started in
             Task { @MainActor in
                 guard let self else { return }
+                // Build 46 defence in depth: a controller left
+                // over from an earlier switch-on session must
+                // never float the video while the switch is
+                // off (VLCKit's internal auto-from-inline).
+                if started, !Self.videoPiPEnabled {
+                    AppLog.write("player", "vlc pip auto-start blocked: videoPiPEnabled off, stopping")
+                    self.isPiPActive = false
+                    self.pipStartConfirmed = false
+                    self.pipController?.stopPictureInPicture()
+                    self.pipDrawable.attachPendingVideoView()
+                    return
+                }
                 self.isPiPActive = started
                 self.pipStartConfirmed = started
                 if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
@@ -563,14 +645,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip controller ready")
     }
 
-    /// Manual only (build 42 re-confirmed): this toggle
-    /// is the sole startPictureInPicture call site for
-    /// the VLC video PiP -- nothing starts it on
-    /// backgrounding, and the VLCPictureInPictureWindow
-    /// Controlling protocol exposes no auto-from-inline
-    /// switch to set (AVPlayer PiP sets
+    /// Manual start only from here -- but NOT the sole
+    /// start path: VLCKit internally enables automatic
+    /// start-from-inline on its own controller, and the
+    /// window-controlling protocol exposes no switch for
+    /// it (build 45 bug: switch off, still floated). The
+    /// switch-off case is therefore handled by never
+    /// giving libVLC a PiP drawable (plainDrawable) plus
+    /// the state-change auto-stop. AVPlayer PiP sets
     /// canStartPictureInPictureAutomaticallyFromInline
-    /// = false in PiPManager.attach).
+    /// = false in PiPManager.attach.
     @MainActor func togglePiP() {
         // Switch off = no video PiP at all, manual included
         // (Scott confirmed 2026-12-23); stopping stays allowed.
@@ -595,7 +679,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // collide (-1001 / flash-and-die).
         PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
             guard let self, let pipController = self.pipController,
-                  !self.isPiPActive else { return }
+                  !self.isPiPActive, Self.videoPiPEnabled else { return }
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             pipController.invalidatePlaybackState()
@@ -695,6 +779,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if vlcNow > target + 0.3, player.state == .playing {
                     AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
                     seekTarget = nil; seekStage = 0
+                } else if elapsed > 0.35, player.state == .paused {
+                    // Build 46: seek landed paused although the
+                    // user wants playback (scrub release). The
+                    // old watchdog waited 4s, which read as
+                    // "dragging pauses playback". Re-assert play
+                    // now; seekStage untouched so the 4s/8s
+                    // stall ladder still applies if it sticks.
+                    player.play()
+                    if !seekResumeLogged {
+                        seekResumeLogged = true
+                        AppLog.write("player", "vlc seek resume play target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
+                    }
                 } else if elapsed > 4, seekStage == 0 {
                     seekStage = 1
                     if !player.isPlaying { player.play() }
@@ -989,6 +1085,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 SMBStreaming.cancelLoaders()
                 AppLog.write("player", "smb thumbnails/loaders cancelled before play")
             }
+            // Drawable per 视频小窗 switch before the vout is
+            // (re)built for this media (build 46).
+            self.applyDrawableSelection()
             // Picture FIRST: VLC plays immediately; the FFmpeg
             // subtitle pipeline opens concurrently instead of
             // blocking first frame for up to 8s (build 17).
@@ -1199,20 +1298,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 }
 
-/// PiP-capable VLC drawable. libVLC adds its video view through
-/// addSubview: and reads bounds() (VLCDrawable); conforming to
-/// VLCPictureInPictureDrawable is what makes libVLC create its
-/// AVPictureInPictureController (VLCKit 4). This must NOT be a
-/// UIView subclass: UIView already has a `bounds` property, and
-/// Swift rejects a bounds() method alongside it (the v7.4 build
-/// failure). So the drawable is a plain NSObject wrapper holding
-/// the host view the video subview is added to. It is also the
-/// mediaController and forwards the PiP overlay's
-/// play/pause/seek to the engine, which keeps the muted
-/// AVPlayer subtitle source in sync.
-final class VLCPiPDrawable: NSObject, VLCDrawable,
-                            VLCPictureInPictureDrawable,
-                            VLCPictureInPictureMediaControlling {
+/// VLC drawable base. libVLC adds its video view through
+/// addSubview: and reads bounds() (VLCDrawable). This must NOT
+/// be a UIView subclass: UIView already has a `bounds`
+/// property, and Swift rejects a bounds() method alongside it
+/// (the v7.4 build failure). So the drawable is a plain
+/// NSObject wrapper holding the host view the video subview
+/// is added to.
+class VLCBaseDrawable: NSObject, VLCDrawable {
     weak var engine: VLCEngine?
     /// Host view currently on screen; libVLC's video view is
     /// added as its subview. Weak: SwiftUI owns the host.
@@ -1257,7 +1350,23 @@ final class VLCPiPDrawable: NSObject, VLCDrawable,
         }
         return hostView?.bounds ?? .zero
     }
+}
 
+/// Plain drawable for 视频小窗 switch OFF (build 46): no
+/// VLCPictureInPictureDrawable conformance, so libVLC never
+/// creates an AVPictureInPictureController and the video
+/// cannot float -- automatically or manually.
+final class VLCPlainDrawable: VLCBaseDrawable {}
+
+/// PiP-capable drawable for switch ON: conforming to
+/// VLCPictureInPictureDrawable is what makes libVLC create
+/// its AVPictureInPictureController (VLCKit 4). It is also
+/// the mediaController and forwards the PiP overlay's
+/// play/pause/seek to the engine, which keeps the muted
+/// AVPlayer subtitle source in sync.
+final class VLCPiPDrawable: VLCBaseDrawable,
+                            VLCPictureInPictureDrawable,
+                            VLCPictureInPictureMediaControlling {
     func mediaController() -> VLCPictureInPictureMediaControlling { self }
 
     func pictureInPictureReady() -> (((any VLCPictureInPictureWindowControlling)?) -> Void)! {

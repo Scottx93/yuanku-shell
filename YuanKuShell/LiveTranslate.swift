@@ -2220,8 +2220,20 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
     /// Attach to the on-screen player view (called when it appears).
     func attach(view: PlayerUIView) {
-        if playerView === view, controller != nil { return }
         playerView = view
+        // Build 46: switch off = no controller at all, so
+        // neither automatic-from-inline nor manual start is
+        // possible; a window already floating is stopped.
+        guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
+            controller?.canStartPictureInPictureAutomaticallyFromInline = false
+            if controller?.isPictureInPictureActive == true || startRequested {
+                startRequested = false
+                controller?.stopPictureInPicture()
+                AppLog.write("player", "pip stopped: videoPiPEnabled off")
+            }
+            controller = nil
+            return
+        }
         guard isSupported, let layer = view.layer as? AVPlayerLayer else { return }
         if controller?.playerLayer !== layer {
             controller = AVPictureInPictureController(playerLayer: layer)
@@ -2252,7 +2264,8 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             // video PiP starts -- never two PiPs, never -1001.
             PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
                 guard let self, let controller = self.controller,
-                      !controller.isPictureInPictureActive, !self.startRequested
+                      !controller.isPictureInPictureActive, !self.startRequested,
+                      UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
                 else { return }
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                 try? AVAudioSession.sharedInstance().setActive(true)
@@ -2276,13 +2289,21 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         AppLog.write("player", "pip toggle active=\(controller.isPictureInPictureActive)")
     }
     func stopIfActive() {
-        if controller?.isPictureInPictureActive == true {
+        if controller?.isPictureInPictureActive == true || startRequested {
+            startRequested = false
             controller?.stopPictureInPicture()
         }
     }
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            // Build 46 defence in depth (see VLC state guard).
+            guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
+                AppLog.write("player", "pip auto-start blocked: videoPiPEnabled off, stopping")
+                self.isActive = false; self.startRequested = false
+                pictureInPictureController.stopPictureInPicture()
+                return
+            }
             self.isActive = true
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip will start")
@@ -2539,7 +2560,15 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // startPictureInPicture before isPictureInPicturePossible
         // turns true is dropped by the system. Wait for possible
         // (KVO) and also retry from the frame timer for ~10s.
-        pendingStart = true; startRequested = false; startAttempts = 0
+        // Build 46: prepare-only must NEVER arm a start.
+        // Build 45 set pendingStart here unconditionally,
+        // so the KVO-initial callback / frame timer called
+        // tryStart() and the task PiP popped in the
+        // FOREGROUND the moment generation started
+        // (Scott 2026-12-23). Only an explicit start
+        // (manual tap, or resign-active fast path) arms it.
+        pendingStart = autoStart; startRequested = false; startAttempts = 0
+        prepared = !autoStart
         possibleObservation?.invalidate()
         possibleObservation = controller?.observe(\.isPictureInPicturePossible,
                                                   options: [.initial, .new]) { [weak self] _, _ in
@@ -2574,7 +2603,9 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         if isActive { enqueueFrame() }
     }
     private func tryStart() {
-        guard pendingStart, !startRequested, let controller,
+        // Defence in depth: a merely prepared controller
+        // (foreground pre-create) must never float.
+        guard !prepared, pendingStart, !startRequested, let controller,
               !controller.isPictureInPictureActive else { return }
         guard controller.isPictureInPicturePossible else {
             startAttempts += 1
@@ -6905,7 +6936,10 @@ struct LivePlayerView: View {
         seekBaselineAt = nil
         vlcEngine.alignmentSuspended = true
         scrubValue = current
-        wasPlayingBeforeScrub = useVLC ? isPlaying : (player?.rate ?? 0) > 0
+        // Build 46: capture user intent, not transient state --
+        // isPlaying mirrors VLC's state and reads false during
+        // a buffering pause, which made release stay paused.
+        wasPlayingBeforeScrub = useVLC ? vlcEngine.userWantsPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
         player?.pause()
         if useVLC {
@@ -7007,7 +7041,7 @@ struct LivePlayerView: View {
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the
             // picture clock actually advances from the target.
-            vlcEngine.seek(to: scrubValue)
+            vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
             // Restart recognition at the new position: pre-seek PCM
             // in the box is cleared by applyTranslation's stop().
             if pregenCues.isEmpty,
