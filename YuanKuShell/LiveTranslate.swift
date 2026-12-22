@@ -2400,6 +2400,15 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var timeoutRetries = 0
     private var failRetries = 0
     private var failRetryWork: DispatchWorkItem?
+    /// Build 47: whether the current/last start was the
+    /// automatic background keep-alive (vs manual tap).
+    /// An auto start's failure retry must never fire
+    /// after the user has returned to the foreground:
+    /// log 2026-12-23 07:38:37 resign start failed
+    /// -1001, the 0.8s retry landed after foreground
+    /// return (appState=0) and popped the task PiP in
+    /// the foreground; Scott had to close it manually.
+    private var startIsAuto = false
     private weak var lastWindow: UIWindow?
     /// Build 40: report auto-start failure / user closing the
     /// window back to PregenManager so the task page can hint
@@ -2418,6 +2427,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     func prepare(percent: Int, title: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
               !isStartingOrActive else { return }
+        startIsAuto = false
         if isPrepared {
             self.percent = percent
             if !title.isEmpty { self.title = title }
@@ -2426,8 +2436,9 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         }
         build(percent: percent, title: title, in: window, autoStart: false)
     }
-    func start(percent: Int, title: String = "", in window: UIWindow?) {
+    func start(percent: Int, title: String = "", in window: UIWindow?, auto: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        startIsAuto = auto
         self.percent = percent
         if !title.isEmpty { self.title = title }
         // Build 45 fast path: prepared controller starts
@@ -2639,6 +2650,16 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                       !self.willStartReceived, !self.isActive else { return }
                 AppLog.write("pregen", "pregen pip start timeout: no willStart in 4s \(self.stateDescription) layerStatus=\(self.layer?.status.rawValue ?? -1) layerError=\(String(describing: self.layer?.error))")
                 let pct = self.percent, ttl = self.title, win = self.lastWindow
+                let wasAuto = self.startIsAuto
+                // Build 47: auto retry after foreground
+                // return would pop in the foreground.
+                if wasAuto && UIApplication.shared.applicationState == .active {
+                    AppLog.write("pregen", "pregen pip auto-retry cancelled: back in foreground, not popping task pip")
+                    self.teardown()
+                    self.timeoutRetries = 0; self.failRetries = 0
+                    self.prepare(percent: pct, title: ttl, in: win)
+                    return
+                }
                 // Audit build 40: retries must not bypass
                 // manual video PiP priority (user may have
                 // floated the video during the backoff);
@@ -2649,7 +2670,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 if canRetry {
                     self.timeoutRetries += 1
                     AppLog.write("pregen", "pregen pip auto-retry after timeout (\(self.timeoutRetries)/3)")
-                    self.start(percent: pct, title: ttl, in: win)
+                    self.start(percent: pct, title: ttl, in: win, auto: wasAuto)
                 } else if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
                     AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
                 } else {
@@ -2691,6 +2712,16 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         timeoutRetries = 0
         failRetries = 0
         teardown()
+    }
+    /// Build 47: foreground return cancels a pending
+    /// AUTOMATIC failure retry (manual retries stay).
+    /// The retry work itself re-checks appState too,
+    /// in case it was scheduled after this call.
+    func cancelAutoRetryOnForegroundReturn() {
+        guard startIsAuto, failRetryWork != nil else { return }
+        failRetryWork?.cancel(); failRetryWork = nil
+        failRetries = 0
+        AppLog.write("pregen", "pregen pip auto-retry cancelled on foreground return")
     }
     /// Manual video PiP takeover: stop the generation PiP and
     /// run `startVideo` once the system has had a beat to
@@ -2776,6 +2807,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // times with backoff while still foreground;
             // only then report failure for the task-page hint.
             let pct = self.percent, ttl = self.title, win = self.lastWindow
+            let wasAuto = self.startIsAuto
             let canRetry = self.failRetries < 3 && win != nil
                 && UIApplication.shared.applicationState != .background
                 && !PiPManager.shared.isStartingOrActive && !VLCEngine.anyPiPActive
@@ -2787,12 +2819,25 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 AppLog.write("pregen", "pregen pip auto-retry after failure (\(self.failRetries)/3) delaySec=\(delay)")
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
+                    // Build 47: an automatic keep-alive
+                    // retry must not pop the window in
+                    // the foreground (log 2026-12-23
+                    // 07:38:38 start from prepared at
+                    // appState=0 after resign failure).
+                    // Cancel and re-prepare instead, so
+                    // the next resign starts prepared.
+                    if wasAuto && UIApplication.shared.applicationState == .active {
+                        AppLog.write("pregen", "pregen pip auto-retry cancelled: back in foreground, not popping task pip")
+                        self.failRetries = 0
+                        self.prepare(percent: pct, title: ttl, in: win)
+                        return
+                    }
                     guard !PiPManager.shared.isStartingOrActive,
                           !VLCEngine.anyPiPActive else {
                         AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
                         return
                     }
-                    self.start(percent: pct, title: ttl, in: win)
+                    self.start(percent: pct, title: ttl, in: win, auto: wasAuto)
                 }
                 self.failRetryWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -4533,6 +4578,9 @@ final class PregenManager: ObservableObject {
         // alarm -- the auto-opened window closes below
         // on foreground return.
         pipLeaveConfirmed = false
+        // Build 47: a pending automatic failure retry
+        // must not fire now that we are foreground.
+        PregenPiPManager.shared.cancelAutoRetryOnForegroundReturn()
         // Build 43: an AUTOMATICALLY opened task PiP
         // closes on return to the foreground (its
         // keep-alive job is done while the app is up; the
@@ -4545,7 +4593,12 @@ final class PregenManager: ObservableObject {
             PregenPiPManager.shared.stop()
             pipNotice = ""
             AppLog.write("pregen", "pregen pip auto-close on foreground return (auto-opened; manual windows stay)")
-            return
+            // Build 47: fall through to re-prepare.
+            // stop()/failure teardown destroys the
+            // prepared controller; without re-preparing
+            // here the next resign logged prepared=false
+            // (2026-12-23 07:38:37) and had to build
+            // fresh at resign time.
         }
         pipOpenedAutomatically = false
         reconcileAutoPiP(reason: "scene-active")
@@ -4656,7 +4709,7 @@ final class PregenManager: ObservableObject {
         // except a manual tap claims it.)
         pipOpenedAutomatically = auto
         PregenPiPManager.shared.start(
-            percent: Int(progress * 100), title: title, in: window)
+            percent: Int(progress * 100), title: title, in: window, auto: auto)
         AppLog.write("pregen", "pregen pip enter auto=\(auto) (keep-alive, playback untouched)")
     }
 }
