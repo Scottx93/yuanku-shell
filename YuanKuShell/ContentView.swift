@@ -318,24 +318,17 @@ struct SettingsTabView: View {
     @State private var backupName: String = ""
     @State private var backupDownloadURL: URL?
     @State private var showLicenses = false
-    @State private var ed2kInfo: String = ""
-    @State private var ed2kExportURL: URL?
     // Backup progress bars (v6.7): nil = hidden
     @State private var backupProgress: Double? = nil
     @State private var rescanMsg: String = ""
     @State private var rescanning: Bool = false
     @State private var backupStage: String = ""
     @State private var backupStageBase: String = ""
-    @State private var ed2kProgress: Double? = nil
-    @State private var ed2kStage: String = ""
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
-    @AppStorage("videoProtectionEnabled") private var videoProtectionEnabled: Bool = true
     @State private var busy = false
     @State private var forceRefreshInFlight = false
     @State private var forceRefreshPending = false
-    @State private var ed2kPolling = false
-    @State private var ed2kBackupInFlight = false
     // User management (server /api/users; admin-only, enforced server-side)
     @State private var meName: String = ""
     @State private var meRole: String = ""   // "admin" / "user" / "" unknown (offline)
@@ -791,38 +784,7 @@ struct SettingsTabView: View {
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                         }
-                        Divider()
-                        Toggle("视频保护（ed2k）", isOn: $videoProtectionEnabled)
-                        if videoProtectionEnabled {
-                            if !ed2kInfo.isEmpty {
-                                Text(ed2kInfo).font(.footnote).foregroundColor(.secondary)
-                            }
-                            // Separate standalone ed2k backup button (v6.7)
-                            Button { Task { await backupEd2k() } } label: {
-                                Label("备份 ed2k 链接", systemImage: "link")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.yellow)
-                            .foregroundColor(.black)
-                            if let ed2kProgress {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ProgressView(value: ed2kProgress, total: 1.0)
-                                        .tint(.yellow)
-                                    Text("\(ed2kStage) \(Int(ed2kProgress * 100))%")
-                                        .font(.footnote).foregroundColor(.secondary)
-                                }
-                            }
-                            HStack {
-                                Button("查看已保存") { Task { await ed2kStatus() } }
-                                Spacer()
-                                Button("全部生成") { Task { await ed2kScan() } }
-                                if let ed2kExportURL {
-                                    ShareLink(item: ed2kExportURL) { Text("分享 ed2k 备份") }
-                                }
-                            }
-                        }
-                        Text("完整备份在电脑服务端生成，含图片、评价、标签和视频保护 ed2k 链接（ed2k.json），一并备份。视频保护在服务端计算保存，App 端不计算；开启后播放器 … 菜单可保存当前视频。")
+                        Text("完整备份在服务端生成，含图片、评价、标签和封面，一并备份。")
                             .font(.footnote).foregroundColor(.secondary)
                     } }
 
@@ -1147,9 +1109,8 @@ struct SettingsTabView: View {
     }
 
     /// Pull-to-refresh (v7.1): re-reads server state
-    /// with cache bypass — account, sources, latest backup, ed2k
-    /// count/scan progress (resuming the progress poll if a scan
-    /// is running server-side) and local cache usage. Overlapping
+    /// with cache bypass — account, sources, latest backup
+    /// and local cache usage. Overlapping
     /// triggers coalesce into at most one extra run.
     private func forceRefresh() async {
         if forceRefreshInFlight { forceRefreshPending = true; return }
@@ -1161,7 +1122,6 @@ struct SettingsTabView: View {
             preCache.refreshUsage()
             AppLog.write("settings", "pull refresh")
             await load()
-            await ed2kStatus(updateStatus: false)
         } while forceRefreshPending
     }
 
@@ -1530,7 +1490,7 @@ struct SettingsTabView: View {
 
     /// 备份到本地 (v6.8): native URLSession with hard timeouts instead
     /// of the WKWebView JS fetch (no timeout -> infinite 90% when the
-    /// network switched / server busy with ed2k scan). Pre-checks the
+    /// network switched / server busy). Pre-checks the
     /// server, POSTs with 45s timeout, and if the response is lost
     /// polls /api/backup/latest for a new backup name before failing.
     /// Progress always clears: success, failure or timeout.
@@ -1595,286 +1555,7 @@ struct SettingsTabView: View {
                 await succeed(latest)
                 return
             }
-            await fail("备份失败：服务端超时无响应（可能在忙 ed2k 生成，或网络已切换），进度已停止，可重试")
-        }
-    }
-
-    /// Studio bucket for an ed2k item, mirroring the web studio tab
-    /// (index.html videoStudioOf/autoStudioNameOfVideo) so the split
-    /// matches what user sees there. rel is
-    /// video/<亚洲|欧美>/<厂牌文件夹>/<file> — v6.7 took component[1]
-    /// (the region) as the studio, so 131 Asian links showed as
-    /// "1 个厂牌" (v6.9 fix). Generic folders （新建文件夹/其他/Other)
-    /// and actor-name folders are NOT studios: filename
-    /// prefix / code fallback, else unclassified, split into
-    /// 亚洲未分类厂牌 / 欧美未分类厂牌 exactly like the web.
-    static func ed2kStudioBucket(rel: String, override: [String: Any]?) -> String {
-        let parts = rel.split(separator: "/").map(String.init)
-        var region = ""
-        var folder = ""
-        if let idx = parts.firstIndex(where: { $0 == "亚洲" || $0 == "欧美" }) {
-            region = parts[idx] == "亚洲" ? "asia" : "west"
-            if idx + 1 < parts.count - 1 { folder = parts[idx + 1] }
-        }
-        func unclassified(_ r: String) -> String {
-            r == "asia" ? "亚洲未分类厂牌" : r == "west" ? "欧美未分类厂牌" : "未分类厂牌"
-        }
-        if let override {
-            let name = (override["name"] as? String) ?? ""
-            let oRegion = (override["region"] as? String) ?? ""
-            if !name.isEmpty { return name }
-            return unclassified(oRegion == "asia" || oRegion == "west" ? oRegion : region)
-        }
-        let alias: [String: String] = [
-            "KristenBjorn": "Kristen Bjorn", "Men at play": "MenAtPlay",
-            "MENatPLAY": "MenAtPlay", "Peter Fever": "PeterFever",
-            "PeterFever": "PeterFever", "FC": "FC2", "FC2": "FC2",
-            "东京生活": "东京生活", "東京生活": "东京生活",
-            "Raw Fuck Club": "Raw Fuck Club", "RawFuckClub": "Raw Fuck Club",
-            "Cutler's Den": "Cutler's Den", "Hot Older Male": "Hot Older Male",
-            "Raging Stallion": "Raging Stallion",
-            "Lucas Entertainment": "Lucas Entertainment", "TitanMen": "TitanMen",
-            "TimTales": "TimTales", "JapanBoyz": "JapanBoyz",
-            "Randy Blue": "Randy Blue", "Bound Gods": "Bound Gods",
-            "Falcon": "Falcon Studios", "Kink Men": "Kink Men",
-            "OnlyFans": "OnlyFans", "DANJI": "DANJI", "HUNK": "HUNK",
-            "Vfactory": "Vfactory", "G@MES": "G@MES", "BUMP": "BUMP",
-            "BRAVO": "BRAVO", "blc": "blc", "MEN": "MEN", "Butch": "Butch",
-            "TheGuySite": "TheGuySite", "FuckerMate": "FuckerMate",
-            "JFree": "JFree", "MenOver30": "MenOver30", "Fist": "Fist",
-            "淫行": "淫行",
-        ]
-        var filename = parts.last ?? ""
-        for prefix in ["4K ", "修 ", "损 "] where filename.hasPrefix(prefix) {
-            filename = String(filename.dropFirst(prefix.count))
-        }
-        if ["悠斗", "KAKA", "ZEN"].contains(folder) {
-            let upper = filename.uppercased()
-            let code = upper.hasPrefix("GV-") ? String(upper.dropFirst(3)) : upper
-            for p in ["OND", "XIK"] where code.hasPrefix(p) {
-                let rest = code.dropFirst(p.count)
-                if let first = rest.first, first.isNumber { return "G@MES" }
-            }
-            return unclassified(region)
-        }
-        if ["新建文件夹 (5)", "新建文件夹", "其他", "Other", "other", ""].contains(folder) {
-            for key in alias.keys.sorted(by: { $0.count > $1.count })
-            where filename.lowercased().hasPrefix(key.lowercased()) {
-                return alias[key] ?? key
-            }
-            return unclassified(region)
-        }
-        return alias[folder] ?? folder
-    }
-
-    /// Standalone ed2k backup (v6.7): fetch saved links from server
-    /// (App does no hashing), write yuanku-ed2k.txt, offer share.
-    private func backupEd2k() async {
-        ed2kBackupInFlight = true
-        defer { ed2kBackupInFlight = false }
-        ed2kStage = "从服务端读取 ed2k…"
-        ed2kProgress = 0.1
-        let js = """
-        const r = await fetch('/api/ed2k', {cache: 'no-store'});
-        const d = await r.json().catch(() => null);
-        if (!r.ok || !d || !d.ok) {
-          return JSON.stringify({_status: r.status, data: d});
-        }
-        const ur = await fetch('/api/userdata', {cache: 'no-store'});
-        const u = await ur.json().catch(() => null);
-        const ud = (u && u.userdata) || {};
-        return JSON.stringify({_status: 200, data: {ok: true},
-          items: d.items || {}, scan: d.scan || {},
-          overrides: ud.videoStudioOverrides || {}});
-        """
-        let out = await run("备份 ed2k 链接", js)
-        let root = (try? JSONSerialization.jsonObject(
-            with: (out ?? "").data(using: .utf8) ?? Data())) as? [String: Any]
-        guard let root, Self.apiErrorText(root) == nil else {
-            ed2kProgress = nil
-            status = "备份 ed2k 失败：" + (Self.apiErrorText(root) ?? "服务端无响应")
-            return
-        }
-        ed2kProgress = 0.6
-        ed2kStage = "按厂牌拆分写入…"
-        let items = (root["items"] as? [String: Any]) ?? [:]
-        let overrides = (root["overrides"] as? [String: Any]) ?? [:]
-        // Split by studio with the web studio-tab rules (v6.9):
-        // rel video/<地区>/<厂牌文件夹>/<file>, alias/generic/actor-folder
-        // handling, unclassified split 亚洲/欧美 and sorted last.
-        var byStudio: [String: [String]] = [:]
-        for (rel, value) in items {
-            guard let link = (value as? [String: Any])?["link"] as? String else { continue }
-            let studio = Self.ed2kStudioBucket(
-                rel: rel, override: overrides[rel] as? [String: Any])
-            byStudio[studio, default: []].append(link)
-        }
-        let studios = byStudio.keys.sorted {
-            let aUn = $0.contains("未分类厂牌"), bUn = $1.contains("未分类厂牌")
-            if aUn != bUn { return bUn }
-            return $0.localizedCompare($1) == .orderedAscending
-        }
-        let totalLines = byStudio.values.reduce(0) { $0 + $1.count }
-        // Folder with one txt per studio + grouped 全部.txt
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yuanku-ed2k-by-studio", isDirectory: true)
-        do {
-            try? FileManager.default.removeItem(at: dir)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            var grouped: [String] = []
-            for (idx, studio) in studios.enumerated() {
-                let links = (byStudio[studio] ?? []).sorted()
-                let safe = studio.replacingOccurrences(of: "/", with: "-")
-                    .replacingOccurrences(of: ":", with: "-")
-                try links.joined(separator: "\n").write(
-                    to: dir.appendingPathComponent("\(safe).txt"), atomically: true, encoding: .utf8)
-                grouped.append("# \(studio) (\(links.count))")
-                grouped.append(contentsOf: links)
-                grouped.append("")
-                ed2kProgress = 0.6 + 0.35 * Double(idx + 1) / Double(max(studios.count, 1))
-                ed2kStage = "按厂牌拆分写入… \(studio) \(idx + 1)/\(studios.count)"
-            }
-            try grouped.joined(separator: "\n").write(
-                to: dir.appendingPathComponent("全部.txt"), atomically: true, encoding: .utf8)
-            // Also keep single grouped file for simple sharing
-            let single = FileManager.default.temporaryDirectory.appendingPathComponent("yuanku-ed2k.txt")
-            try grouped.joined(separator: "\n").write(to: single, atomically: true, encoding: .utf8)
-            ed2kExportURL = dir
-            ed2kInfo = "已保存 \(items.count) 条 ed2k 链接 · \(studios.count) 个厂牌组"
-            ed2kProgress = 1.0
-            ed2kStage = "ed2k 备份完成（\(totalLines) 条 · \(studios.count) 个厂牌组），点「分享 ed2k 备份」保存"
-            status = ed2kStage
-            AppLog.write("backup", "ed2k backup lines=\(totalLines) studios=\(studios.count)")
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            ed2kProgress = nil
-        } catch {
-            ed2kProgress = nil
-            status = "备份 ed2k 失败：" + error.localizedDescription
-        }
-    }
-
-    static func backupFileName(_ value: Any?) -> String? {
-        guard let dict = value as? [String: Any] else { return nil }
-        let latest = (dict["latest"] as? [String: Any]) ?? dict
-        return latest["name"] as? String
-    }
-
-    private func ed2kStatus(updateStatus: Bool = true) async {
-        // try/catch inside JS (v1.0.6): when the web page is not
-        // on the server origin yet (blank/login/maintenance) the
-        // relative fetch throws, callAsyncJavaScript surfaces it
-        // as 发生 JavaScript 异常 and the background refresh
-        // painted that over the Settings header. Return an
-        // envelope instead; background checks stay silent.
-        let js = """
-        try {
-          const r = await fetch('/api/ed2k', {cache: 'no-store'});
-          const d = await r.json().catch(() => null);
-          if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
-          return JSON.stringify(Object.assign({_status: 200}, d));
-        } catch (e) {
-          return JSON.stringify({_status: 0, data: null});
-        }
-        """
-        guard let out = await run("视频保护器", js, quiet: !updateStatus),
-              let data = out.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-        if let err = Self.apiErrorText(root) {
-            if updateStatus { status = "视频保护器：" + err }
-            return
-        }
-        let running = applyEd2kState(root)
-        if updateStatus { status = ed2kInfo }
-        // Scan running server-side but no poller (app reopened /
-        // switched back): resume the real progress bar (v7.1).
-        if running && !ed2kPolling && !ed2kBackupInFlight {
-            Task { await pollEd2kProgress() }
-        }
-    }
-
-    /// Apply one /api/ed2k payload to the card; returns scan running.
-    @discardableResult
-    private func applyEd2kState(_ root: [String: Any]) -> Bool {
-        let items = (root["items"] as? [String: Any]) ?? [:]
-        let scan = (root["scan"] as? [String: Any]) ?? [:]
-        let running = (scan["running"] as? Bool) ?? false
-        let done = (scan["done"] as? NSNumber)?.intValue ?? 0
-        let total = (scan["total"] as? NSNumber)?.intValue ?? 0
-        ed2kInfo = "已保存 \(items.count) 条 ed2k 链接" + (running ? " · 全部生成中 \(done)/\(total)" : "")
-        if !ed2kBackupInFlight {
-            if running {
-                if total > 0 {
-                    ed2kProgress = min(1.0, Double(done) / Double(total))
-                    ed2kStage = "服务端生成 ed2k 中 \(done)/\(total) · 已保存 \(items.count) 条"
-                }
-            } else if ed2kProgress != nil && !ed2kPolling {
-                // Finished while away: don't leave a stale bar.
-                ed2kProgress = nil
-            }
-        }
-        if !items.isEmpty {
-            let lines = items.values.compactMap { ($0 as? [String: Any])?["link"] as? String }.sorted()
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("yuanku-ed2k.txt")
-            try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
-            if ed2kExportURL == nil { ed2kExportURL = url }
-        }
-        return running
-    }
-
-    private func ed2kScan() async {
-        let js = """
-        const p = await fetch('/api/ed2k/scan', {method:'POST', cache: 'no-store'});
-        const d = await p.json().catch(() => null);
-        return JSON.stringify({_status: p.status, data: d});
-        """
-        let out = await run("视频保护器全部生成", js)
-        let root = (try? JSONSerialization.jsonObject(
-            with: (out ?? "").data(using: .utf8) ?? Data())) as? [String: Any]
-        if let err = Self.apiErrorText(root) {
-            ed2kInfo = "全部生成未开始：" + err
-            status = ed2kInfo
-            return
-        }
-        ed2kInfo = "已开始在服务端后台全部生成（大文件逐个计算哈希）"
-        status = ed2kInfo
-        ed2kStage = "服务端生成 ed2k 中…"
-        ed2kProgress = 0
-        await pollEd2kProgress()
-    }
-
-    /// Real progress bar: poll server scan done/total every 2s
-    /// (v6.7). Single poller only; force refresh resumes it when
-    /// a scan is already running (v7.1).
-    private func pollEd2kProgress() async {
-        guard !ed2kPolling else { return }
-        ed2kPolling = true
-        defer { ed2kPolling = false }
-        for _ in 0..<1800 {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            let poll = """
-            try {
-              const r = await fetch('/api/ed2k', {cache: 'no-store'});
-              const d = await r.json().catch(() => null);
-              if (!r.ok || !d || !d.ok) return JSON.stringify({_status: r.status, data: d});
-              return JSON.stringify(Object.assign({_status: 200}, d));
-            } catch (e) { return JSON.stringify({_status: 0, data: null}); }
-            """
-            guard let out = await run("视频保护器", poll, quiet: true),
-                  let data = out.data(using: .utf8),
-                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  Self.apiErrorText(root) == nil else {
-                ed2kProgress = nil
-                break
-            }
-            let running = applyEd2kState(root)
-            if !running {
-                let items = (root["items"] as? [String: Any]) ?? [:]
-                ed2kProgress = 1.0
-                ed2kStage = "ed2k 全部生成完成（\(items.count) 条）"
-                status = ed2kStage
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                ed2kProgress = nil
-                break
-            }
+            await fail("备份失败：服务端超时无响应（可能在忙，或网络已切换），进度已停止，可重试")
         }
     }
 

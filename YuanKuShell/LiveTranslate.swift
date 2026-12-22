@@ -3315,7 +3315,6 @@ struct LivePlayerView: View {
 
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
-    @AppStorage("videoProtectionEnabled") private var videoProtectionEnabled: Bool = true
     /// Formats AVPlayer cannot open at all (no tracks, tap attach
     /// fails, clock never advances): VLC must play these alone,
     /// whatever engine the user picked, or they simply don't play
@@ -3705,12 +3704,6 @@ struct LivePlayerView: View {
                             || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
                             Button("删除本视频字幕", role: .destructive) {
                                 showDeleteSubtitleConfirm = true
-                            }
-                        }
-                        if item.rel != nil && videoProtectionEnabled {
-                            Button("保存 ed2k 链接（视频保护）") {
-                                showMoreMenu = false
-                                saveEd2k()
                             }
                         }
                         Button("报告问题") {
@@ -5345,27 +5338,6 @@ struct LivePlayerView: View {
             }
         }
     }
-    private func saveEd2k() {
-        guard let rel = item.rel, let bridge else { return }
-        Task {
-            let js = """
-            const p = await fetch('/api/ed2k', {method:'POST', cache: 'no-store',
-              headers:{'Content-Type':'application/json'},
-              body: JSON.stringify({rel: rel})});
-            const d = await p.json().catch(() => null);
-            if (!p.ok || !d || !d.ok) return JSON.stringify({_status: p.status, data: d});
-            return JSON.stringify(d);
-            """
-            if let out = try? await bridge.eval(js, arguments: ["rel": rel]),
-               let data = out.data(using: .utf8),
-               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let link = (root["item"] as? [String: Any])?["link"] as? String {
-                UIPasteboard.general.string = link
-                AppLog.write("ed2k", "saved rel=\(rel)")
-            }
-        }
-    }
-
     private func setRating(_ star: Int) {
         // Tap the same star again to clear, matching the web page.
         let value = (rating == star) ? 0 : star
