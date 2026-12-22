@@ -232,6 +232,32 @@ enum SMBClient {
         }
     }
 
+    /// Rename/move within the share (build 29 supplement).
+    static func rename(config: SMBServerConfig, password: String,
+                       share: String, fromPath: String, toPath: String) async throws {
+        try await withTimeout(25) {
+            let mgr = try manager(config: config, password: password)
+            try await mgr.connectShare(name: share)
+            try await mgr.moveItem(atPath: normalized(fromPath),
+                                   toPath: normalized(toPath))
+            try? await mgr.disconnectShare()
+        }
+        AppLog.write("smb", "rename share=\(share) from=\(fromPath) to=\(toPath)")
+    }
+
+    /// Delete a file or folder (build 29 supplement; UI confirms
+    /// before calling — deletion is permanent on the server).
+    static func delete(config: SMBServerConfig, password: String,
+                       share: String, path: String) async throws {
+        try await withTimeout(25) {
+            let mgr = try manager(config: config, password: password)
+            try await mgr.connectShare(name: share)
+            try await mgr.removeItem(atPath: normalized(path))
+            try? await mgr.disconnectShare()
+        }
+        AppLog.write("smb", "delete share=\(share) path=\(path)")
+    }
+
     static func test(config: SMBServerConfig, password: String) async throws -> String {
         if config.share.trimmingCharacters(in: .whitespaces).isEmpty {
             let shares = try await listShares(config: config, password: password)
@@ -912,6 +938,10 @@ struct SMBBrowseView: View {
     @State private var playlist: [PlaylistItem] = []
     @State private var playItem: PlaylistItem?
     @State private var searchText = ""
+    @State private var renameEntry: SMBEntry?
+    @State private var renameText = ""
+    @State private var deleteEntry: SMBEntry?
+    @State private var opError = ""
     @AppStorage("smbFolderSort") private var sortRaw = SMBFolderSort.name.rawValue
     @AppStorage("smbFolderDescending") private var descending = false
 
@@ -1009,6 +1039,7 @@ struct SMBBrowseView: View {
                                 }
                             }
                         }
+                        .contextMenu { fileMenu(entry) }
                     } else if entry.isVideo {
                         Button { play(entry) } label: {
                             HStack(spacing: 12) {
@@ -1024,6 +1055,7 @@ struct SMBBrowseView: View {
                                 }
                             }
                         }
+                        .contextMenu { fileMenu(entry) }
                     } else {
                         HStack(spacing: 12) {
                             Image(systemName: "doc").foregroundColor(.secondary)
@@ -1034,9 +1066,43 @@ struct SMBBrowseView: View {
                                     .font(.caption).foregroundColor(.secondary)
                             }
                         }
+                        .contextMenu { fileMenu(entry) }
                     }
                 }
             }
+        }
+        .alert("重命名", isPresented: Binding(
+            get: { renameEntry != nil },
+            set: { if !$0 { renameEntry = nil } })) {
+            TextField("新名称", text: $renameText)
+            Button("取消", role: .cancel) { renameEntry = nil }
+            Button("确定") {
+                if let entry = renameEntry { performRename(entry) }
+                renameEntry = nil
+            }
+        } message: {
+            Text(renameEntry?.name ?? "")
+        }
+        .confirmationDialog(
+            "删除「\(deleteEntry?.name ?? "")」？",
+            isPresented: Binding(
+                get: { deleteEntry != nil },
+                set: { if !$0 { deleteEntry = nil } }),
+            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let entry = deleteEntry { performDelete(entry) }
+                deleteEntry = nil
+            }
+            Button("取消", role: .cancel) { deleteEntry = nil }
+        } message: {
+            Text("将从 SMB 服务器永久删除，无法恢复。")
+        }
+        .alert("操作失败", isPresented: Binding(
+            get: { !opError.isEmpty },
+            set: { if !$0 { opError = "" } })) {
+            Button("好", role: .cancel) { opError = "" }
+        } message: {
+            Text(opError)
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
@@ -1082,6 +1148,57 @@ struct SMBBrowseView: View {
         .task { await load() }
         .fullScreenCover(item: $playItem) { item in
             LivePlayerView(url: item.url, playlist: playlist, bridge: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func fileMenu(_ entry: SMBEntry) -> some View {
+        Button {
+            renameText = entry.name
+            renameEntry = entry
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+        Button(role: .destructive) {
+            deleteEntry = entry
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
+    }
+
+    private func performRename(_ entry: SMBEntry) {
+        guard let share else { return }
+        let newName = renameText.trimmingCharacters(in: .whitespaces)
+        guard !newName.isEmpty, newName != entry.name,
+              !newName.contains("/") else { return }
+        Task {
+            do {
+                try await SMBClient.rename(
+                    config: config,
+                    password: SMBKeychain.password(for: config.id),
+                    share: share,
+                    fromPath: SMBClient.join(path, entry.name),
+                    toPath: SMBClient.join(path, newName))
+                await load()
+            } catch {
+                opError = SMBClient.friendlyError(error)
+            }
+        }
+    }
+
+    private func performDelete(_ entry: SMBEntry) {
+        guard let share else { return }
+        Task {
+            do {
+                try await SMBClient.delete(
+                    config: config,
+                    password: SMBKeychain.password(for: config.id),
+                    share: share,
+                    path: SMBClient.join(path, entry.name))
+                await load()
+            } catch {
+                opError = SMBClient.friendlyError(error)
+            }
         }
     }
 

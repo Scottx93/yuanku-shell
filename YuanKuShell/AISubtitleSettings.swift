@@ -80,7 +80,7 @@ struct AIModelStatus: Equatable {
         let target = target ?? UserDefaults.standard.string(forKey: "aiSubtitleTarget") ?? "zh-Hans"
         let localeId = Self.localeId(for: langId)
         var speech: AIModelComponent
-        if AISubtitleEngine.current == .whisper {
+        if AISubtitleEngine.current != .apple {
             // WhisperKit model auto-downloads on first use.
             speech = .installed
         } else if #available(iOS 26, *), SpeechTranscriber.isAvailable {
@@ -254,12 +254,15 @@ struct AISubtitleSettingsView: View {
                         Divider().padding(.vertical, 6)
                         Text("实时字幕引擎").font(.body.weight(.semibold))
                         Picker("实时字幕引擎", selection: $engine) {
-                            Text("Apple 流式").tag("apple")
-                            Text("Whisper 流式").tag("whisper")
+                            Text("Apple").tag("apple")
+                            Text("Whisper").tag("whisper")
+                            Text("混合").tag("hybrid")
                         }
                         .pickerStyle(.segmented)
                         Text(engine == "whisper"
                              ? "WhisperKit 流式（CoreML 神经引擎）：使用下面所选模型（Base/Small/Medium），首次自动下载；拖动后从拖动点重新开始识别。更准但延迟和耗电更高。"
+                             : engine == "hybrid"
+                             ? "Apple + Whisper 混合：Apple 先出字幕，Whisper（神经引擎，所选模型）随后修正替换；拖动后两者都从拖动点重新开始。"
                              : "苹果端侧流式识别，边播边出字幕；模型由系统管理。")
                             .font(.footnote).foregroundColor(.secondary)
                         Text("已有本机预生成字幕时优先显示它。")

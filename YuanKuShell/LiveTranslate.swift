@@ -732,11 +732,56 @@ final class LiveTranslateController: ObservableObject {
             beginWhisper(player: player)
             return
         }
+        if AISubtitleEngine.current == .hybrid {
+            beginHybridWhisper(player: player)
+            // fall through: Apple pipeline shows subtitles first
+        }
         if #available(iOS 26, *), SpeechTranscriber.isAvailable {
             beginAnalyzer(player: player)
             return
         }
         beginLegacy(player: player)
+    }
+
+    /// Hybrid correction (build 29 supplement): WhisperKit
+    /// listens on the same PCM via the box tee; its segment
+    /// result replaces the Apple sentence (final), then Apple
+    /// continues with the next sentence. Seek stop/start resets
+    /// both windows at the drag point.
+    private func beginHybridWhisper(player: AVPlayer?) {
+        let gen = generation
+        let lang = sourceLang
+        let recognizer = WhisperKitStreamRecognizer(lang: lang) { [weak self] text in
+            Task { @MainActor in
+                guard let self, self.enabled, self.generation == gen,
+                      self.sourceLang == lang else { return }
+                AppLog.write("subtitle", "hybrid whisper correction chars=\(text.count)")
+                self.updateOriginal(raw: text, recognizerFinal: true)
+            }
+        }
+        whisperKitRecognizer = recognizer
+        Task { _ = try? await WhisperKitPregen.shared.pipeline(
+            model: WhisperModel.selected) }
+        // Tee is wired when the Apple path attaches its handler;
+        // store on the box now (external) or via tapStorage once
+        // beginAnalyzer/beginLegacy creates it.
+        if externalMode, let externalBox {
+            externalBox.teeOnBuffer = { buffer, _ in recognizer.append(buffer) }
+        } else {
+            // AV tap path creates its box inside begin*; poll
+            // briefly for tapStorage and tee onto it.
+            Task { @MainActor [weak self] in
+                for _ in 0..<50 {
+                    guard let self, self.enabled, self.generation == gen else { return }
+                    if let box = self.tapStorage {
+                        box.teeOnBuffer = { buffer, _ in recognizer.append(buffer) }
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+        }
+        AppLog.write("subtitle", "hybrid start lang=\(lang) model=\(WhisperModel.selected.rawValue)")
     }
 
     /// Whisper streaming engine (build 29): PCM (VLC/FFmpeg
@@ -1257,6 +1302,9 @@ final class TapBox {
     /// (buffer, content-timeline start stamp). Passed explicitly,
     /// never via shared mutable state (code 17, v1.0.7).
     var onBuffer: ((AVAudioPCMBuffer, Double) -> Void)?
+    /// Second consumer (hybrid engine: Whisper correction runs
+    /// alongside Apple on the same PCM).
+    var teeOnBuffer: ((AVAudioPCMBuffer, Double) -> Void)?
     /// Serializes handler delivery: buffered replay and live
     /// emits can never interleave. Lock order: pacing -> pending
     /// for checks; delivery -> pending for delivery.
@@ -1341,7 +1389,7 @@ final class TapBox {
         pendingLock.lock()
         pending = []; pendingFrames = 0; buffering = false
         pendingStamps = []
-        onBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
+        onBuffer = nil; teeOnBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
         pendingLock.unlock()
         deliveryLock.unlock()
     }
@@ -1402,8 +1450,10 @@ final class TapBox {
                 if !pendingStamps.isEmpty { pendingStamps.removeFirst() }
             }
         }
+        let tee = teeOnBuffer
         pendingLock.unlock()
         handler?(buffer, stamp)
+        tee?(buffer, stamp)
         deliveryLock.unlock()
     }
     /// Collect buffers releasable at the current picture clock.
@@ -2047,6 +2097,15 @@ final class PregenManager: ObservableObject {
     private var pendingTarget = ""
     private var pendingModel: WhisperModel = .base
     private var pendingItem: PlaylistItem?
+    // Translation-stage watchdog (build 29 supplement): the
+    // batch translation used to hang forever after "whisper
+    // done, translating" with no progress/completion (log
+    // 2026-12-22 cues=454). Track progress; stall -> invalidate
+    // the session config to retrigger, bounded retries, then
+    // finish saving untranslated cues instead of hanging.
+    private var translationDoneCount = 0
+    private var translationRetries = 0
+    private var translationWatchdog: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// Keep generation (esp. its download) alive briefly in the
     /// background even if PiP fails to float (build 28); PiP is
@@ -2206,8 +2265,11 @@ final class PregenManager: ObservableObject {
                 }
                 #if canImport(Translation)
                 pendingCues = cues
+                translationDoneCount = 0
+                translationRetries = 0
                 phase = "翻译字幕中 0/\(cues.count)"
                 progress = 0.85
+                armTranslationWatchdog(gen: gen)
                 AppLog.write("pregen", "whisper done cues=\(cues.count), translating (background session)")
                 translationConfig = TranslationSession.Configuration(
                     source: Locale.Language(
@@ -2227,7 +2289,74 @@ final class PregenManager: ObservableObject {
         return true
     }
 
+    /// Stall watchdog for the batch-translation stage.
+    private func armTranslationWatchdog(gen: Int) {
+        translationWatchdog?.cancel()
+        translationWatchdog = Task { @MainActor [weak self] in
+            var lastDone = -1
+            var stalls = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self, gen == self.generation, self.generating,
+                      !self.pendingCues.isEmpty else { return }
+                if self.translationDoneCount != lastDone {
+                    lastDone = self.translationDoneCount
+                    stalls = 0
+                    continue
+                }
+                stalls += 1
+                self.translationRetries += 1
+                AppLog.write("pregen", "translation stall done=\(self.translationDoneCount)/\(self.pendingCues.count) retry=\(self.translationRetries)")
+                if self.translationRetries > 3 {
+                    // Give up translating, never hang: save cues
+                    // (untranslated fall back to original text).
+                    var cues = self.pendingCues
+                    for i in cues.indices where cues[i].translated.isEmpty {
+                        cues[i].translated = cues[i].original
+                    }
+                    self.pendingCues = []
+                    AppLog.write("pregen", "translation gave up after retries, saving cues=\(cues.count)")
+                    self.finish(cues: cues, gen: gen)
+                    return
+                }
+                #if canImport(Translation)
+                // Retrigger the root translationTask session.
+                if self.translationConfig == nil {
+                    self.translationConfig = TranslationSession.Configuration(
+                        source: Locale.Language(
+                            identifier: AIModelStatus.translationSourceId(for: self.pendingLang)),
+                        target: Locale.Language(identifier: self.pendingTarget))
+                } else {
+                    self.translationConfig?.invalidate()
+                }
+                #endif
+                _ = stalls
+            }
+        }
+    }
+
     #if canImport(Translation)
+    /// One cue with a hard timeout + one retry; nil = keep
+    /// original text for that cue (never blocks the batch).
+    nonisolated private func translateOne(
+        _ session: TranslationSession, _ text: String) async -> String? {
+        for attempt in 0..<2 {
+            let result: String? = await withTaskGroup(of: String?.self) { group in
+                group.addTask { (try? await session.translate(text))?.targetText }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            if let result { return result }
+            AppLog.write("pregen", "translation cue timeout attempt=\(attempt) chars=\(text.count)")
+        }
+        return nil
+    }
+
     /// Root-view translationTask handler: translates pending
     /// cues on its own session while realtime subtitles of
     /// whatever is playing use the player's session.
@@ -2242,8 +2371,8 @@ final class PregenManager: ObservableObject {
         for i in out.indices {
             let still = await MainActor.run { gen == generation && generating }
             guard still else { return }
-            if let response = try? await session.translate(out[i].original) {
-                out[i].translated = response.targetText
+            if let translated = await translateOne(session, out[i].original) {
+                out[i].translated = translated
             } else {
                 out[i].translated = out[i].original
             }
@@ -2253,9 +2382,13 @@ final class PregenManager: ObservableObject {
             let done = i + 1
             await MainActor.run {
                 guard gen == generation else { return }
+                translationDoneCount = done
                 progress = 0.85 + 0.15 * Double(done) / Double(out.count)
                 phase = "翻译字幕中 \(done)/\(out.count)"
                 PregenPiPManager.shared.update(percent: Int(progress * 100))
+                if done % 50 == 0 || done == out.count {
+                    AppLog.write("pregen", "translation progress \(done)/\(out.count)")
+                }
             }
         }
         await MainActor.run {
@@ -2268,6 +2401,7 @@ final class PregenManager: ObservableObject {
 
     private func finish(cues: [PregenCue], gen: Int) {
         guard gen == generation else { return }
+        translationWatchdog?.cancel(); translationWatchdog = nil
         PregenSubtitleCache.save(
             cues,
             key: PregenSubtitleCache.key(videoID: videoID, lang: pendingLang,
@@ -2289,6 +2423,7 @@ final class PregenManager: ObservableObject {
 
     private func fail(_ message: String, gen: Int) {
         guard gen == generation else { return }
+        translationWatchdog?.cancel(); translationWatchdog = nil
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
         generating = false; phase = "生成未完成"; errorText = message
@@ -2303,6 +2438,7 @@ final class PregenManager: ObservableObject {
     }
 
     func cancel() {
+        translationWatchdog?.cancel(); translationWatchdog = nil
         generation += 1
         task?.cancel(); task = nil
         pendingCues = []

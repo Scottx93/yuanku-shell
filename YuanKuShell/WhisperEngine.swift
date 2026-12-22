@@ -15,17 +15,20 @@ enum AISubtitleModelCategory {
     case streaming, segment
 }
 enum AISubtitleEngine: String {
-    case apple, whisper
-    var category: AISubtitleModelCategory {
-        self == .apple ? .streaming : .segment
-    }
+    case apple, whisper, hybrid
+    var category: AISubtitleModelCategory { .streaming }
     /// Realtime playback engine (build 29): user-selectable in
     /// 设置 › AI 字幕, default Apple. "whisper" = WhisperKit
     /// streaming (CoreML / Neural Engine, VAD segments, window
     /// resets on seek at the drag point).
     static var current: AISubtitleEngine {
-        UserDefaults.standard.string(forKey: "aiSubtitleEngine") == "whisper"
-            ? .whisper : .apple
+        // Build 29 supplement: three-way realtime engine.
+        // hybrid = Apple shows first, Whisper corrects/replaces.
+        switch UserDefaults.standard.string(forKey: "aiSubtitleEngine") {
+        case "whisper": return .whisper
+        case "hybrid": return .hybrid
+        default: return .apple
+        }
     }
 }
 
@@ -454,7 +457,7 @@ final class WhisperRecognizer {
         return w
     }
     static func prewarm() {
-        guard AISubtitleEngine.current == .whisper else { return }
+        guard AISubtitleEngine.current != .apple else { return }
         // WhisperKit streaming: warm the CoreML pipeline (model
         // auto-downloads on first use).
         Task { _ = try? await WhisperKitPregen.shared.pipeline(model: WhisperModel.selected) }
