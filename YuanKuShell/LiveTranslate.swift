@@ -1337,7 +1337,7 @@ final class TapBox {
     private var pacingDropped = 0
     /// Release audio whose content end is at most this far ahead
     /// of the picture clock.
-    private let pacingLeadSec = 2.0
+    private let pacingLeadSec = 4.0
     /// Seek boost (build 17, 拖动后字幕慢): for ~12s after a
     /// seek, release up to 8s ahead of the picture (display is
     /// still gated by the future-subtitle hold) and treat the
@@ -1473,7 +1473,7 @@ final class TapBox {
         // Boost lead 3s (was 8s): 8s-ahead audio produced
         // translations held so long the next seek superseded
         // them and no subtitle ever showed (log 2026-12-22).
-        let lead = boosting ? 3.0 : pacingLeadSec
+        let lead = boosting ? 5.0 : pacingLeadSec
         var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
         while let head = pacingQueue.first, head.end <= clock + lead {
             out.append(head)
@@ -3210,12 +3210,65 @@ struct LivePlayerView: View {
             AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
             return
         }
-        // Build 29 (user): NO future-hold. The drag point is the
-        // start baseline; once recognised/translated the subtitle
-        // shows immediately, never waiting for the VLC clock to
-        // catch up (build 28 log: held aheadSec=2.9, seek
-        // recovery 5.867s). Audio may be recognised a few seconds
-        // ahead of the picture by design (pacing lead).
+        // Build 29 merged (dd-style, user): recognition runs
+        // AHEAD of playback (pacing lead) and whole sentences are
+        // translated early, then displayed aligned to voice time
+        // -- not ahead of the sound, not late. After a seek the
+        // alignment clock is the drag-point baseline
+        // (target + elapsed, above), never the travelling VLC
+        // clock, so post-seek subtitles align to the drag point
+        // instead of sitting in the old future-hold (build 28
+        // log: held aheadSec=2.9, recovery 5.867s).
+        if audioEnd >= 0, audioEnd - current > 0.8 {
+            futureSubtitleText = text
+            futureSubtitleSource = source
+            futureSubtitleAudioEnd = audioEnd
+            futureSubtitleGen = controller.generation
+            AppLog.write("subtitle", "aligned hold audioEnd=\(String(format: "%.1f", audioEnd)) clock=\(String(format: "%.1f", current)) aheadSec=\(String(format: "%.1f", audioEnd - current))")
+            futureSubtitleTask?.cancel()
+            futureSubtitleTask = Task { [self] in
+                // Poll the aligned clock; display when voice time
+                // arrives (0.8s before sentence end), drop on
+                // supersede, display anyway after 10s (paused /
+                // dead clock must not swallow the sentence).
+                for _ in 0..<100 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    if Task.isCancelled { return }
+                    let done = await MainActor.run { () -> Bool in
+                        guard futureSubtitleGen == controller.generation,
+                              !futureSubtitleText.isEmpty else { return true }
+                        var clock = playbackClock()
+                        if let at = seekBaselineAt {
+                            let elapsed = Date().timeIntervalSince(at)
+                            if elapsed < 20 {
+                                clock = max(clock, seekSubtitleTarget + elapsed)
+                            }
+                        }
+                        if clock >= futureSubtitleAudioEnd - 0.8 {
+                            let held = futureSubtitleText
+                            let end = futureSubtitleAudioEnd
+                            futureSubtitleText = ""; futureSubtitleSource = ""
+                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                            AppLog.write("subtitle", "aligned display audioEnd=\(String(format: "%.1f", end)) clock=\(String(format: "%.1f", clock)) lagSec=\(String(format: "%.1f", clock - end))")
+                            controller.translated = held
+                            return true
+                        }
+                        return false
+                    }
+                    if done { return }
+                }
+                await MainActor.run {
+                    if !futureSubtitleText.isEmpty,
+                       futureSubtitleGen == controller.generation {
+                        AppLog.write("subtitle", "aligned hold timeout, displaying audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd))")
+                        controller.translated = futureSubtitleText
+                    }
+                    futureSubtitleText = ""; futureSubtitleSource = ""
+                    futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
+                }
+            }
+            return
+        }
         if audioEnd >= 0 {
             AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
         }
