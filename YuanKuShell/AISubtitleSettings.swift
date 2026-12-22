@@ -4,6 +4,22 @@ import Speech
 import Translation
 #endif
 
+/// HIG helpers shared by the AI subtitle settings in this file:
+/// every tappable label gets at least a 44×44 pt hit area, and
+/// long footnote explanations get readable line spacing.
+private extension View {
+    func higTouchTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+    func higFootnote() -> some View {
+        font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// One original-audio recognition language shown in 设置 › AI 字幕.
 struct AISubtitleLanguage: Identifiable {
     let id: String          // en / ja / ko / zh / yue / fr / de / es / it / pt / ru
@@ -154,6 +170,8 @@ enum AIModelState: String {
 struct AISubtitleSettingsView: View {
     var bridge: WebBridge?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var enabledLanguagesRaw: String = "en,ja,ko,zh"
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
@@ -166,6 +184,8 @@ struct AISubtitleSettingsView: View {
     @State private var states: [String: AIModelState] = [:]
     @State private var downloading: Set<String> = []
     @State private var alertMessage: String?
+    @State private var confirmClearCache = false
+    @State private var modelPendingDeletion: WhisperModel?
     #if canImport(Translation)
     @State private var prepareConfig: TranslationSession.Configuration?
     @State private var preparingLanguage: String?
@@ -207,73 +227,94 @@ struct AISubtitleSettingsView: View {
                         Label("AI 字幕", systemImage: "sparkles")
                             .font(.title2.weight(.semibold))
                         Text("端侧语音识别与翻译模型由系统管理，只在本机运行。")
-                            .font(.footnote).foregroundColor(.secondary)
+                            .higFootnote()
                     }
 
                     GroupBox {
                         HStack(spacing: 12) {
-                            Image(systemName: "character.bubble").font(.title3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("将字幕翻译为").font(.body)
-                                Text(targetLanguage == "zh-Hant" ? "繁体中文" : "简体中文")
-                                    .font(.subheadline).foregroundColor(.orange)
-                            }
+                            Image(systemName: "character.bubble")
+                                .font(.title3)
+                                .accessibilityHidden(true)
+                            Text("将字幕翻译为").font(.body)
                             Spacer()
+                            // The picker itself shows the selected
+                            // language; no second value label.
                             Picker("将字幕翻译为", selection: $targetLanguage) {
                                 Text("简体中文").tag("zh-Hans")
                                 Text("繁体中文").tag("zh-Hant")
                             }
                             .labelsHidden()
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("将字幕翻译为")
                         }
                         Divider().padding(.vertical, 6)
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                            .font(.footnote).foregroundColor(.secondary)
+                            .font(.body)
+                            .frame(minHeight: 44)
+                        Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
+                            .higFootnote()
                         Divider().padding(.vertical, 6)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
+                            .font(.body)
+                            .frame(minHeight: 44)
+                        Text("关闭后只显示翻译后的中文字幕。")
+                            .higFootnote()
                         Divider().padding(.vertical, 6)
                         NavigationLink {
-                            PregenSubtitleManageView(bridge: bridge)
+                            PregenSubtitleManageView(bridge: bridge, isPushed: true)
                         } label: {
                             HStack {
-                                Text("字幕管理").foregroundColor(.primary)
+                                Text("字幕管理")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
                                 Spacer()
-                                Text("管理")
-                                    .font(.footnote).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        Text("点开管理本机已生成的字幕（模型等级、删除）；预生成只在播放器点「生成字幕」时进行，不会自动生成。")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Text("关闭后只显示翻译后的中文字幕。")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
-                            .font(.footnote).foregroundColor(.secondary)
+                        .accessibilityHint("管理本机已生成的字幕")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("点开管理本机已生成的字幕（模型等级、删除）。")
+                            Text("预生成只在播放器点「生成字幕」时进行，不会自动生成。")
+                        }
+                        .higFootnote()
                         Divider().padding(.vertical, 6)
-                        Text("实时字幕：苹果端侧流式识别，边播边出字幕；模型由系统管理。Whisper 只用于预生成字幕。")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Text("已有本机预生成字幕时优先显示它。")
-                            .font(.footnote).foregroundColor(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("实时字幕：苹果端侧流式识别，边播边出字幕；模型由系统管理。")
+                            Text("Whisper 只用于预生成字幕；已有本机预生成字幕时优先显示它。")
+                        }
+                        .higFootnote()
                     }
 
                     GroupBox {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
                                 Text("Whisper 所选模型只用于预生成字幕。")
-                                    .font(.footnote).foregroundColor(.secondary)
+                                    .higFootnote()
                                 Toggle("任务小窗", isOn: $pregenPiPEnabled)
+                                    .font(.body)
+                                    .frame(minHeight: 44)
                                     .onChange(of: pregenPiPEnabled) { _, on in
                                         PregenManager.shared.autoPiPToggleChanged(enabled: on)
                                     }
-                                Text("默认开启：只要有活动生成任务就自动浮出任务小窗保活，任务结束/取消后自动关闭。如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。视频小窗始终只能手动开启，且优先于任务小窗。")
-                                    .font(.footnote).foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("默认开启：只要有活动生成任务就自动浮出任务小窗保活，任务结束/取消后自动关闭。")
+                                    Text("如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。")
+                                    Text("视频小窗始终只能手动开启，且优先于任务小窗。")
+                                }
+                                .higFootnote()
+                                Text("预生成引擎").font(.body)
                                 Picker("预生成引擎", selection: $pregenEngine) {
                                     Text("Whisper.cpp").tag("whispercpp")
                                     Text("WhisperKit").tag("whisperkit")
                                 }
                                 .pickerStyle(.segmented)
+                                .frame(minHeight: 44)
+                                .accessibilityLabel("预生成引擎")
                                 Text(pregenEngine == "whisperkit"
                                      ? "WhisperKit（CoreML 神经引擎，v1.2.0）：首次生成自动下载对应模型，整段消失问题已修复；与 Whisper.cpp 二选一，不冲突。"
                                      : "Whisper.cpp：使用下面已下载的 ggml 模型 + CoreML 加速包。")
-                                    .font(.footnote).foregroundColor(.secondary)
+                                    .higFootnote()
                                 ForEach(WhisperModel.allCases) { model in
                                     HStack(spacing: 10) {
                                         Button {
@@ -283,67 +324,136 @@ struct AISubtitleSettingsView: View {
                                         } label: {
                                             Image(systemName: whisperModelRaw == model.rawValue
                                                   ? "checkmark.circle.fill" : "circle")
-                                                .foregroundColor(whisperModelRaw == model.rawValue
-                                                                 ? .accentColor : .secondary)
+                                                .font(.title3)
+                                                .foregroundStyle(whisperModelRaw == model.rawValue
+                                                                 ? Color.accentColor : Color.secondary)
+                                                .higTouchTarget()
                                         }
+                                        .accessibilityLabel("选择 \(model.displayName) 模型")
+                                        .accessibilityHint(whisperModelRaw == model.rawValue
+                                                           ? "当前已选择" : "点按选择此模型")
+                                        .accessibilityAddTraits(whisperModelRaw == model.rawValue
+                                                                ? AccessibilityTraits.isSelected
+                                                                : AccessibilityTraits())
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(model.displayName).font(.body)
                                             Text("\(model.approxSize) · \(model.note)"
                                                  + (whisperModel.downloadedModels.contains(model)
                                                     ? " · 已下载 \(whisperModel.sizeText(for: model))" : ""))
-                                                .font(.footnote).foregroundColor(.secondary)
-                                            Text(whisperModel.coremlModels.contains(model)
-                                                 ? "CoreML 加速：已启用（神经引擎）"
-                                                 : "CoreML 加速：未下载（\(model.coremlZipSize)，CPU 识别）")
-                                                .font(.footnote)
-                                                .foregroundColor(whisperModel.coremlModels.contains(model) ? .green : .secondary)
+                                                .higFootnote()
+                                            Label {
+                                                Text(whisperModel.coremlModels.contains(model)
+                                                     ? "CoreML 加速：已启用（神经引擎）"
+                                                     : "CoreML 加速：未下载（\(model.coremlZipSize)，CPU 识别）")
+                                                    .foregroundStyle(.primary)
+                                            } icon: {
+                                                Image(systemName: whisperModel.coremlModels.contains(model)
+                                                      ? "checkmark.circle.fill" : "arrow.down.circle")
+                                                    .foregroundStyle(whisperModel.coremlModels.contains(model)
+                                                                     ? Color.green : Color.secondary)
+                                                    .accessibilityHidden(true)
+                                            }
+                                            .font(.footnote)
+                                            .lineSpacing(3)
                                         }
                                         Spacer()
                                         if whisperModel.downloadingModel == model,
                                            let progress = whisperModel.progress {
-                                            VStack(spacing: 4) {
-                                                ProgressView(value: progress).frame(width: 80)
-                                                Text("\(whisperModel.downloadingStage) \(Int(progress * 100))%").font(.caption)
+                                            VStack(alignment: .trailing, spacing: 4) {
+                                                ProgressView(value: progress)
+                                                    .frame(minWidth: 80)
+                                                    .accessibilityLabel("正在下载 \(model.displayName) 模型")
+                                                    .accessibilityValue("\(Int(progress * 100))%")
+                                                Text("\(whisperModel.downloadingStage) \(Int(progress * 100))%")
+                                                    .font(.footnote)
+                                                    .foregroundStyle(.secondary)
+                                                    .multilineTextAlignment(.trailing)
                                             }
-                                            Button("取消") { whisperModel.cancelDownload() }.font(.footnote)
+                                            Button {
+                                                whisperModel.cancelDownload()
+                                            } label: {
+                                                Text("取消")
+                                                    .font(.footnote)
+                                                    .higTouchTarget()
+                                            }
+                                            .accessibilityLabel("取消下载 \(model.displayName) 模型")
                                         } else if whisperModel.downloadedModels.contains(model)
                                                     && !whisperModel.coremlModels.contains(model) {
-                                            VStack(spacing: 4) {
-                                                Button("下载加速包") { whisperModel.download(model) }
-                                                    .font(.footnote.weight(.semibold))
-                                                    .disabled(whisperModel.progress != nil)
-                                                Button("删除", role: .destructive) {
-                                                    whisperModel.deleteModel(model)
-                                                }.font(.footnote)
+                                            VStack(spacing: 0) {
+                                                Button {
+                                                    whisperModel.download(model)
+                                                } label: {
+                                                    Text("下载加速包")
+                                                        .font(.footnote.weight(.semibold))
+                                                        .higTouchTarget()
+                                                }
+                                                .disabled(whisperModel.progress != nil)
+                                                .accessibilityLabel("下载 \(model.displayName) 的 CoreML 加速包，\(model.coremlZipSize)")
+                                                Button(role: .destructive) {
+                                                    modelPendingDeletion = model
+                                                } label: {
+                                                    Text("删除")
+                                                        .font(.footnote)
+                                                        .higTouchTarget()
+                                                }
+                                                .accessibilityLabel("删除 \(model.displayName) 模型")
                                             }
                                         } else if whisperModel.downloadedModels.contains(model) {
-                                            Button("删除", role: .destructive) {
-                                                whisperModel.deleteModel(model)
-                                            }.font(.footnote)
+                                            Button(role: .destructive) {
+                                                modelPendingDeletion = model
+                                            } label: {
+                                                Text("删除")
+                                                    .font(.footnote)
+                                                    .higTouchTarget()
+                                            }
+                                            .accessibilityLabel("删除 \(model.displayName) 模型")
                                         } else {
-                                            Button("下载") { whisperModel.download(model) }
-                                                .font(.footnote.weight(.semibold))
-                                                .disabled(whisperModel.progress != nil)
+                                            Button {
+                                                whisperModel.download(model)
+                                            } label: {
+                                                Text("下载")
+                                                    .font(.footnote.weight(.semibold))
+                                                    .higTouchTarget()
+                                            }
+                                            .disabled(whisperModel.progress != nil)
+                                            .accessibilityLabel("下载 \(model.displayName) 模型，\(model.approxSize)")
                                         }
                                     }
                                 }
                                 if !whisperModel.errorText.isEmpty {
-                                    Text(whisperModel.errorText).font(.footnote).foregroundColor(.red)
+                                    Label {
+                                        Text(whisperModel.errorText)
+                                            .foregroundStyle(.primary)
+                                    } icon: {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(.red)
+                                            .accessibilityHidden(true)
+                                    }
+                                    .font(.footnote)
+                                    .lineSpacing(3)
                                 }
                                 Divider()
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("本机字幕缓存").font(.body)
-                                        Text(pregenCacheText).font(.footnote).foregroundColor(.secondary)
+                                        Text(pregenCacheText).higFootnote()
                                     }
                                     Spacer()
-                                    Button("清空缓存", role: .destructive) {
-                                        PregenSubtitleCache.clearAll()
-                                        pregenCacheText = PregenSubtitleCache.usageText
-                                    }.font(.footnote)
+                                    Button(role: .destructive) {
+                                        confirmClearCache = true
+                                    } label: {
+                                        Text("清空缓存")
+                                            .font(.footnote)
+                                            .higTouchTarget()
+                                    }
+                                    .accessibilityHint("删除全部本机预生成字幕")
                                 }
-                                Text("模型与 CoreML 加速包从 whisper.cpp 官方 HuggingFace 下载，只存本机；识别在本机运行，不上传音频。CoreML 把编码器放到神经引擎，明显提速；加速包缺失或失败时自动用 CPU。whisper.cpp / Whisper 模型 / SwiftWhisper 均为 MIT 许可。")
-                                    .font(.footnote).foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("模型与 CoreML 加速包从 whisper.cpp 官方 HuggingFace 下载，只存本机；识别在本机运行，不上传音频。")
+                                    Text("CoreML 把编码器放到神经引擎，明显提速；加速包缺失或失败时自动用 CPU。")
+                                    Text("whisper.cpp / Whisper 模型 / SwiftWhisper 均为 MIT 许可。")
+                                }
+                                .higFootnote()
                             }
                         }
                         .onAppear { whisperModel.refresh(); pregenCacheText = PregenSubtitleCache.usageText }
@@ -351,26 +461,35 @@ struct AISubtitleSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("端侧识别与翻译模型").font(.headline)
                         Text("状态来自系统 AssetInventory 与翻译语言可用性；点卡片启用或停用该语言。")
-                            .font(.footnote).foregroundColor(.secondary)
+                            .higFootnote()
                     }
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                        GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    // One column at accessibility Dynamic Type
+                    // sizes so card text never squeezes.
+                    LazyVGrid(columns: dynamicTypeSize.isAccessibilitySize
+                              ? [GridItem(.flexible(), spacing: 12)]
+                              : [GridItem(.adaptive(minimum: 160), spacing: 12)],
+                              spacing: 12) {
                         ForEach(gridLanguages) { lang in
                             modelCard(lang)
                         }
                     }
-                    Text("下载会预留该语言并安装系统模型。已启用语言会自动保持预留；系统模型无法在 App 内删除，长期不用时系统自行清理。")
-                        .font(.footnote).foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("下载会预留该语言并安装系统模型；已启用语言会自动保持预留。")
+                        Text("系统模型无法在 App 内删除，长期不用时系统自行清理。")
+                    }
+                    .higFootnote()
                 }
                 .padding(20)
             }
             .navigationTitle("AI 字幕")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
                 }
             }
+            .sensoryFeedback(.selection, trigger: enabledLanguagesRaw)
+            .sensoryFeedback(.selection, trigger: whisperModelRaw)
             .task { await refreshStates() }
             .onChange(of: targetLanguage) { _ in
                 // Translation-model state is per target script.
@@ -383,6 +502,38 @@ struct AISubtitleSettingsView: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
+            }
+            .confirmationDialog(
+                "清空本机字幕缓存？",
+                isPresented: $confirmClearCache, titleVisibility: .visible) {
+                Button("清空缓存", role: .destructive) {
+                    PregenSubtitleCache.clearAll()
+                    pregenCacheText = PregenSubtitleCache.usageText
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("当前缓存：\(pregenCacheText)。将删除全部本机预生成字幕，之后需在播放器里重新生成；不影响视频本身、服务端和已下载的模型。")
+            }
+            .confirmationDialog(
+                "删除 Whisper 模型？",
+                isPresented: Binding(
+                    get: { modelPendingDeletion != nil },
+                    set: { if !$0 { modelPendingDeletion = nil } }),
+                titleVisibility: .visible,
+                presenting: modelPendingDeletion) { model in
+                Button("删除 \(model.displayName)", role: .destructive) {
+                    whisperModel.deleteModel(model)
+                    modelPendingDeletion = nil
+                }
+                Button("取消", role: .cancel) { modelPendingDeletion = nil }
+            } message: { model in
+                Text("将删除 \(model.displayName) 模型"
+                     + (whisperModel.coremlModels.contains(model)
+                        ? "及 CoreML 加速包" : "")
+                     + "。再次使用需重新下载模型（\(model.approxSize)）"
+                     + (whisperModel.coremlModels.contains(model)
+                        ? "和加速包（\(model.coremlZipSize)）" : "")
+                     + "；已生成的本机字幕不受影响。")
             }
             #if canImport(Translation)
             .translationTask(prepareConfig) { session in
@@ -404,37 +555,69 @@ struct AISubtitleSettingsView: View {
         let state = states[lang.id] ?? .checking
         let enabled = enabledLanguages.contains(lang.id)
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                Text(lang.name).font(.headline)
-                Spacer()
-                // Green check = downloaded AND enabled only
-                // (user 2026-12-22); installed-but-disabled
-                // shows no check.
-                if enabled && state == .downloaded {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green).font(.title3)
-                } else if enabled {
-                    Image(systemName: "checkmark.circle")
-                        .foregroundColor(.accentColor).font(.title3)
+            // The toggle area is a real Button (VoiceOver selected
+            // trait); the 下载 button below stays separate so the
+            // two actions never nest.
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    toggleEnabled(lang.id)
                 }
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top) {
+                        Text(lang.name).font(.headline)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        // Green check = downloaded AND enabled only
+                        // (user 2026-12-22); installed-but-disabled
+                        // shows no check.
+                        if enabled && state == .downloaded {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green).font(.title3)
+                                .accessibilityHidden(true)
+                        } else if enabled {
+                            Image(systemName: "checkmark.circle")
+                                .foregroundStyle(Color.accentColor).font(.title3)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    Text(stateText(state))
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text(enabled ? "已启用" : "未启用")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(enabled ? Color.primary : Color.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            Text(stateText(state))
-                .font(.footnote).foregroundColor(.secondary)
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(lang.name)，\(stateText(state))，\(enabled ? "已启用" : "未启用")")
+            .accessibilityHint(enabled ? "点按停用该语言" : "点按启用该语言")
+            .accessibilityAddTraits(enabled
+                                    ? AccessibilityTraits.isSelected
+                                    : AccessibilityTraits())
             HStack {
-                Text(enabled ? "已启用" : "未启用")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(enabled ? .accentColor : .secondary)
                 Spacer()
                 if downloading.contains(lang.id) {
                     ProgressView().controlSize(.small)
-                    Text("下载中").font(.footnote).foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                    Text("下载中").font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityLabel("正在下载\(lang.name)系统模型")
                 } else if state == .downloaded {
-                    Text("系统管理").font(.footnote).foregroundColor(.secondary)
+                    Text("系统管理").font(.footnote).foregroundStyle(.secondary)
                 } else if state == .notDownloaded {
-                    Button("下载") { downloadModel(lang) }
-                        .font(.footnote.weight(.semibold))
+                    Button {
+                        downloadModel(lang)
+                    } label: {
+                        Text("下载")
+                            .font(.footnote.weight(.semibold))
+                            .higTouchTarget()
+                    }
+                    .accessibilityLabel("下载\(lang.name)系统模型")
                 }
             }
+            .frame(minHeight: 44)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -442,8 +625,7 @@ struct AISubtitleSettingsView: View {
         .overlay(RoundedRectangle(cornerRadius: 14)
             .stroke(enabled ? Color.accentColor : Color.primary.opacity(0.08),
                     lineWidth: enabled ? 1.5 : 1))
-        .contentShape(Rectangle())
-        .onTapGesture { toggleEnabled(lang.id) }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: enabled)
     }
 
     private func stateText(_ state: AIModelState) -> String {
@@ -595,6 +777,11 @@ struct AISubtitleSettingsView: View {
 /// multi-file SRT share + batch delete (local tracks only).
 struct PregenSubtitleManageView: View {
     var bridge: WebBridge? = nil
+    /// True when pushed from 设置 › AI 字幕 (the outer
+    /// NavigationStack provides the back button); false when
+    /// presented directly as a sheet, which needs its own stack
+    /// and 关闭 button.
+    var isPushed: Bool = false
     @State private var localTracks: [PregenSubtitleCache.Entry] = []
     @State private var selecting = false
     @State private var selected: Set<String> = []
@@ -602,81 +789,124 @@ struct PregenSubtitleManageView: View {
     @State private var confirmBatchDelete = false
     @State private var confirmClearAll = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selectedEntries: [PregenSubtitleCache.Entry] {
         localTracks.filter { selected.contains($0.key) }
     }
     private func exitSelecting() {
-        selecting = false
-        selected = []
-        shareURLs = []
+        withAnimation(reduceMotion ? nil : .default) {
+            selecting = false
+            selected = []
+            shareURLs = []
+        }
     }
     private func refreshShareURLs() {
         shareURLs = selecting
             ? PregenSubtitleCache.exportSRTs(entries: selectedEntries)
             : []
     }
+    private func toggleSelection(_ entry: PregenSubtitleCache.Entry) {
+        withAnimation(reduceMotion ? nil : .default) {
+            if selected.contains(entry.key) {
+                selected.remove(entry.key)
+            } else {
+                selected.insert(entry.key)
+            }
+        }
+        refreshShareURLs()
+    }
+    private func trackTitle(_ entry: PregenSubtitleCache.Entry) -> String {
+        entry.meta?.title ?? "（旧缓存）"
+    }
+    private func trackDetail(_ entry: PregenSubtitleCache.Entry) -> String {
+        "\(entry.meta.map { $0.model.capitalized + " 模型" } ?? "模型未知") · \(entry.cues) 句 · \(String(format: "%.1f", Double(entry.bytes) / 1_000_000)) MB"
+    }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Text("字幕不会自动生成：只有在播放器里点「生成字幕」才会暂停播放、用 Whisper 转写完整音频并逐句翻译、显示生成进度。正常播放始终使用苹果流式实时字幕。生成的字幕只保存在本机，不上传服务端。")
-                        .font(.footnote).foregroundColor(.secondary)
+        // No inner NavigationStack when pushed: the outer stack
+        // shows the back button and this view's toolbar items.
+        if isPushed {
+            content
+        } else {
+            NavigationStack {
+                content
+            }
+        }
+    }
+
+    private var content: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("字幕不会自动生成：只有在播放器里点「生成字幕」才会暂停播放、用 Whisper 转写完整音频并逐句翻译、显示生成进度。")
+                    Text("正常播放始终使用苹果流式实时字幕。")
+                    Text("生成的字幕只保存在本机，不上传服务端。")
                 }
-                Section("本机字幕（\(localTracks.count)）") {
-                    if localTracks.isEmpty {
-                        Text("暂无本机字幕").foregroundColor(.secondary)
+                .higFootnote()
+            }
+            Section("本机字幕（\(localTracks.count)）") {
+                if localTracks.isEmpty {
+                    ContentUnavailableView {
+                        Label("暂无本机字幕", systemImage: "captions.bubble")
+                    } description: {
+                        Text("在播放器中点「生成字幕」后，生成的字幕会保存在本机并显示在这里。")
+                    } actions: {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Text(isPushed ? "返回" : "关闭")
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    ForEach(localTracks) { entry in
-                      HStack(spacing: 10) {
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                    .listRowSeparator(.hidden)
+                }
+                ForEach(localTracks) { entry in
+                    Group {
                         if selecting {
-                            Image(systemName: selected.contains(entry.key)
-                                  ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(selected.contains(entry.key)
-                                                 ? .accentColor : .secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.meta?.title ?? "（旧缓存）").font(.body).lineLimit(2)
-                            Text("\(entry.meta.map { $0.model.capitalized + " 模型" } ?? "模型未知") · \(entry.cues) 句 · \(String(format: "%.1f", Double(entry.bytes) / 1_000_000)) MB")
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        if !selecting, let srt = PregenSubtitleCache.exportSRT(entry: entry) {
-                            ShareLink(item: srt) {
-                                Image(systemName: "square.and.arrow.up")
+                            Button {
+                                toggleSelection(entry)
+                            } label: {
+                                trackRow(entry)
                             }
-                            .accessibilityLabel("分享字幕 SRT")
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(trackTitle(entry))，\(trackDetail(entry))")
+                            .accessibilityHint(selected.contains(entry.key)
+                                               ? "点按取消选择" : "点按选择")
+                            .accessibilityAddTraits(selected.contains(entry.key)
+                                                    ? AccessibilityTraits.isSelected
+                                                    : AccessibilityTraits())
+                        } else {
+                            trackRow(entry)
                         }
-                      }
-                      .contentShape(Rectangle())
-                      .onTapGesture {
-                          guard selecting else { return }
-                          if selected.contains(entry.key) {
-                              selected.remove(entry.key)
-                          } else {
-                              selected.insert(entry.key)
-                          }
-                          refreshShareURLs()
-                      }
-                      .swipeActions {
-                          if !selecting {
+                    }
+                    .swipeActions {
+                        if !selecting {
                             Button("删除", role: .destructive) {
                                 PregenSubtitleCache.delete(key: entry.key)
                                 localTracks = PregenSubtitleCache.listLocal()
                             }
-                          }
-                      }
-                    }
-                    if !localTracks.isEmpty && !selecting {
-                        Button("清空本机字幕", role: .destructive) {
-                            confirmClearAll = true
                         }
                     }
                 }
+                if !localTracks.isEmpty && !selecting {
+                    Button(role: .destructive) {
+                        confirmClearAll = true
+                    } label: {
+                        Text("清空本机字幕")
+                            .frame(maxWidth: .infinity, minHeight: 44,
+                                   alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                }
             }
-            .navigationTitle("字幕管理")
-            .toolbar {
+        }
+        .navigationTitle("字幕管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if selecting || !isPushed {
                 ToolbarItem(placement: .cancellationAction) {
                     if selecting {
                         Button("取消") { exitSelecting() }
@@ -684,69 +914,112 @@ struct PregenSubtitleManageView: View {
                         Button("关闭") { dismiss() }
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    if selecting {
-                        Button(selected.count == localTracks.count
-                               && !localTracks.isEmpty ? "取消全选" : "全选") {
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if selecting {
+                    Button(selected.count == localTracks.count
+                           && !localTracks.isEmpty ? "取消全选" : "全选") {
+                        withAnimation(reduceMotion ? nil : .default) {
                             if selected.count == localTracks.count {
                                 selected = []
                             } else {
                                 selected = Set(localTracks.map(\.key))
                             }
-                            refreshShareURLs()
                         }
-                    } else if !localTracks.isEmpty {
-                        Button("批量操作") { selecting = true }
+                        refreshShareURLs()
+                    }
+                } else if !localTracks.isEmpty {
+                    Button("批量操作") {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            selecting = true
+                        }
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if selecting {
-                    HStack(spacing: 16) {
-                        Text("已选 \(selected.count) 部")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Spacer()
-                        ShareLink(items: shareURLs) {
-                            Label("分享", systemImage: "square.and.arrow.up")
-                        }
-                        .disabled(shareURLs.isEmpty)
-                        Button(role: .destructive) {
-                            confirmBatchDelete = true
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                        .disabled(selected.isEmpty)
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(.bar)
-                }
-            }
-            .confirmationDialog(
-                "删除所选 \(selected.count) 部本机字幕？",
-                isPresented: $confirmBatchDelete, titleVisibility: .visible) {
-                Button("删除 \(selected.count) 部", role: .destructive) {
-                    for key in selected {
-                        PregenSubtitleCache.delete(key: key)
-                    }
-                    localTracks = PregenSubtitleCache.listLocal()
-                    exitSelecting()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
-            }
-            .confirmationDialog(
-                "清空全部 \(localTracks.count) 部本机字幕？",
-                isPresented: $confirmClearAll, titleVisibility: .visible) {
-                Button("清空", role: .destructive) {
-                    PregenSubtitleCache.clearAll()
-                    localTracks = []
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
-            }
-            .task { localTracks = PregenSubtitleCache.listLocal() }
         }
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                HStack(spacing: 16) {
+                    Text("已选 \(selected.count) 部")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Spacer()
+                    ShareLink(items: shareURLs) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .higTouchTarget()
+                    }
+                    .disabled(shareURLs.isEmpty)
+                    .accessibilityLabel("分享所选 \(selected.count) 部字幕 SRT")
+                    Button(role: .destructive) {
+                        confirmBatchDelete = true
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .higTouchTarget()
+                    }
+                    .disabled(selected.isEmpty)
+                    .accessibilityLabel("删除所选 \(selected.count) 部字幕")
+                }
+                .padding(.horizontal, 16).padding(.vertical, 4)
+                .background(.bar)
+            }
+        }
+        .sensoryFeedback(.selection, trigger: selected)
+        .confirmationDialog(
+            "删除所选 \(selected.count) 部本机字幕？",
+            isPresented: $confirmBatchDelete, titleVisibility: .visible) {
+            Button("删除 \(selected.count) 部", role: .destructive) {
+                for key in selected {
+                    PregenSubtitleCache.delete(key: key)
+                }
+                localTracks = PregenSubtitleCache.listLocal()
+                exitSelecting()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
+        }
+        .confirmationDialog(
+            "清空全部 \(localTracks.count) 部本机字幕？",
+            isPresented: $confirmClearAll, titleVisibility: .visible) {
+            Button("清空", role: .destructive) {
+                PregenSubtitleCache.clearAll()
+                localTracks = []
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
+        }
+        .task { localTracks = PregenSubtitleCache.listLocal() }
+    }
+
+    @ViewBuilder
+    private func trackRow(_ entry: PregenSubtitleCache.Entry) -> some View {
+        HStack(spacing: 10) {
+            if selecting {
+                Image(systemName: selected.contains(entry.key)
+                      ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(selected.contains(entry.key)
+                                     ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(trackTitle(entry)).font(.body).lineLimit(2)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                Text(trackDetail(entry))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !selecting, let srt = PregenSubtitleCache.exportSRT(entry: entry) {
+                ShareLink(item: srt) {
+                    Image(systemName: "square.and.arrow.up")
+                        .higTouchTarget()
+                }
+                .accessibilityLabel("分享字幕 SRT")
+                .accessibilityHint(trackTitle(entry))
+            }
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 }

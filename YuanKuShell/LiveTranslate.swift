@@ -4097,6 +4097,38 @@ struct LivePlayerView: View {
     @State private var showTargetOptions = false
     @State private var translateGeneration = 0
     @Environment(\.dismiss) var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// HIG chrome metrics, single source for the player overlay.
+    /// Bottom offsets are measured above the bottom safe-area
+    /// inset (added back at each use site, overlays ignore the
+    /// bottom safe area), so landscape never presses the Home
+    /// indicator and positions match the pre-HIG layout.
+    private enum PlayerChrome {
+        static let minTouchTarget: CGFloat = 44
+        static let topPadding: CGFloat = 8
+        static let controlsBottomPadding: CGFloat = 10
+        /// Subtitle box bottom with controls hidden.
+        static let subtitleBottom: CGFloat = 40
+        /// Subtitle box bottom with controls shown: bottom bar
+        /// (time row + slider + 44pt button row + padding) plus
+        /// a gap. Was a bare 120 before the button row grew to
+        /// 44pt targets.
+        static let subtitleAboveControls: CGFloat = 128
+        /// Pause hint sits this far above the subtitle box.
+        static let hintAboveSubtitle: CGFloat = 76
+        static let errorBottom: CGFloat = 140
+        /// Scrim/capsule opacity over arbitrary video frames.
+        static let overlayOpacity: Double = 0.75
+    }
+    /// Chrome show/hide + sheet-internal expansion animation,
+    /// suppressed under Reduce Motion.
+    private var chromeAnimation: Animation? { reduceMotion ? nil : .default }
+    private func tapHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+    private func announce(_ message: String) {
+        UIAccessibility.post(notification: .announcement, argument: message)
+    }
     @StateObject private var controller = LiveTranslateController()
     @StateObject private var vlcEngine = VLCEngine()
     @State private var player: AVPlayer?
@@ -4219,10 +4251,16 @@ struct LivePlayerView: View {
     /// marks formats AVPlayer could not open as a fallback.
     private var vlcOnly: Bool { useVLC && avUnsupportedFormat }
     var body: some View {
+        GeometryReader { proxy in
+        let topInset = proxy.safeAreaInsets.top
+        let bottomInset = proxy.safeAreaInsets.bottom
+        let subtitleBottom = bottomInset + (showControls
+            ? PlayerChrome.subtitleAboveControls
+            : PlayerChrome.subtitleBottom)
         ZStack {
             Color.black.ignoresSafeArea()
                 .contentShape(Rectangle())
-                .onTapGesture { withAnimation { showControls.toggle() } }
+                .onTapGesture { withAnimation(chromeAnimation) { showControls.toggle() } }
                 .gesture(DragGesture(minimumDistance: 60).onEnded { v in
                     if abs(v.translation.height) > abs(v.translation.width) {
                         if v.translation.height < 0 { step(1) } else { step(-1) }
@@ -4271,10 +4309,11 @@ struct LivePlayerView: View {
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.black.opacity(0.55), in: Capsule())
+                        .background(.black.opacity(PlayerChrome.overlayOpacity), in: Capsule())
                     }
-                    .padding(.bottom, showControls ? 120 : 40)
+                    .padding(.bottom, subtitleBottom)
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
             }
             if pregenPauseHint {
                 VStack {
@@ -4282,9 +4321,10 @@ struct LivePlayerView: View {
                     Text("字幕生成已暂停，关闭实时字幕后自动恢复")
                         .font(.footnote).foregroundColor(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.black.opacity(0.55), in: Capsule())
-                        .padding(.bottom, showControls ? 196 : 116)
+                        .background(.black.opacity(PlayerChrome.overlayOpacity), in: Capsule())
+                        .padding(.bottom, subtitleBottom + PlayerChrome.hintAboveSubtitle)
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
@@ -4315,21 +4355,25 @@ struct LivePlayerView: View {
                         let primary = cue.translated.isEmpty ? cue.original : cue.translated
                         if !primary.isEmpty {
                             Text(primary).font(.title3.weight(.semibold)).foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .multilineTextAlignment(.center).lineLimit(2)
                         }
                         if showOriginalSubtitle && !cue.original.isEmpty && cue.original != primary {
-                            Text(cue.original).font(.footnote).foregroundColor(.white.opacity(0.85))
+                            Text(cue.original).font(.footnote).foregroundColor(.white.opacity(0.9))
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .multilineTextAlignment(.center).lineLimit(1)
                         }
-                    }.padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16).padding(.bottom, showControls ? 120 : 40)
+                    }.padding(12).background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16).padding(.bottom, subtitleBottom)
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
             } else if controller.enabled && !controller.translated.isEmpty {
                 VStack {
                     Spacer()
                     VStack(spacing: 4) {
                         if !controller.translated.isEmpty {
                             Text(controller.translated).font(.title3.weight(.semibold)).foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2).truncationMode(.head)
                         }
@@ -4339,13 +4383,15 @@ struct LivePlayerView: View {
                         // (150ms throttle + provisional landing keep
                         // that gap minimal).
                         if showOriginalSubtitle && !controller.translated.isEmpty && !controller.original.isEmpty && controller.original != controller.translated {
-                            Text(controller.original).font(.footnote).foregroundColor(.white.opacity(0.85))
+                            Text(controller.original).font(.footnote).foregroundColor(.white.opacity(0.9))
+                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(1).truncationMode(.head)
                         }
-                    }.padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16).padding(.bottom, showControls ? 120 : 40)
+                    }.padding(12).background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16).padding(.bottom, subtitleBottom)
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
             }
             if !playbackError.isEmpty {
                 VStack {
@@ -4354,9 +4400,10 @@ struct LivePlayerView: View {
                         .font(.footnote).foregroundColor(.white)
                         .multilineTextAlignment(.center)
                         .padding(12)
-                        .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 24).padding(.bottom, 140)
+                        .background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 24).padding(.bottom, bottomInset + PlayerChrome.errorBottom)
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
             }
             if showControls {
                 VStack(spacing: 0) {
@@ -4364,8 +4411,11 @@ struct LivePlayerView: View {
                     HStack(spacing: 14) {
                         Button { close() } label: {
                             Image(systemName: "xmark").font(.title3.weight(.semibold))
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                                .frame(width: PlayerChrome.minTouchTarget,
+                                       height: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("关闭播放器")
                         Text(item.title).font(.body).lineLimit(1).truncationMode(.tail)
                         if !resolution.isEmpty {
                             Text(resolution).font(.caption.weight(.semibold))
@@ -4377,8 +4427,11 @@ struct LivePlayerView: View {
                         Spacer()
                         Button { rotate() } label: {
                             Image(systemName: "arrow.triangle.2.circlepath")
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                                .frame(width: PlayerChrome.minTouchTarget,
+                                       height: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("旋转画面")
                         if videoPiPEnabled && PiPManager.shared.isSupported {
                             // VLC mode: the AVPlayerLayer is not on
                             // screen, so AVPlayer PiP has nothing to
@@ -4394,21 +4447,32 @@ struct LivePlayerView: View {
                                 else { PiPManager.shared.toggle() }
                             } label: {
                                 Image(systemName: "pip.enter")
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("小窗播放")
                         }
-                        AirPlayButton().frame(width: 28, height: 28)
+                        AirPlayButton()
+                            .frame(width: PlayerChrome.minTouchTarget,
+                                   height: PlayerChrome.minTouchTarget)
+                            .accessibilityLabel("隔空播放")
                         Button { showMoreMenu = true } label: {
                             Image(systemName: "ellipsis").font(.title3)
-                                .frame(width: 44, height: 44)
+                                .frame(width: PlayerChrome.minTouchTarget,
+                                       height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("更多选项")
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 16).padding(.top, 8)
+                    .padding(.horizontal, 16)
+                    .padding(.top, topInset + PlayerChrome.topPadding)
+                    // Extra bottom padding is scrim fade room only;
+                    // the bar itself stays at the top.
+                    .padding(.bottom, 24)
+                    .background(LinearGradient(colors: [.black.opacity(0.7), .clear],
+                                               startPoint: .top, endPoint: .bottom))
                     Spacer()
                     // Bottom: time / progress / controls
                     VStack(spacing: 6) {
@@ -4423,31 +4487,64 @@ struct LivePlayerView: View {
                                in: 0...max(duration, 1)) { editing in
                             if editing { beginScrub() } else { endScrub() }
                         }.tint(.white)
-                        HStack(spacing: 28) {
-                            Button { togglePlay() } label: {
+                        .accessibilityLabel("播放进度")
+                        .accessibilityValue("\(fmt(scrubbing ? scrubValue : current))，共 \(fmt(duration))")
+                        HStack(spacing: 12) {
+                            Button { tapHaptic(); togglePlay() } label: {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title2)
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
-                            Button { step(1) } label: {
+                            .accessibilityLabel(isPlaying ? "暂停" : "播放")
+                            Button { tapHaptic(); step(1) } label: {
                                 Image(systemName: "forward.end.fill").font(.title3)
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }.disabled(index >= items.count - 1).opacity(index >= items.count - 1 ? 0.35 : 1)
+                            .accessibilityLabel("下一集")
                             Spacer()
-                            Button { showSubtitleMenu = true } label: {
+                            Button { tapHaptic(); showSubtitleMenu = true } label: {
                                 Text("字幕").foregroundColor(.white)
+                                    .frame(minWidth: PlayerChrome.minTouchTarget,
+                                           minHeight: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
-                            Button("选集") { showEpisodes = true }
+                            .accessibilityLabel("AI字幕")
+                            .accessibilityValue(subtitlesOnUI ? "已开启" : "已关闭")
+                            Button { tapHaptic(); showEpisodes = true } label: {
+                                Text("选集")
+                                    .frame(minWidth: PlayerChrome.minTouchTarget,
+                                           minHeight: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
                             Menu {
                                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { r in
-                                    Button(String(format: "%g×", r)) { speed = r; if useVLC { vlcEngine.setRate(r) } else { player?.rate = isPlaying ? r : 0 } }
+                                    Button(String(format: "%g×", r)) { tapHaptic(); speed = r; if useVLC { vlcEngine.setRate(r) } else { player?.rate = isPlaying ? r : 0 } }
                                 }
-                            } label: { Text(String(format: "%g×", speed)) }
+                            } label: {
+                                Text(String(format: "%g×", speed))
+                                    .frame(minWidth: PlayerChrome.minTouchTarget,
+                                           minHeight: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("播放速度")
+                            .accessibilityValue(String(format: "%g×", speed))
                         }
                         .foregroundColor(.white).font(.body)
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 16).padding(.bottom, 10)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, bottomInset + PlayerChrome.controlsBottomPadding)
+                    // Extra top padding is scrim fade room only;
+                    // controls stay anchored to the bottom.
+                    .padding(.top, 24)
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
                 }
+                .ignoresSafeArea(.container, edges: [.top, .bottom])
             }
+        }
         }
         .onAppear {
             start()
@@ -4583,20 +4680,31 @@ struct LivePlayerView: View {
             controller.clearSubtitles(); lastSent = ""
         }
         .sheet(isPresented: $showMoreMenu) {
-            NavigationView {
+            NavigationStack {
                 List {
                     Section("评分") {
                         HStack(spacing: 18) {
                             ForEach(1...5, id: \.self) { star in
-                                Button { setRating(star) } label: {
+                                Button {
+                                    tapHaptic()
+                                    // Same toggle rule as setRating,
+                                    // read before it mutates rating.
+                                    let newValue = (rating == star) ? 0 : star
+                                    setRating(star)
+                                    announce(newValue == 0
+                                             ? "已清除评分"
+                                             : "已评\(newValue)星")
+                                } label: {
                                     Image(systemName: star <= rating ? "star.fill" : "star")
                                         .font(.title2)
-                                        .foregroundColor(star <= rating ? .yellow : .secondary)
-                                        .frame(width: 44, height: 44)
+                                        .foregroundColor(star <= rating ? .orange : .secondary)
+                                        .frame(width: PlayerChrome.minTouchTarget,
+                                               height: PlayerChrome.minTouchTarget)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("\(star) 星")
+                                .accessibilityAddTraits(rating == star ? .isSelected : [])
                             }
                         }
                     }
@@ -4614,7 +4722,11 @@ struct LivePlayerView: View {
                     }
                 }
                 .navigationTitle("更多选项")
-                .toolbar { Button("关闭") { showMoreMenu = false } }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showMoreMenu = false }
+                    }
+                }
                 .confirmationDialog("删除本视频的全部本机字幕？",
                                     isPresented: $showDeleteSubtitleConfirm,
                                     titleVisibility: .visible) {
@@ -4636,7 +4748,7 @@ struct LivePlayerView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showEpisodes) {
-            NavigationView {
+            NavigationStack {
                 List(Array(items.enumerated()), id: \.offset) { i, it in
                     Button {
                         showEpisodes = false
@@ -4651,11 +4763,15 @@ struct LivePlayerView: View {
                     }
                 }
                 .navigationTitle("选集（\(items.count)）")
-                .toolbar { Button("关闭") { showEpisodes = false } }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showEpisodes = false }
+                    }
+                }
             }
         }
         .sheet(isPresented: $showReport) {
-            NavigationView {
+            NavigationStack {
                 Form {
                     Section("文件") { Text(item.smbPath ?? item.url.lastPathComponent).font(.footnote) }
                     Section("问题") {
@@ -4668,7 +4784,11 @@ struct LivePlayerView: View {
                     Section { Button("提交给 Edison 修复") { submitReport() } }
                 }
                 .navigationTitle("报告播放问题")
-                .toolbar { Button("取消") { showReport = false } }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { showReport = false }
+                    }
+                }
             }
         }
         #if canImport(Translation)
@@ -5174,26 +5294,21 @@ struct LivePlayerView: View {
     #endif
 
     private var subtitleMenu: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "sparkles").font(.title3)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("AI 字幕").font(.title3.weight(.semibold))
-                        Text(controller.probingLanguage
-                             ? "判断语言中（日语/英语）…"
-                             : "\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
-                            .font(.subheadline).foregroundColor(.secondary)
-                    }
+                    Text(controller.probingLanguage
+                         ? "判断语言中（日语/英语）…"
+                         : "\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
+                        .font(.subheadline).foregroundColor(.secondary)
                     Spacer()
-                    Button { showSubtitleMenu = false } label: {
-                        Image(systemName: "chevron.down").font(.body.weight(.semibold))
-                            .foregroundColor(.secondary)
-                    }
                 }
-                .padding(.horizontal, 20).padding(.top, 22).padding(.bottom, 16)
+                .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 16)
                 Divider().padding(.horizontal, 20)
                 Button {
+                    tapHaptic()
                     if subtitlesOnUI || pregenGenerating {
                         manualOff = true
                         translateGeneration += 1
@@ -5213,7 +5328,7 @@ struct LivePlayerView: View {
                     VStack(spacing: 6) {
                         Image(systemName: subtitlesOnUI
                               ? "stop.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 34))
+                            .font(.largeTitle)
                         Text(subtitlesOnUI
                              ? "关闭 AI 字幕" : "开启 AI 字幕")
                             .font(.body.weight(.medium))
@@ -5223,12 +5338,13 @@ struct LivePlayerView: View {
                     .padding(.vertical, 18)
                 }
                 Divider().padding(.horizontal, 20)
-                Button { withAnimation { showTargetOptions.toggle() } } label: {
+                Button { withAnimation(chromeAnimation) { showTargetOptions.toggle() } } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "character.bubble").font(.title3)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("将字幕翻译为").font(.body).foregroundColor(.primary)
-                            Text(targetName).font(.subheadline).foregroundColor(.orange)
+                            Text(targetName).font(.subheadline.weight(.semibold))
+                                .foregroundColor(.primary)
                         }
                         Spacer()
                         Image(systemName: showTargetOptions ? "chevron.down" : "chevron.right")
@@ -5245,7 +5361,8 @@ struct LivePlayerView: View {
                                 Text(name).font(.body).foregroundColor(.primary)
                                 Spacer()
                             }
-                            .padding(.horizontal, 20).padding(.vertical, 10)
+                            .padding(.horizontal, 20).padding(.vertical, 12)
+                            .frame(minHeight: PlayerChrome.minTouchTarget)
                             .contentShape(Rectangle())
                         }
                     }
@@ -5283,10 +5400,16 @@ struct LivePlayerView: View {
                             Spacer()
                             Button { enterPregenPiP() } label: {
                                 Image(systemName: "pip.enter")
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("任务小窗")
                             Button("取消") { cancelPregen(fallbackToLive: true) }
                                 .font(.footnote.weight(.semibold))
+                                .frame(minWidth: PlayerChrome.minTouchTarget,
+                                       minHeight: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
@@ -5303,11 +5426,17 @@ struct LivePlayerView: View {
                         HStack(spacing: 16) {
                             Button("继续生成") { pregenManager.continueRetained() }
                                 .font(.footnote.weight(.semibold))
+                                .frame(minHeight: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                             Button("重新生成") { pregenManager.regenerateRetained() }
                                 .font(.footnote.weight(.semibold))
+                                .frame(minHeight: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                             Spacer()
                             Button("取消任务") { pregenManager.dismissRetained() }
                                 .font(.footnote).foregroundColor(.secondary)
+                                .frame(minHeight: PlayerChrome.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
@@ -5393,6 +5522,22 @@ struct LivePlayerView: View {
                 Spacer(minLength: 24)
             }
         }
+        .navigationTitle("AI字幕")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button { showSubtitleMenu = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                        .frame(width: PlayerChrome.minTouchTarget,
+                               height: PlayerChrome.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("关闭")
+            }
+        }
+        }
         .task { await refreshModelStatuses() }
     }
 
@@ -5417,8 +5562,8 @@ struct LivePlayerView: View {
                 if autoBadge {
                     Text("自动").font(.caption.weight(.semibold))
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                        .foregroundColor(.accentColor)
+                        .background(Color.accentColor.opacity(0.18), in: Capsule())
+                        .foregroundColor(.primary)
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
@@ -5774,12 +5919,12 @@ struct LivePlayerView: View {
         pregenPauseHintShown = true
         pregenPauseHintSeq += 1
         let seq = pregenPauseHintSeq
-        withAnimation { pregenPauseHint = true }
+        withAnimation(chromeAnimation) { pregenPauseHint = true }
         AppLog.write("pregen", "pause hint shown in subtitle bar")
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard seq == pregenPauseHintSeq else { return }
-            withAnimation { pregenPauseHint = false }
+            withAnimation(chromeAnimation) { pregenPauseHint = false }
         }
     }
 

@@ -14,7 +14,6 @@ struct AddStorageView: View {
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var folderStore = LocalFolderStore.shared
     @AppStorage("serverURL") private var serverURL: String = ""
-    @State private var note: String?
 
     var body: some View {
         NavigationStack {
@@ -23,7 +22,7 @@ struct AddStorageView: View {
                     NavigationLink { YuanKuAddView { dismiss() } } label: {
                         mediaRow("源库", serverURL.isEmpty ? "添加源库媒体服务器" : serverURL) {
                             badge(bg: .black) {
-                                Text("Y").font(.system(size: 22, weight: .bold)).foregroundColor(.white)
+                                Text("Y").font(.title2.bold()).foregroundStyle(.white)
                             }
                         }
                     }
@@ -38,7 +37,7 @@ struct AddStorageView: View {
                     NavigationLink { SMBSettingsView(store: smbStore) } label: {
                         mediaRow("SMB", smbStore.servers.isEmpty ? "未添加" : "\(smbStore.servers.count) 台服务器") {
                             badge(bg: .teal) {
-                                Image(systemName: "server.rack").foregroundColor(.white)
+                                Image(systemName: "server.rack").font(.title3).foregroundStyle(.white)
                             }
                         }
                     }
@@ -53,14 +52,14 @@ struct AddStorageView: View {
                                      ? "相册 / 文件 App / 本机文件夹"
                                      : "相册 / 文件 / 已添加 \(folderStore.folders.count) 个文件夹页签") {
                             badge(bg: .blue) {
-                                Image(systemName: "iphone").foregroundColor(.white)
+                                Image(systemName: "iphone").font(.title3).foregroundStyle(.white)
                             }
                         }
                     }
                     NavigationLink { WiFiTransferView(onPlay: play) } label: {
                         mediaRow("Wi-Fi 传输", "浏览器上传到本机") {
-                            badge(bg: Color(red: 0.10, green: 0.55, blue: 0.95)) {
-                                Image(systemName: "wifi").foregroundColor(.white)
+                            badge(bg: .blue) {
+                                Image(systemName: "wifi").font(.title3).foregroundStyle(.white)
                             }
                         }
                     }
@@ -68,10 +67,11 @@ struct AddStorageView: View {
             }
             .navigationTitle("新增网络储存")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-            .alert("媒体服务器", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
-                Button("知道了", role: .cancel) { note = nil }
-            } message: { Text(note ?? "") }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.frame(minWidth: 44, minHeight: 44)
+                }
+            }
         }
     }
     private func play(_ url: URL, _ list: [PlaylistItem]) { dismiss(); onPlay(url, list) }
@@ -86,18 +86,39 @@ struct AddStorageView: View {
     }
     private func mediaRow<B: View>(_ t: String, _ sub: String, @ViewBuilder _ icon: () -> B) -> some View {
         HStack(spacing: 14) {
-            icon()
+            icon().accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(t)
-                Text(sub).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-        }.padding(.vertical, 4)
-    }
-    private func placeholderRow<B: View>(_ t: String, @ViewBuilder _ icon: () -> B) -> some View {
-        Button { note = "\(t) 尚未接入，后续版本开放。当前可添加源库媒体服务器或 SMB。" } label: {
-            mediaRow(t, "尚未接入", icon)
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(t)，\(sub)")
+    }
+    /// Not-yet-integrated servers: shown for roadmap clarity but
+    /// not tappable, so they never look like a working entry.
+    private func placeholderRow<B: View>(_ t: String, @ViewBuilder _ icon: () -> B) -> some View {
+        HStack(spacing: 14) {
+            icon().grayscale(1).opacity(0.55).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t).foregroundStyle(.secondary)
+                Text("尚未接入").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Text("即将推出")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+        }
+        .padding(.vertical, 4)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(t)，即将推出，尚未接入")
+        .accessibilityAddTraits(.isStaticText)
     }
 }
 
@@ -107,27 +128,47 @@ struct YuanKuAddView: View {
     var onSaved: () -> Void
     @AppStorage("serverURL") private var serverURL: String = ""
     @State private var draft: String = ""
+    @State private var showClearConfirm = false
     var body: some View {
         Form {
             Section("源库服务器地址") {
-                TextField("如 192.168.1.10:8765", text: $draft)
-                    .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
+                LabeledContent("服务器地址") {
+                    TextField("如 192.168.1.10:8765", text: $draft)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .multilineTextAlignment(.trailing)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("源库服务器地址")
+                }
                 Text("填你自己源库服务器的 IP:端口（如 192.168.1.10:8765）或完整网址，手机与服务器需在同一局域网。")
-                    .font(.footnote).foregroundColor(.secondary)
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
                 Button("保存并打开资源库") {
                     serverURL = ServerSettingsView.normalize(draft)
                     onSaved()
                 }
+                .frame(minHeight: 44)
                 .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
                 if !serverURL.isEmpty {
-                    Button("清除已保存地址", role: .destructive) { serverURL = ""; draft = "" }
+                    Button("清除已保存地址", role: .destructive) { showClearConfirm = true }
+                        .frame(minHeight: 44)
+                        .accessibilityHint("清除前会再次确认")
                 }
             }
         }
         .navigationTitle("源库")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清除已保存的源库地址？",
+                            isPresented: $showClearConfirm,
+                            titleVisibility: .visible) {
+            Button("清除地址", role: .destructive) { serverURL = ""; draft = "" }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清除后资源库页签将不再连接这台服务器，需要重新添加地址才能恢复。")
+        }
         .onAppear { draft = serverURL }
     }
 }
@@ -141,16 +182,26 @@ struct OpenLinkView: View {
     var body: some View {
         Form {
             Section("视频网址") {
-                TextField("https://…/video.mp4", text: $link)
-                    .autocapitalization(.none).disableAutocorrection(true).keyboardType(.URL)
+                LabeledContent("网址") {
+                    TextField("https://…/video.mp4", text: $link)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .multilineTextAlignment(.trailing)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("视频网址")
+                }
                 Button("播放") {
                     var t = link.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !t.lowercased().hasPrefix("http") { t = "https://" + t }
                     guard let u = URL(string: t) else { return }
                     onPlay(u, [PlaylistItem(url: u, title: u.lastPathComponent)])
-                }.disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                .frame(minHeight: 44)
+                .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            Section { Text("支持直链视频（MP4/MOV/MKV/WMV 等），播放与 AI 字幕走现有播放器。").font(.footnote).foregroundColor(.secondary) }
+            Section { Text("支持直链视频（MP4/MOV/MKV/WMV 等），播放与 AI 字幕走现有播放器。").font(.footnote).foregroundStyle(.secondary) }
         }.navigationTitle("开启连结").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -172,20 +223,43 @@ struct LocalFilesView: View {
         var isDeleteFile: Bool { if case .deleteFile = self { return true }; return false }
     }
     @State private var pendingAction: DocAction?
+    @State private var pendingFolderRemove: LocalFolder?
+    @State private var docsLoaded = false
     @ObservedObject private var folderStore = LocalFolderStore.shared
     var body: some View {
         List {
             Button { pickingPhotos = true } label: {
-                Label(importingPhotos ? "正在从相册导入…" : "从相册添加视频",
-                      systemImage: "photo.on.rectangle.angled")
+                if importingPhotos {
+                    HStack(spacing: 10) {
+                        ProgressView().accessibilityHidden(true)
+                        Text("正在从相册导入…")
+                    }
+                } else {
+                    Label("从相册添加视频", systemImage: "photo.on.rectangle.angled")
+                }
             }
+            .frame(minHeight: 44)
             .disabled(importingPhotos)
+            .accessibilityLabel(importingPhotos ? "正在从相册导入" : "从相册添加视频")
             Button { importing = true } label: { Label("从文件 App 选择视频", systemImage: "folder.badge.plus") }
+                .frame(minHeight: 44)
             Button { pickingFolder = true } label: {
                 Label("添加本机文件夹（底部页签）", systemImage: "folder.fill")
             }
+            .frame(minHeight: 44)
             if !status.isEmpty {
-                Text(status).font(.footnote).foregroundColor(.secondary)
+                Text(status).font(.footnote).foregroundStyle(.secondary)
+                    .accessibilityLabel(status)
+            }
+            if docsLoaded && docs.isEmpty && folderStore.folders.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("暂无本机视频", systemImage: "play.rectangle")
+                    } description: {
+                        Text("从相册或文件 App 添加视频，或把整个文件夹加成底部页签。")
+                    }
+                    .listRowBackground(Color.clear)
+                }
             }
             if !folderStore.folders.isEmpty {
                 Section("本机文件夹页签") {
@@ -193,10 +267,16 @@ struct LocalFilesView: View {
                         HStack {
                             Label(folder.name, systemImage: "folder.fill").lineLimit(1)
                             Spacer()
-                            Button(role: .destructive) { folderStore.remove(folder) } label: {
+                            Button(role: .destructive) { pendingFolderRemove = folder } label: {
                                 Image(systemName: "trash")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("移除文件夹页签 \(folder.name)")
+                            .accessibilityHint("移除前会再次确认，不删除文件")
                         }
+                        .frame(minHeight: 44)
                     }
                 }
             }
@@ -208,9 +288,17 @@ struct LocalFilesView: View {
                                 Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2)
                                 Spacer()
                                 if let size = Self.fileSizeText(u) {
-                                    Text(size).font(.footnote).foregroundColor(.secondary)
+                                    Text(size).font(.footnote).foregroundStyle(.secondary)
                                 }
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("视频，\(u.lastPathComponent)")
+                        .accessibilityHint("播放这个视频")
+                        .accessibilityActions {
+                            Button("删除记录") { pendingAction = .hide(u) }
+                            Button("删除文件", role: .destructive) { pendingAction = .deleteFile(u) }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) { pendingAction = .deleteFile(u) } label: {
@@ -270,7 +358,20 @@ struct LocalFilesView: View {
             status = folderStore.add(url: u)
                 ? "已添加文件夹页签：\(u.lastPathComponent)" : "添加文件夹失败"
         }
-        .onAppear { docs = Self.listDocs() }
+        .onAppear { docs = Self.listDocs(); docsLoaded = true }
+        .confirmationDialog("移除「\(pendingFolderRemove?.name ?? "")」页签？",
+            isPresented: Binding(
+            get: { pendingFolderRemove != nil },
+            set: { if !$0 { pendingFolderRemove = nil } }),
+            titleVisibility: .visible) {
+            Button("移除页签", role: .destructive) {
+                if let folder = pendingFolderRemove { folderStore.remove(folder) }
+                pendingFolderRemove = nil
+            }
+            Button("取消", role: .cancel) { pendingFolderRemove = nil }
+        } message: {
+            Text("只移除底部页签，不删除文件夹里的任何文件。")
+        }
         .confirmationDialog(pendingAction?.isDeleteFile == true ? "删除文件？" : "删除记录？",
             isPresented: Binding(
             get: { pendingAction != nil },
@@ -477,16 +578,53 @@ struct FTPView: View {
     @State private var entries: [FTPEntry] = []
     @State private var status = ""
     @State private var busy = false
+    @State private var busyLabel = "连接中…"
     private let client = FTPClient()
     var body: some View {
         List {
             Section("FTP 服务器") {
-                TextField("主机地址", text: $host).autocapitalization(.none).disableAutocorrection(true)
-                TextField("端口", text: $port).keyboardType(.numberPad)
-                TextField("用户名（留空匿名）", text: $user).autocapitalization(.none).disableAutocorrection(true)
-                SecureField("密码", text: $pass)
-                Button(busy ? "连接中…" : "连接") { connect() }.disabled(host.isEmpty || busy)
-                if !status.isEmpty { Text(status).font(.footnote).foregroundColor(.secondary) }
+                LabeledContent("主机地址") {
+                    TextField("主机地址", text: $host)
+                        .textInputAutocapitalization(.never).disableAutocorrection(true)
+                        .keyboardType(.URL).textContentType(.URL)
+                        .multilineTextAlignment(.trailing).frame(minHeight: 44)
+                        .accessibilityLabel("FTP 主机地址")
+                }
+                LabeledContent("端口") {
+                    TextField("端口", text: $port).keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing).frame(minHeight: 44)
+                        .accessibilityLabel("FTP 端口")
+                }
+                LabeledContent("用户名") {
+                    TextField("留空匿名", text: $user)
+                        .textInputAutocapitalization(.never).disableAutocorrection(true)
+                        .textContentType(.username)
+                        .multilineTextAlignment(.trailing).frame(minHeight: 44)
+                        .accessibilityLabel("FTP 用户名，留空为匿名")
+                }
+                LabeledContent("密码") {
+                    SecureField("密码", text: $pass)
+                        .textContentType(.password)
+                        .multilineTextAlignment(.trailing).frame(minHeight: 44)
+                        .accessibilityLabel("FTP 密码")
+                }
+                Button { connect() } label: {
+                    if busy {
+                        HStack(spacing: 10) {
+                            ProgressView().accessibilityHidden(true)
+                            Text(busyLabel)
+                        }
+                    } else {
+                        Text("连接")
+                    }
+                }
+                .frame(minHeight: 44)
+                .disabled(host.isEmpty || busy)
+                if !status.isEmpty {
+                    Text(status).font(.footnote)
+                        .foregroundStyle(status.hasPrefix("失败") || status.hasPrefix("下载失败")
+                                         ? Color.red : Color.secondary)
+                }
             }
             if !entries.isEmpty || !path.isEmpty {
                 Section(path.isEmpty ? "/" : path) {
@@ -494,18 +632,22 @@ struct FTPView: View {
                         Button { path = (path as NSString).deletingLastPathComponent; reload() } label: {
                             Label("上一级", systemImage: "arrow.up.left")
                         }
+                        .frame(minHeight: 44)
                     }
                     ForEach(entries) { e in
                         Button { open(e) } label: {
                             Label(e.name, systemImage: e.isDir ? "folder.fill" : "play.rectangle.fill").lineLimit(2)
                         }
+                        .frame(minHeight: 44)
+                        .accessibilityLabel(e.isDir ? "文件夹，\(e.name)" : "视频，\(e.name)")
+                        .accessibilityHint(e.isDir ? "打开这个文件夹" : "下载并播放")
                     }
                 }
             }
         }.navigationTitle("FTP").navigationBarTitleDisplayMode(.inline)
     }
     private func connect() {
-        busy = true; status = ""
+        busy = true; busyLabel = "连接中…"; status = ""
         Task {
             do {
                 try await client.connect(host: host, port: UInt16(port) ?? 21, user: user, pass: pass)
@@ -521,7 +663,7 @@ struct FTPView: View {
     private func open(_ e: FTPEntry) {
         let p = path.isEmpty ? e.name : path + "/" + e.name
         if e.isDir { path = p; reload(); return }
-        busy = true; status = "下载 \(e.name)…"
+        busy = true; busyLabel = "下载中…"; status = "下载 \(e.name)…"
         Task {
             do {
                 let dest = FileManager.default.temporaryDirectory.appendingPathComponent(e.name)
@@ -611,16 +753,40 @@ struct WiFiTransferView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
     @StateObject private var server = WiFiServer()
     @State private var files: [URL] = []
+    @State private var filesLoaded = false
     var body: some View {
         List {
             Section {
-                Text(server.running ? "在同一 Wi-Fi 的电脑/手机浏览器打开：" : "启动中…")
                 if server.running {
-                    Text("http://\(WiFiServer.localIP()):8080").font(.headline).textSelection(.enabled)
+                    Text("在同一 Wi-Fi 的电脑/手机浏览器打开：")
+                    Text("http://\(WiFiServer.localIP()):8080")
+                        .font(.headline.monospaced()).textSelection(.enabled)
+                        .accessibilityLabel("上传地址 http://\(WiFiServer.localIP()):8080")
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView().accessibilityHidden(true)
+                        Text("启动中…")
+                    }
+                    .accessibilityLabel("Wi-Fi 传输启动中")
                 }
                 Text("选择视频上传，传完在本页或「本机档案」里播放。离开本页自动关闭。")
-                    .font(.footnote).foregroundColor(.secondary)
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button("刷新已上传") { files = LocalFilesView.listDocs() }
+                    .frame(minHeight: 44)
+            }
+            if filesLoaded && files.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("暂无已上传视频", systemImage: "wifi")
+                    } description: {
+                        Text("用浏览器打开上面的地址上传，传完点「刷新已上传」。")
+                    } actions: {
+                        Button("刷新已上传") { files = LocalFilesView.listDocs() }
+                            .buttonStyle(.borderedProminent)
+                            .frame(minHeight: 44)
+                    }
+                    .listRowBackground(Color.clear)
+                }
             }
             if !files.isEmpty {
                 Section("已上传 / 本机视频") {
@@ -628,12 +794,15 @@ struct WiFiTransferView: View {
                         Button {
                             onPlay(u, files.map { PlaylistItem(url: $0, title: $0.lastPathComponent) })
                         } label: { Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2) }
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("视频，\(u.lastPathComponent)")
+                        .accessibilityHint("播放这个视频")
                     }
                 }
             }
         }
         .navigationTitle("Wi-Fi 传输").navigationBarTitleDisplayMode(.inline)
-        .onAppear { server.start(); files = LocalFilesView.listDocs() }
+        .onAppear { server.start(); files = LocalFilesView.listDocs(); filesLoaded = true }
         .onDisappear { server.stop() }
         .onChange(of: server.received) { _ in files = LocalFilesView.listDocs() }
     }

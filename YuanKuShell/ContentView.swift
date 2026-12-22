@@ -7,10 +7,21 @@ import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
 
+/// HIG minimum tap target (44pt) for icon / small text buttons.
+private extension View {
+    func higIconTapTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
+    func higTextTapTarget() -> some View {
+        frame(minHeight: 44).contentShape(Rectangle())
+    }
+}
+
 enum ShellTab: Hashable {
     case library
     case smb
     case localFolder(UUID)
+    case localFolders
     case tasks
     case settings
     case add
@@ -104,12 +115,15 @@ struct ContentView: View {
             ZStack(alignment: .bottom) {
                 pageBg.ignoresSafeArea()
                 if serverURL.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "server.rack").font(.system(size: 34))
-                        Text("尚未添加媒体来源").font(.headline)
-                        Text("点击右下角 + 添加源库媒体服务器、SMB 或本机档案。")
-                            .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
-                    }.padding(24)
+                    ContentUnavailableView {
+                        Label("尚未添加媒体来源", systemImage: "externaldrive.fill")
+                    } description: {
+                        Text("添加源库媒体服务器、SMB 或本机档案后，这里会显示你的视频。")
+                    } actions: {
+                        Button("新增储存位置") { showAddStorage = true }
+                            .buttonStyle(.borderedProminent)
+                            .higTextTapTarget()
+                    }
                 } else {
                 WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme)
                     .id(reloadToken)
@@ -134,16 +148,18 @@ struct ContentView: View {
                 }
                 if !serverURL.isEmpty && (serverNotConnected || loadError != nil) {
                     VStack(spacing: 14) {
-                        Image(systemName: "wifi.slash").font(.system(size: 34))
+                        Image(systemName: "wifi.slash").font(.largeTitle)
+                            .accessibilityHidden(true)
                         Text("服务器未连接").font(.headline)
                         Text("请确认电脑已开机、源库服务正在运行，且手机与电脑在同一 Wi-Fi。")
                             .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                         if let loadError {
-                            Text(loadError).font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                            Text(loadError).font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                         }
                         Text(serverURL).font(.footnote).foregroundColor(.secondary)
                         HStack(spacing: 24) {
                             Button("去设置") { selectedTab = .settings }
+                                .higTextTapTarget()
                             Button("重试") {
                                 AppLog.write("server", "retry tapped url=\(serverURL) lastError=\(loadError ?? "none")")
                                 loadError = nil
@@ -152,6 +168,7 @@ struct ContentView: View {
                                 reloadToken = UUID()
                             }
                             .font(.body.weight(.semibold))
+                            .higTextTapTarget()
                         }
                     }
                     .padding(22)
@@ -162,19 +179,30 @@ struct ContentView: View {
             }
             }
             if !smbStore.servers.isEmpty {
-                Tab("SMB", systemImage: "server.rack", value: ShellTab.smb) {
+                // server.rack has no .fill variant; externaldrive.fill
+                // keeps every tab icon in the filled style.
+                Tab("SMB", systemImage: "externaldrive.fill", value: ShellTab.smb) {
                     SMBTabView(store: smbStore) { url, list in playlist = list; playerURL = url }
                             }
             }
-            ForEach(folderStore.folders) { folder in
-                Tab(folder.name, systemImage: "folder.fill", value: ShellTab.localFolder(folder.id)) {
-                    LocalFolderTabView(folder: folder) { url, list in playlist = list; playerURL = url }
+            if folderStore.folders.count > 1 {
+                // Tab overflow: several local folders merge into
+                // one 本机 tab with a folder list inside.
+                Tab("本机", systemImage: "folder.fill", value: ShellTab.localFolders) {
+                    LocalFoldersMergedView(folders: folderStore.folders) { url, list in playlist = list; playerURL = url }
+                }
+            } else {
+                ForEach(folderStore.folders) { folder in
+                    Tab(folder.name, systemImage: "folder.fill", value: ShellTab.localFolder(folder.id)) {
+                        LocalFolderTabView(folder: folder) { url, list in playlist = list; playerURL = url }
+                    }
                 }
             }
             Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
-                GenerationTasksView()
+                GenerationTasksView(onBrowseLibrary: { selectedTab = .library })
             }
             .badge(pregenManager.taskBadgeText.map { Text($0) })
+            .accessibilityLabel(Text(pregenManager.taskBadgeText.map { "任务，任务进度 \($0)" } ?? "任务"))
             Tab("设置", systemImage: "gearshape.fill", value: ShellTab.settings) {
             SettingsTabView(serverURL: $serverURL, bridge: bridge) {
                 AppLog.write("server", "reload from settings url=\(serverURL)")
@@ -188,6 +216,7 @@ struct ContentView: View {
             Tab("新增", systemImage: "plus", value: ShellTab.add, role: addTabRole) {
                 Color.clear
             }
+            .accessibilityLabel(Text("新增储存位置"))
         }
         .onChange(of: selectedTab) { tab in
             if tab == .add {
@@ -216,6 +245,13 @@ struct ContentView: View {
         }
         .onChange(of: smbStore.servers.isEmpty) { empty in
             if empty && selectedTab == .smb { selectedTab = .library }
+        }
+        .onChange(of: folderStore.folders.count) { count in
+            if count > 1, case .localFolder = selectedTab {
+                selectedTab = .localFolders
+            } else if count <= 1, selectedTab == .localFolders {
+                selectedTab = folderStore.folders.first.map { .localFolder($0.id) } ?? .library
+            }
         }
         .sheet(isPresented: $showAddStorage) {
             AddStorageView { url, list in playlist = list; playerURL = url }
@@ -252,17 +288,67 @@ struct ContentView: View {
 }
 
 
+/// Merged 本机 tab shown when more than one local folder is
+/// added, so folders cannot overflow the tab bar. One folder
+/// keeps its own tab (existing behaviour).
+struct LocalFoldersMergedView: View {
+    var folders: [LocalFolder]
+    var onPlay: (URL, [PlaylistItem]) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List(folders) { folder in
+                NavigationLink {
+                    LocalFolderListView(dir: folder.url, title: folder.name, onPlay: onPlay)
+                } label: {
+                    Label(folder.name, systemImage: "folder.fill").lineLimit(2)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("文件夹，\(folder.name)")
+                .accessibilityHint("打开这个文件夹")
+            }
+            .navigationTitle("本机")
+        }
+    }
+}
+
 /// Generation tasks page (build 40, user approved mockup):
 /// the task list lives in its own bottom-nav tab with a
 /// progress badge (e.g. 4/13); the floating progress
 /// capsule/card is gone, so browsing is never covered.
 /// PiP entry stays here; Settings no longer shows tasks.
 struct GenerationTasksView: View {
+    var onBrowseLibrary: () -> Void = {}
     @ObservedObject private var pregenManager = PregenManager.shared
     @State private var confirmClearCompletedTasks = false
+    @State private var confirmCancelGeneration = false
+    @State private var confirmDismissRetained = false
+    @State private var queuedIndexToCancel: Int? = nil
+    @State private var queuedTitleToCancel: String = ""
+
+    private var isCompletelyEmpty: Bool {
+        pregenManager.recentTasks.isEmpty
+            && !pregenManager.generating
+            && !pregenManager.batchActive
+            && pregenManager.batchQueue.isEmpty
+            && !pregenManager.retainedFailed
+    }
 
     var body: some View {
         NavigationStack {
+            Group {
+            if isCompletelyEmpty {
+                ContentUnavailableView {
+                    Label("暂无生成任务", systemImage: "captions.bubble.fill")
+                } description: {
+                    Text("在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
+                } actions: {
+                    Button("去资源库") { onBrowseLibrary() }
+                        .buttonStyle(.borderedProminent)
+                        .higTextTapTarget()
+                }
+            } else {
             List {
                 if pregenManager.generating {
                     Section("正在生成") {
@@ -274,16 +360,17 @@ struct GenerationTasksView: View {
                                      ? pregenManager.batchLabel : "生成字幕中")
                                     .font(.subheadline.weight(.semibold))
                                 Text("\(Int(pregenManager.progress * 100))%")
-                                    .font(.caption).foregroundColor(.secondary)
+                                    .font(.footnote).foregroundColor(.secondary)
                                     .monospacedDigit()
                                 Spacer()
                                 Button { pregenManager.enterPiP() } label: {
                                     Image(systemName: "pip.enter")
+                                        .higIconTapTarget()
                                 }
                                 .accessibilityLabel("任务小窗")
                             }
                             Text(pregenManager.title)
-                                .font(.caption).lineLimit(2)
+                                .font(.subheadline).lineLimit(2)
                             ProgressView(value: pregenManager.progress)
                             if pregenManager.pausedForLive {
                                 // Build 40: realtime subtitles
@@ -292,25 +379,31 @@ struct GenerationTasksView: View {
                                 // generation waits at the next
                                 // chunk boundary; progress and
                                 // the keep-alive PiP stay.
-                                Label("已暂停：实时字幕使用中，关闭实时字幕后自动恢复",
-                                      systemImage: "pause.circle.fill")
-                                    .font(.caption).foregroundColor(.orange)
+                                Label {
+                                    Text("已暂停：实时字幕使用中，关闭实时字幕后自动恢复")
+                                        .foregroundColor(.primary)
+                                } icon: {
+                                    Image(systemName: "pause.circle.fill")
+                                        .foregroundColor(.orange)
+                                }
+                                .font(.footnote)
                             }
                             if !pregenManager.pipNotice.isEmpty {
                                 Text(pregenManager.pipNotice)
-                                    .font(.caption).foregroundColor(.orange)
+                                    .font(.footnote).foregroundColor(.primary)
                             }
                             HStack {
                                 Text(pregenManager.phase.isEmpty
                                      ? "生成中…" : pregenManager.phase)
-                                    .font(.caption).foregroundColor(.secondary)
+                                    .font(.footnote).foregroundColor(.secondary)
                                     .lineLimit(1)
                                 Spacer()
                                 Button(pregenManager.batchActive
-                                       ? "取消整批" : "取消") {
-                                    pregenManager.cancel()
+                                       ? "取消整批" : "取消", role: .destructive) {
+                                    confirmCancelGeneration = true
                                 }
                                 .font(.footnote.weight(.semibold))
+                                .higTextTapTarget()
                             }
                         }
                         .padding(.vertical, 4)
@@ -319,15 +412,19 @@ struct GenerationTasksView: View {
                 if pregenManager.retainedFailed {
                     Section("未完成") {
                         VStack(alignment: .leading, spacing: 6) {
-                            Label("字幕生成未完成（任务已保留）",
-                                  systemImage: "exclamationmark.triangle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.orange)
+                            Label {
+                                Text("字幕生成未完成（任务已保留）")
+                                    .foregroundColor(.primary)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                            }
+                            .font(.subheadline.weight(.semibold))
                             Text(pregenManager.title)
-                                .font(.caption).lineLimit(2)
+                                .font(.subheadline).lineLimit(2)
                             if !pregenManager.errorText.isEmpty {
                                 Text(pregenManager.errorText)
-                                    .font(.caption).foregroundColor(.secondary)
+                                    .font(.footnote).foregroundColor(.secondary)
                                     .lineLimit(3)
                             }
                             HStack(spacing: 16) {
@@ -335,15 +432,18 @@ struct GenerationTasksView: View {
                                     pregenManager.continueRetained()
                                 }
                                 .font(.footnote.weight(.semibold))
+                                .higTextTapTarget()
                                 Button("重新生成") {
                                     pregenManager.regenerateRetained()
                                 }
                                 .font(.footnote.weight(.semibold))
+                                .higTextTapTarget()
                                 Spacer()
-                                Button("取消任务") {
-                                    pregenManager.dismissRetained()
+                                Button("取消任务", role: .destructive) {
+                                    confirmDismissRetained = true
                                 }
-                                .font(.footnote).foregroundColor(.secondary)
+                                .font(.footnote)
+                                .higTextTapTarget()
                             }
                         }
                         .padding(.vertical, 4)
@@ -357,60 +457,57 @@ struct GenerationTasksView: View {
                                 Image(systemName: "clock")
                                     .foregroundColor(.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.title).font(.caption).lineLimit(2)
+                                    Text(item.title).font(.subheadline).lineLimit(2)
                                     Text("排队中 · 第 \(idx + 1) 个")
-                                        .font(.caption2).foregroundColor(.secondary)
+                                        .font(.footnote).foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Button("取消") {
-                                    pregenManager.cancelQueued(at: idx)
+                                Button("取消", role: .destructive) {
+                                    queuedIndexToCancel = idx
+                                    queuedTitleToCancel = item.title
                                 }
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.red)
+                                .font(.footnote.weight(.semibold))
+                                .higTextTapTarget()
+                                .accessibilityLabel("取消排队任务，\(item.title)")
                             }
                         }
                     }
                 }
                 Section {
-                    if pregenManager.recentTasks.isEmpty
-                        && !pregenManager.generating
-                        && !pregenManager.batchActive
-                        && pregenManager.batchQueue.isEmpty
-                        && !pregenManager.retainedFailed {
-                        Text("暂无生成任务。在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
                     ForEach(pregenManager.recentTasks) { rec in
                         HStack(spacing: 10) {
                             Image(systemName: rec.status == "已完成"
                                   ? "checkmark.circle.fill"
-                                  : "exclamationmark.circle")
+                                  : "exclamationmark.circle.fill")
                                 .foregroundColor(rec.status == "已完成"
                                                  ? .green : .orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(rec.title).font(.caption).lineLimit(2)
+                                Text(rec.title).font(.subheadline).lineLimit(2)
                                 Text("\(rec.status) · \(rec.model)")
-                                    .font(.caption2).foregroundColor(.secondary)
+                                    .font(.footnote).foregroundColor(.secondary)
                             }
                             Spacer()
                             if rec.status == "失败" {
                                 Button("重做") { pregenManager.redoFailed(rec) }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(.orange)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.accentColor)
+                                    .higTextTapTarget()
+                                    .accessibilityLabel("重做，\(rec.title)")
                             }
                             if rec.status == "已完成", let vid = rec.videoID,
                                let srt = PregenSubtitleCache.exportSRT(
                                    videoID: vid, title: rec.title) {
                                 ShareLink(item: srt) {
                                     Image(systemName: "square.and.arrow.up")
+                                        .higIconTapTarget()
                                 }
-                                .accessibilityLabel("分享字幕 SRT")
+                                .accessibilityLabel("分享字幕 SRT，\(rec.title)")
                             }
                         }
                     }
                     if !pregenManager.taskListMessage.isEmpty {
                         Text(pregenManager.taskListMessage)
-                            .font(.caption).foregroundColor(.orange)
+                            .font(.footnote).foregroundColor(.primary)
                     }
                 } header: {
                     HStack {
@@ -425,11 +522,14 @@ struct GenerationTasksView: View {
                                 confirmClearCompletedTasks = true
                             } label: {
                                 Image(systemName: "trash")
+                                    .higIconTapTarget()
                             }
                             .accessibilityLabel("清除已完成任务记录")
                         }
                     }
                 }
+            }
+            }
             }
             .navigationTitle("任务")
             .confirmationDialog(
@@ -443,6 +543,49 @@ struct GenerationTasksView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("只清除已完成记录；失败记录保留，可继续点重做。已生成的字幕文件不受影响。")
+            }
+            .confirmationDialog(
+                pregenManager.batchActive ? "取消整批生成？" : "取消生成？",
+                isPresented: $confirmCancelGeneration,
+                titleVisibility: .visible) {
+                Button(pregenManager.batchActive ? "取消整批" : "取消生成",
+                       role: .destructive) {
+                    pregenManager.cancel()
+                }
+                Button("继续生成", role: .cancel) {}
+            } message: {
+                Text(pregenManager.batchActive
+                     ? "当前生成进度将停止，排队中的任务也会一并取消；已完成的字幕不受影响。"
+                     : "当前生成进度将停止；已完成的字幕不受影响。")
+            }
+            .confirmationDialog(
+                "取消这个未完成任务？",
+                isPresented: $confirmDismissRetained,
+                titleVisibility: .visible) {
+                Button("取消任务", role: .destructive) {
+                    pregenManager.dismissRetained()
+                }
+                Button("保留任务", role: .cancel) {}
+            } message: {
+                Text("任务记录将被移除，之后需要重新从视频开始生成；已完成的字幕不受影响。")
+            }
+            .confirmationDialog(
+                "取消排队任务？",
+                isPresented: Binding(
+                    get: { queuedIndexToCancel != nil },
+                    set: { if !$0 { queuedIndexToCancel = nil } }),
+                titleVisibility: .visible) {
+                Button("取消排队", role: .destructive) {
+                    if let idx = queuedIndexToCancel,
+                       idx < pregenManager.batchQueue.count,
+                       pregenManager.batchQueue[idx].title == queuedTitleToCancel {
+                        pregenManager.cancelQueued(at: idx)
+                    }
+                    queuedIndexToCancel = nil
+                }
+                Button("保留排队", role: .cancel) { queuedIndexToCancel = nil }
+            } message: {
+                Text("该视频将从生成队列移除，不影响正在生成和已完成的任务。")
             }
         }
     }
@@ -526,6 +669,12 @@ struct SettingsTabView: View {
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var confirmClearVideoCache = false
+    @State private var confirmClearImageCache = false
+    @State private var sourceToRemove: String = ""
+    @State private var confirmRemoveSource = false
+    @State private var confirmLogout = false
 
 
     private var museGuideText: String {
@@ -561,6 +710,7 @@ struct SettingsTabView: View {
     }
 
     var body: some View {
+        NavigationStack {
         ZStack {
             LinearGradient(
                 colors: colorScheme == .dark
@@ -575,8 +725,6 @@ struct SettingsTabView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    Text("设置").font(.system(size: 40, weight: .bold)).padding(.top, 24)
-
                     categoryHeader("客户端", "")
 
                     card {
@@ -587,7 +735,8 @@ struct SettingsTabView: View {
                             Text("夜间").tag("dark")
                         }
                         .pickerStyle(.segmented)
-                        Text("夜间模式为深色外观；默认跟随系统。外观同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
+                        .frame(minHeight: 44)
+                                                Text("夜间模式为深色外观；默认跟随系统。外观同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
                     }
 
                     card {
@@ -595,8 +744,11 @@ struct SettingsTabView: View {
                         Text("播放时在本机识别原声并翻译为简体或繁体中文字幕。")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                            .font(.footnote).foregroundColor(.secondary)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
                             HStack(spacing: 12) {
                                 Text("字幕管理").foregroundColor(.primary)
@@ -606,6 +758,7 @@ struct SettingsTabView: View {
                                 Image(systemName: "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -618,6 +771,7 @@ struct SettingsTabView: View {
                                 Image(systemName: "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -628,7 +782,11 @@ struct SettingsTabView: View {
 
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: videoPiPEnabled)
                         Toggle("任务小窗", isOn: $pregenPiPEnabled)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
                         .onChange(of: pregenPiPEnabled) { _, on in
                             PregenManager.shared.autoPiPToggleChanged(enabled: on)
                         }
@@ -638,7 +796,7 @@ struct SettingsTabView: View {
                         Divider()
 
                         Button {
-                            withAnimation { showEngineInfo.toggle() }
+                            withAnimation(reduceMotion ? nil : .default) { showEngineInfo.toggle() }
                         } label: {
                             HStack(spacing: 12) {
                                 Text("播放引擎").font(.subheadline.weight(.semibold))
@@ -647,6 +805,7 @@ struct SettingsTabView: View {
                                 Image(systemName: showEngineInfo ? "chevron.down" : "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -659,7 +818,7 @@ struct SettingsTabView: View {
                         Divider()
 
                         Button {
-                            withAnimation { showCacheOptions.toggle() }
+                            withAnimation(reduceMotion ? nil : .default) { showCacheOptions.toggle() }
                             if showCacheOptions {
                                 preCache.refreshUsage()
                                 imageCacheBytes = SMBThumbnails.usageBytes()
@@ -672,12 +831,15 @@ struct SettingsTabView: View {
                                 Image(systemName: showCacheOptions ? "chevron.down" : "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         if showCacheOptions {
                             Toggle("预缓存图片", isOn: $preCacheImagesEnabled)
+                                .font(.body).higTextTapTarget()
+                                .sensoryFeedback(.selection, trigger: preCacheImagesEnabled)
                             Text("开启后 SMB 视频缩略图会提前生成并保存在本机，浏览更快；关闭后只在需要时生成、不写入本机（已缓存的图片保留，可在下面清理）。")
                                 .font(.footnote).foregroundColor(.secondary)
 
@@ -699,15 +861,18 @@ struct SettingsTabView: View {
                                 Text("2 GB").tag(2048)
                                 Text("4 GB").tag(4096)
                             }
+                            .font(.body).frame(minHeight: 44)
                             Picker("行动数据上限", selection: $preCacheCellularSizeMB) {
                                 Text("128 MB").tag(128)
                                 Text("256 MB").tag(256)
                                 Text("512 MB").tag(512)
                                 Text("1 GB").tag(1024)
                             }
+                            .font(.body).frame(minHeight: 44)
                             Button("清理影片预缓存", role: .destructive) {
-                                preCache.clearAll()
+                                confirmClearVideoCache = true
                             }
+                            .higTextTapTarget()
                             Divider()
                             HStack {
                                 Text("图片缓存").foregroundColor(.primary)
@@ -721,10 +886,11 @@ struct SettingsTabView: View {
                                 Text("1 GB").tag(1024)
                                 Text("2 GB").tag(2048)
                             }
+                            .font(.body).frame(minHeight: 44)
                             Button("清理图片缓存", role: .destructive) {
-                                SMBThumbnails.clearAll()
-                                imageCacheBytes = SMBThumbnails.usageBytes()
+                                confirmClearImageCache = true
                             }
+                            .higTextTapTarget()
                             Text("影片预缓存按当前网络自动切换上限（Wi-Fi/行动数据）：播放与字幕音频管线的分段缓存、下一部开头预准备都计入，超限自动清理最旧片段，只缓存片段不缓存整部视频。")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
@@ -743,6 +909,7 @@ struct SettingsTabView: View {
                                 Image(systemName: "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -751,9 +918,10 @@ struct SettingsTabView: View {
                     categoryHeader("媒体服务器", "点源库查看源库媒体服务器的设置，与网页设置同步。")
 
                     card {
-                        Button { withAnimation { showYuanKuSettings.toggle() } } label: {
+                        Button { withAnimation(reduceMotion ? nil : .default) { showYuanKuSettings.toggle() } } label: {
                             HStack(spacing: 12) {
-                                Text("Y").font(.system(size: 18, weight: .bold)).foregroundColor(.white)
+                                Text("Y").font(.headline.weight(.bold)).foregroundColor(.white)
+                                    .accessibilityHidden(true)
                                     .frame(width: 38, height: 38)
                                     .background(Color.black, in: RoundedRectangle(cornerRadius: 9))
                                 VStack(alignment: .leading, spacing: 2) {
@@ -765,6 +933,7 @@ struct SettingsTabView: View {
                                 Image(systemName: showYuanKuSettings ? "chevron.down" : "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -772,17 +941,22 @@ struct SettingsTabView: View {
 
                     if showYuanKuSettings {
                     card {
-                        Label("源库服务器地址", systemImage: "server.rack").font(.headline)
+                        Label("源库服务器地址", systemImage: "externaldrive.fill").font(.headline)
                         TextField("如 192.168.1.10:8765", text: $draft)
                             .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
-                            .padding(12).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                            .textContentType(.URL)
+                            .accessibilityLabel("源库服务器地址")
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                         Text("填你自己源库服务器的 IP:端口（如 192.168.1.10:8765）或完整网址。保存后立即重新加载资源库。")
                             .font(.footnote).foregroundColor(.secondary)
                         HStack {
                             Button("清除") { draft = "" }
+                                .higTextTapTarget()
+                                .accessibilityLabel("清除服务器地址输入")
                             Spacer()
                             Button("保存") { serverURL = ServerSettingsView.normalize(draft); onSave() }
                                 .font(.body.weight(.semibold))
+                                .higTextTapTarget()
                         }
                     }
 
@@ -796,6 +970,7 @@ struct SettingsTabView: View {
                                 .font(.footnote).foregroundColor(.secondary)
                             Button(meRole == "admin" ? "用户管理 ›" : "账号设置 ›") { showUserMgmt = true }
                                 .font(.body.weight(.semibold))
+                                .higTextTapTarget()
                         }
                     }
 
@@ -806,6 +981,7 @@ struct SettingsTabView: View {
                             Text("English").tag("en")
                         }
                         .pickerStyle(.segmented)
+                        .frame(minHeight: 44)
                         .onChange(of: language) { newValue in Task { await setLanguage(newValue) } }
                         Text("与网页设置同步，保存在服务端。").font(.footnote).foregroundColor(.secondary)
                     }
@@ -824,21 +1000,30 @@ struct SettingsTabView: View {
                                 Text(src).font(.footnote).lineLimit(2)
                                 Spacer()
                                 Button(role: .destructive) {
-                                    Task { await removeSource(src) }
-                                } label: { Image(systemName: "minus.circle.fill") }
+                                    sourceToRemove = src
+                                    confirmRemoveSource = true
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .higIconTapTarget()
+                                }
+                                .accessibilityLabel("删除来源文件夹，\(src)")
                             }
                         }
                         HStack {
                             TextField("如 <视频目录>", text: $newSource)
                                 .autocapitalization(.none).disableAutocorrection(true)
-                                .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityLabel("新增来源文件夹路径")
+                                .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                             Button("添加") {
                                 let v = newSource.trimmingCharacters(in: .whitespaces)
                                 guard !v.isEmpty else { return }
                                 Task { if await addSource(v) { newSource = "" } }
                             }
+                            .higTextTapTarget()
                         }
-                        Button(rescanning ? "扫描中…" : "重新扫描") { Task { await rescan() } }.disabled(rescanning)
+                        Button(rescanning ? "扫描中…" : "重新扫描") { Task { await rescan() } }
+                            .disabled(rescanning)
+                            .higTextTapTarget()
                         if !rescanMsg.isEmpty { Text(rescanMsg).font(.footnote).foregroundColor(.secondary) }
                         }
                         if meRole == "user" {
@@ -854,17 +1039,21 @@ struct SettingsTabView: View {
                         HStack {
                             Button("备份到本地") { Task { await backup() } }
                                 .disabled(backupProgress != nil)
+                                .higTextTapTarget()
                             Spacer()
                             Button("下载备份") { Task { await downloadBackup() } }
                                 .disabled(backupName.isEmpty || backupProgress != nil)
+                                .higTextTapTarget()
                             if let backupDownloadURL {
                                 ShareLink(item: backupDownloadURL) { Text("分享备份") }
+                                    .higTextTapTarget()
+                                    .accessibilityLabel("分享备份文件")
                             }
                         }
                         if let backupProgress {
                             VStack(alignment: .leading, spacing: 4) {
                                 ProgressView(value: backupProgress, total: 1.0)
-                                    .tint(.yellow)
+                                    .tint(.accentColor)
                                 Text("\(backupStage) \(Int(backupProgress * 100))%")
                                     .font(.footnote).foregroundColor(.secondary)
                             }
@@ -874,19 +1063,23 @@ struct SettingsTabView: View {
                     } }
 
                     card {
-                        Label("如何用 Muse 操作", systemImage: "sparkles").font(.headline)
+                        Label("如何用 Muse 操作", systemImage: "doc.on.doc.fill").font(.headline)
                         Text("把下面整段说明复制给你的 Muse，它就能帮你操作你自己的源库。服务器地址已自动填好，尖括号里换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
                             UIPasteboard.general.string = museGuideText
                             guideCopied = true
-                        }.font(.body.weight(.semibold))
+                        }
+                        .font(.body.weight(.semibold))
+                        .higTextTapTarget()
+                        .sensoryFeedback(.success, trigger: guideCopied)
                         DisclosureGroup("查看说明全文") {
                             Text(museGuideText)
-                                .font(.caption)
+                                .font(.footnote)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .font(.body).frame(minHeight: 44)
                     }
 
                     }
@@ -896,6 +1089,7 @@ struct SettingsTabView: View {
                         Text("·")
                         Button("开源许可") { showLicenses = true }
                             .buttonStyle(.plain)
+                            .higTextTapTarget()
                     }
                     .font(.footnote).foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -908,6 +1102,45 @@ struct SettingsTabView: View {
             // 设置 refresh by pulling down at the top, instead of
             // force-refreshing on every tab switch.
             .refreshable { await forceRefresh() }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbarBackground(.hidden, for: .navigationBar)
+        }
+        .confirmationDialog(
+            "清理影片预缓存？",
+            isPresented: $confirmClearVideoCache,
+            titleVisibility: .visible) {
+            Button("清理影片预缓存", role: .destructive) {
+                preCache.clearAll()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除本机已缓存的影片片段（当前 \(preCache.usageText)），不删除服务器上的视频；之后播放时会重新缓存。")
+        }
+        .confirmationDialog(
+            "清理图片缓存？",
+            isPresented: $confirmClearImageCache,
+            titleVisibility: .visible) {
+            Button("清理图片缓存", role: .destructive) {
+                SMBThumbnails.clearAll()
+                imageCacheBytes = SMBThumbnails.usageBytes()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除本机已缓存的 SMB 缩略图（当前 \(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))），不删除原视频；之后浏览时会重新生成。")
+        }
+        .confirmationDialog(
+            "删除来源文件夹「\(sourceToRemove)」？",
+            isPresented: $confirmRemoveSource,
+            titleVisibility: .visible) {
+            Button("删除来源文件夹", role: .destructive) {
+                let src = sourceToRemove
+                Task { await removeSource(src) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只从媒体来源中移除这个文件夹，不删除文件夹里的任何视频文件；移除后资源库将不再显示其中的视频，需要时可重新添加并扫描。")
+        }
         }
         .onAppear { Task { await forceRefresh() } }
         .sheet(isPresented: $showUserMgmt) { userMgmtSheet }
@@ -953,16 +1186,13 @@ struct SettingsTabView: View {
             Text("1 年").tag("365")
             Text("自定义日期").tag("custom")
         }
+        .font(.body).frame(minHeight: 44)
     }
 
     private var userMgmtSheet: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text(meRole == "admin" ? "用户管理" : "账号设置").font(.title2.weight(.bold))
-                    Spacer()
-                    Button("关闭") { showUserMgmt = false }
-                }
                 Text("当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
                     .font(.footnote).foregroundColor(.secondary)
                 if !status.isEmpty {
@@ -971,41 +1201,67 @@ struct SettingsTabView: View {
                 if meRole == "admin" {
                     Button("授权管理 ›") { showAuthMgmt = true }
                         .font(.body.weight(.semibold))
+                        .higTextTapTarget()
                     Divider()
                 }
                 if !meName.isEmpty {
                     SecureField("当前密码", text: $ownCurrentPassword)
-                        .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .textContentType(.password)
+                        .accessibilityLabel("当前密码")
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                     SecureField("新密码（至少 6 位）", text: $ownNewPassword)
-                        .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .textContentType(.newPassword)
+                        .accessibilityLabel("新密码，至少 6 位")
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                     SecureField("再次填写新密码", text: $ownConfirmPassword)
-                        .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .textContentType(.newPassword)
+                        .accessibilityLabel("再次填写新密码")
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                     if !ownConfirmPassword.isEmpty && ownConfirmPassword != ownNewPassword {
-                        Text("两次填写的新密码不一致").font(.footnote).foregroundColor(.red)
+                        Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                     }
                     HStack {
                         Spacer()
                         Button("保存修改") { Task { await changeOwnPassword() } }
+                            .higTextTapTarget()
                     }
-                    Button("退出登录", role: .destructive) { showUserMgmt = false; Task { await logout() } }
+                    Button("退出登录", role: .destructive) { confirmLogout = true }
+                        .higTextTapTarget()
                 }
             }
             .padding(20)
         }
+        .navigationTitle(meRole == "admin" ? "用户管理" : "账号设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { showUserMgmt = false }
+                    .higTextTapTarget()
+            }
+        }
+        .confirmationDialog(
+            "退出登录？",
+            isPresented: $confirmLogout,
+            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) {
+                showUserMgmt = false
+                Task { await logout() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出后需要重新登录才能浏览和播放；本机已生成的字幕和缓存不受影响。")
+        }
         .sheet(isPresented: $showAuthMgmt) { authMgmtSheet }
+        }
     }
 
     // Next-next level: 授权管理 — per-user 改用户名/改密码, role,
     // authorization duration, delete; 新建用户 below. Own 修改密码/logout
     // stay in the previous level (用户管理 / 账号设置).
     private var authMgmtSheet: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("授权管理").font(.title2.weight(.bold))
-                    Spacer()
-                    Button("关闭") { showAuthMgmt = false }
-                }
                 if !status.isEmpty {
                     Text(status).font(.footnote).foregroundColor(.secondary)
                 }
@@ -1019,18 +1275,28 @@ struct SettingsTabView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(name).font(.body.weight(.semibold))
                                     Text((legacy ? "主管理员" : (role == "admin" ? "管理员" : "普通用户")) + (expiryText(u).isEmpty ? "" : " · " + expiryText(u)))
-                                        .font(.caption).foregroundColor(.secondary)
+                                        .font(.footnote).foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Button("改用户名") { renameUserName = name; renameNewName = name }.font(.footnote)
-                                Button("改密码") { resetUserName = name; resetPassword = ""; resetConfirmPassword = "" }.font(.footnote)
+                                Button("改用户名") { renameUserName = name; renameNewName = name }
+                                    .font(.footnote).higTextTapTarget()
+                                    .accessibilityLabel("改用户名，\(name)")
+                                Button("改密码") { resetUserName = name; resetPassword = ""; resetConfirmPassword = "" }
+                                    .font(.footnote).higTextTapTarget()
+                                    .accessibilityLabel("改密码，\(name)")
                                 if !legacy && name != meName {
                                     Button(role == "admin" ? "设为普通" : "设为管理员") {
                                         Task { await manageUser(action: "setRole", username: name, role: role == "admin" ? "user" : "admin") }
-                                    }.font(.footnote)
+                                    }
+                                    .font(.footnote).higTextTapTarget()
+                                    .accessibilityLabel("\(role == "admin" ? "设为普通用户" : "设为管理员")，\(name)")
                                     Button(role: .destructive) {
                                         userToDelete = name; confirmDeleteUser = true
-                                    } label: { Image(systemName: "trash") }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .higIconTapTarget()
+                                    }
+                                    .accessibilityLabel("删除用户，\(name)")
                                 }
                             }
                             if role != "admin" {
@@ -1043,14 +1309,19 @@ struct SettingsTabView: View {
                                             DatePicker("到期时间", selection: Binding(
                                                 get: { expiryDate[name] ?? Date().addingTimeInterval(30 * 86400) },
                                                 set: { expiryDate[name] = $0 }))
+                                            .font(.body).frame(minHeight: 44)
                                         }
                                         Button("保存授权") {
                                             let epoch = expiryEpoch(duration: expiryDuration[name] ?? "30",
                                                                     custom: expiryDate[name] ?? Date().addingTimeInterval(30 * 86400))
                                             Task { await manageUser(action: "setExpiry", username: name, expiry: epoch) }
-                                        }.font(.body.weight(.semibold))
+                                        }
+                                        .font(.body.weight(.semibold))
+                                        .higTextTapTarget()
+                                        .accessibilityLabel("保存授权，\(name)")
                                     }
-                                }.font(.footnote)
+                                }
+                                .font(.body).frame(minHeight: 44)
                             }
                     }
                     Divider()
@@ -1059,10 +1330,13 @@ struct SettingsTabView: View {
                     HStack {
                         TextField("把 \(renameUserName) 改为（字母/数字/._-）", text: $renameNewName)
                             .autocapitalization(.none).disableAutocorrection(true)
-                            .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            .textContentType(.username)
+                            .accessibilityLabel("新用户名")
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                         Button("保存用户名") {
                             Task { await manageUser(action: "rename", username: renameUserName, newUsername: renameNewName.trimmingCharacters(in: .whitespaces)) }
                         }
+                        .higTextTapTarget()
                     }
                     Text("改名后该用户现有登录失效，需用新用户名重新登录。")
                         .font(.footnote).foregroundColor(.secondary)
@@ -1070,11 +1344,15 @@ struct SettingsTabView: View {
                 if !resetUserName.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         SecureField("给 \(resetUserName) 的新密码（至少 6 位）", text: $resetPassword)
-                            .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            .textContentType(.newPassword)
+                            .accessibilityLabel("给 \(resetUserName) 的新密码，至少 6 位")
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                         SecureField("再次填写新密码", text: $resetConfirmPassword)
-                            .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            .textContentType(.newPassword)
+                            .accessibilityLabel("再次填写新密码")
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                         if !resetConfirmPassword.isEmpty && resetConfirmPassword != resetPassword {
-                            Text("两次填写的新密码不一致").font(.footnote).foregroundColor(.red)
+                            Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                         }
                         HStack {
                             Spacer()
@@ -1085,13 +1363,23 @@ struct SettingsTabView: View {
                                     Task { await manageUser(action: "setPassword", username: resetUserName, password: resetPassword) }
                                 }
                             }
+                            .higTextTapTarget()
                         }
                     }
                 }
                     Button("新建用户 ›") { showNewUser = true }
                         .font(.body.weight(.semibold))
+                        .higTextTapTarget()
             }
             .padding(20)
+        }
+        .navigationTitle("授权管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { showAuthMgmt = false }
+                    .higTextTapTarget()
+            }
         }
         .sheet(isPresented: $showNewUser) { newUserSheet }
         .confirmationDialog("删除用户 \(userToDelete)？", isPresented: $confirmDeleteUser, titleVisibility: .visible) {
@@ -1099,40 +1387,48 @@ struct SettingsTabView: View {
                 Task { await manageUser(action: "delete", username: userToDelete) }
             }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text("该账号将被永久删除，无法恢复，现有登录立即失效。")
+        }
         }
     }
 
 
     // Next level under 授权管理: 新建用户 — add-user form only.
     private var newUserSheet: some View {
+        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("新建用户").font(.title2.weight(.bold))
-                    Spacer()
-                    Button("关闭") { showNewUser = false }
-                }
                 if !status.isEmpty {
                     Text(status).font(.footnote).foregroundColor(.secondary)
                 }
                 TextField("新用户名（字母/数字/._-）", text: $newUserName)
                     .autocapitalization(.none).disableAutocorrection(true)
-                    .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .textContentType(.username)
+                    .accessibilityLabel("新用户名")
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                 SecureField("新用户密码（至少 6 位）", text: $newUserPassword)
-                    .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .textContentType(.newPassword)
+                    .accessibilityLabel("新用户密码，至少 6 位")
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                 SecureField("再次填写新密码", text: $newUserConfirmPassword)
-                    .padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    .textContentType(.newPassword)
+                    .accessibilityLabel("再次填写新密码")
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
                 if !newUserConfirmPassword.isEmpty && newUserConfirmPassword != newUserPassword {
-                    Text("两次填写的新密码不一致").font(.footnote).foregroundColor(.red)
+                    Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                 }
                 Picker("角色", selection: $newUserRole) {
                     Text("普通用户").tag("user")
                     Text("管理员").tag("admin")
-                }.pickerStyle(.segmented)
+                }
+                .pickerStyle(.segmented)
+                .frame(minHeight: 44)
                 if newUserRole != "admin" {
                     durationPicker($newUserDuration)
                     if newUserDuration == "custom" {
                         DatePicker("到期时间", selection: $newUserCustomDate)
+                            .font(.body).frame(minHeight: 44)
                     }
                 }
                 HStack {
@@ -1147,12 +1443,23 @@ struct SettingsTabView: View {
                                 if newUserName.isEmpty { showNewUser = false }
                             }
                         }
-                    }.font(.body.weight(.semibold))
+                    }
+                    .font(.body.weight(.semibold))
+                    .higTextTapTarget()
                 }
                 Text("普通用户可浏览、播放、评分和报告问题；删除视频、来源文件夹、备份和用户管理仅管理员。授权到期后普通用户不能登录，现有会话立即失效。")
                     .font(.footnote).foregroundColor(.secondary)
             }
             .padding(20)
+        }
+        .navigationTitle("新建用户")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { showNewUser = false }
+                    .higTextTapTarget()
+            }
+        }
         }
     }
 
@@ -1172,7 +1479,7 @@ struct SettingsTabView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(18)
             .foregroundColor(.primary)
-            .background((colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.78)),
+            .background(Color(.secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 24))
             .overlay(RoundedRectangle(cornerRadius: 24)
                 .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 1))
@@ -1741,19 +2048,29 @@ struct ServerSettingsView: View {
     @State private var draft: String = ""
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             Form {
                 Section(header: Text("源库服务器地址")) {
                     TextField("如 192.168.1.10:8765", text: $draft)
                         .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
+                        .textContentType(.URL)
+                        .accessibilityLabel("源库服务器地址")
+                        .frame(minHeight: 44)
                 }
-                Section { Button("清除") { draft = "" } }
+                Section {
+                    Button("清除") { draft = "" }
+                        .higTextTapTarget()
+                        .accessibilityLabel("清除服务器地址输入")
+                }
             }
             .navigationTitle(title)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.higTextTapTarget()
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { serverURL = Self.normalize(draft); onSave(); dismiss() }
+                        .higTextTapTarget()
                 }
             }
             .onAppear { draft = serverURL }
@@ -2020,7 +2337,10 @@ struct WebView: UIViewRepresentable {
                         region: region, rel: rel)
                 }
                 AppLog.write("pregen", "batch bridge received items=\(items.count)")
-                Task { @MainActor in PregenManager.shared.startBatch(items) }
+                Task { @MainActor in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    PregenManager.shared.startBatch(items)
+                }
                 return
             }
             guard message.name == "yuankuSubtitleBadge",
@@ -2228,7 +2548,7 @@ struct LicensesView: View {
         ("Apple Speech / Translation", "Apple 系统框架", "实时 AI 字幕的识别与翻译由 iOS 系统端侧模型完成，模型由系统管理，不随 App 分发。"),
     ]
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List(Array(items.enumerated()), id: \.offset) { _, item in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.0).font(.headline)
@@ -2237,7 +2557,11 @@ struct LicensesView: View {
                 }.padding(.vertical, 4)
             }
             .navigationTitle("开源许可")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }.higTextTapTarget()
+                }
+            }
         }
     }
 }

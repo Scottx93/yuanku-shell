@@ -62,31 +62,63 @@ struct AppLogView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var log = AppLog.shared
     @State private var copied = false
+    @State private var showClearConfirm = false
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(log.entries.isEmpty ? "暂无日志。播放视频并开启 AI 字幕后，这里会记录字幕管线状态。"
-                                         : log.text)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+            Group {
+                if log.entries.isEmpty {
+                    ContentUnavailableView {
+                        Label("暂无日志", systemImage: "doc.text.magnifyingglass")
+                    } description: {
+                        Text("播放视频并开启 AI 字幕后，这里会记录字幕管线状态。")
+                    }
+                } else {
+                    ScrollView {
+                        Text(log.text)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .accessibilityLabel("App 日志，共 \(log.entries.count) 条")
+                    }
+                }
             }
             .navigationTitle("App 日志")
             .navigationBarTitleDisplayMode(.inline)
+            .sensoryFeedback(.success, trigger: copied) { _, new in new }
+            .confirmationDialog("清空 App 日志？",
+                                isPresented: $showClearConfirm,
+                                titleVisibility: .visible) {
+                Button("清空日志", role: .destructive) { log.clear(); copied = false }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除本机保存的全部日志，无法恢复。需要留存时请先复制或分享导出。")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("清空", role: .destructive) { log.clear() }
+                    Button("清空", role: .destructive) { showClearConfirm = true }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .disabled(log.entries.isEmpty)
+                        .accessibilityHint("清空前会再次确认")
                 }
                 ToolbarItemGroup(placement: .confirmationAction) {
                     Button(copied ? "已复制" : "复制") {
                         UIPasteboard.general.string = log.text
                         copied = true
                     }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(log.entries.isEmpty)
+                    .accessibilityLabel(copied ? "日志已复制" : "复制日志")
                     ShareLink(item: log.exportURL()) {
                         Image(systemName: "square.and.arrow.up")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .disabled(log.entries.isEmpty)
+                    .accessibilityLabel("分享日志")
                     Button("完成") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
                 }
             }
         }

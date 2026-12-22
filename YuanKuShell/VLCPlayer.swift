@@ -1011,6 +1011,11 @@ struct VLCDrawableView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let v = UIView()
         v.backgroundColor = .black
+        // The video surface itself carries no controls (they are
+        // overlaid by the player view); keep it out of the
+        // VoiceOver order so the controls stay reachable.
+        v.isAccessibilityElement = false
+        v.accessibilityElementsHidden = true
         v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         engine.attachDrawableHost(v)
         return v

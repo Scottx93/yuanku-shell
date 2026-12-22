@@ -763,11 +763,13 @@ struct SMBThumbnailView: View {
                     .scaledToFill()
             } else {
                 Image(systemName: "play.rectangle.fill")
-                    .foregroundColor(.secondary)
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(width: 96, height: 54)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityHidden(true)
         .task(id: path) {
             image = await SMBThumbnails.image(config: config, share: share, path: path, entry: entry)
         }
@@ -800,58 +802,104 @@ struct SMBTabView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("SMB").font(.system(size: 40, weight: .bold))
-                        Spacer()
-                        Button { adding = true } label: {
-                            Image(systemName: "plus.circle.fill").font(.title2)
+                    if sorted.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有 SMB 服务器", systemImage: "server.rack")
+                        } description: {
+                            Text("添加局域网里的 SMB 服务器后，就能在这里浏览共享文件夹并播放视频。密码只保存在本机钥匙串。")
+                        } actions: {
+                            Button("添加 SMB 服务器") { adding = true }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
                         }
-                        .accessibilityLabel("新增网络储存")
-                    }
-                    HStack {
-                        Text("储存位置").font(.subheadline).foregroundColor(.secondary)
-                        Spacer()
-                        Menu {
-                            Button("按名称") { sortByName = true }
-                            Button("按添加时间") { sortByName = false }
-                        } label: {
-                            Text("排序").font(.subheadline).foregroundColor(.secondary)
-                        }
-                    }
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                        GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                        ForEach(sorted) { server in
-                            NavigationLink {
-                                SMBBrowseView(config: server,
-                                              share: server.share.isEmpty ? nil : server.share,
-                                              path: server.path)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
+                    } else {
+                        HStack {
+                            Text("储存位置").font(.subheadline).foregroundStyle(.secondary)
+                            Spacer()
+                            Menu {
+                                Button { sortByName = true } label: {
+                                    if sortByName {
+                                        Label("按名称", systemImage: "checkmark")
+                                    } else {
+                                        Text("按名称")
+                                    }
+                                }
+                                Button { sortByName = false } label: {
+                                    if !sortByName {
+                                        Label("按添加时间", systemImage: "checkmark")
+                                    } else {
+                                        Text("按添加时间")
+                                    }
+                                }
                             } label: {
-                                SMBServerCard(server: server, status: testStatus[server.id])
+                                HStack(spacing: 4) {
+                                    Text("排序").font(.subheadline)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.caption)
+                                        .accessibilityHidden(true)
+                                }
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button { editing = server } label: {
-                                    Label("编辑", systemImage: "pencil")
+                            .accessibilityLabel("排序")
+                            .accessibilityValue(sortByName ? "按名称" : "按添加时间")
+                        }
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                            GridItem(.flexible(), spacing: 14)], spacing: 14) {
+                            ForEach(sorted) { server in
+                                NavigationLink {
+                                    SMBBrowseView(config: server,
+                                                  share: server.share.isEmpty ? nil : server.share,
+                                                  path: server.path)
+                                } label: {
+                                    SMBServerCard(server: server, status: testStatus[server.id])
                                 }
-                                Button { test(server) } label: {
-                                    Label("连接测试", systemImage: "bolt.horizontal.circle")
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(cardAccessibilityLabel(server))
+                                .accessibilityHint("打开这个服务器")
+                                .accessibilityActions {
+                                    Button("编辑") { editing = server }
+                                    Button("连接测试") { test(server) }
+                                    Button("删除", role: .destructive) { pendingDelete = server }
                                 }
-                                Button(role: .destructive) { pendingDelete = server } label: {
-                                    Label("删除", systemImage: "trash")
+                                .contextMenu {
+                                    Button { editing = server } label: {
+                                        Label("编辑", systemImage: "pencil")
+                                    }
+                                    Button { test(server) } label: {
+                                        Label("连接测试", systemImage: "bolt.horizontal.circle")
+                                    }
+                                    Button(role: .destructive) { pendingDelete = server } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
+                        Text("长按卡片可编辑、连接测试或删除。密码只保存在本机钥匙串。")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("长按卡片可编辑、连接测试或删除。密码只保存在本机钥匙串。")
-                        .font(.footnote).foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 24)
                 .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationBarHidden(true)
+            .navigationTitle("SMB")
+            .navigationBarTitleDisplayMode(.large)
+            .sensoryFeedback(.selection, trigger: sortByName)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { adding = true } label: {
+                        Image(systemName: "plus.circle.fill").font(.title2)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("新增网络储存")
+                }
+            }
         }
         .sheet(isPresented: $adding) {
             AddStorageView(onPlay: onPlay)
@@ -871,6 +919,12 @@ struct SMBTabView: View {
         } message: {
             Text("只删除 App 里的连接配置和钥匙串密码，不删除服务器上的文件。")
         }
+    }
+
+    private func cardAccessibilityLabel(_ server: SMBServerConfig) -> String {
+        var parts = ["SMB 服务器", server.displayName, server.subtitle]
+        if let status = testStatus[server.id], !status.isEmpty { parts.append(status) }
+        return parts.joined(separator: "，")
     }
 
     private func test(_ server: SMBServerConfig) {
@@ -893,15 +947,21 @@ struct SMBServerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Image(systemName: "server.rack")
-                .font(.system(size: 30))
-                .foregroundColor(.teal)
+                .font(.title)
+                .foregroundStyle(.teal)
+                .accessibilityHidden(true)
             Spacer(minLength: 24)
-            Text(server.displayName).font(.headline).foregroundColor(.primary)
+            Text(server.displayName).font(.headline).foregroundStyle(.primary)
                 .lineLimit(1)
-            Text(server.subtitle).font(.caption).foregroundColor(.secondary)
+            Text(server.subtitle).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(2)
             if let status, !status.isEmpty {
-                Text(status).font(.caption2).foregroundColor(.secondary).lineLimit(2)
+                HStack(spacing: 4) {
+                    if status == "测试中…" {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    }
+                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
         }
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
@@ -997,28 +1057,90 @@ struct SMBBrowseView: View {
     var body: some View {
         List {
             if loading {
-                HStack { ProgressView(); Text("连接中…").foregroundColor(.secondary) }
-            } else if !errorText.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(errorText).font(.footnote).foregroundColor(.red)
-                    Button("重试") { Task { await load() } }
+                HStack(spacing: 10) {
+                    ProgressView().accessibilityHidden(true)
+                    Text("连接中…").foregroundStyle(.secondary)
                 }
+                .frame(minHeight: 44)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("正在连接 SMB 服务器")
+            } else if !errorText.isEmpty {
+                ContentUnavailableView {
+                    Label("连接失败", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorText)
+                } actions: {
+                    Button("重试") { Task { await load() } }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             } else if share == nil {
                 if displayedShares.isEmpty {
-                    Text(searchText.isEmpty ? "没有发现共享文件夹" : "没有匹配的共享文件夹")
-                        .foregroundColor(.secondary)
+                    if searchText.isEmpty {
+                        ContentUnavailableView {
+                            Label("没有发现共享文件夹", systemImage: "externaldrive.badge.questionmark")
+                        } description: {
+                            Text("服务器没有返回可浏览的共享文件夹。")
+                        } actions: {
+                            Button("重新连接") { Task { await load() } }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    } else {
+                        ContentUnavailableView {
+                            Label("没有匹配的共享文件夹", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("没有与「\(searchText)」匹配的共享文件夹。")
+                        } actions: {
+                            Button("清除搜索") { searchText = "" }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
                 }
                 ForEach(displayedShares, id: \.self) { name in
                     NavigationLink {
                         SMBBrowseView(config: config, share: name, path: config.path)
                     } label: {
                         Label(name, systemImage: "externaldrive.connected.to.line.below")
+                            .frame(minHeight: 44)
                     }
+                    .accessibilityLabel("共享文件夹，\(name)")
+                    .accessibilityHint("打开这个共享文件夹")
                 }
             } else {
                 if displayed.isEmpty {
-                    Text(searchText.isEmpty ? "这个文件夹是空的" : "当前文件夹没有匹配项")
-                        .foregroundColor(.secondary)
+                    if searchText.isEmpty {
+                        ContentUnavailableView {
+                            Label("这个文件夹是空的", systemImage: "folder")
+                        } description: {
+                            Text("里面没有可浏览的文件夹或视频。")
+                        } actions: {
+                            Button("刷新") { Task { await load() } }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    } else {
+                        ContentUnavailableView {
+                            Label("没有匹配项", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("当前文件夹没有与「\(searchText)」匹配的项目。")
+                        } actions: {
+                            Button("清除搜索") { searchText = "" }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
                 }
                 ForEach(displayed) { entry in
                     if entry.isDirectory {
@@ -1028,17 +1150,24 @@ struct SMBBrowseView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "folder.fill")
-                                    .font(.title2).foregroundColor(.accentColor)
+                                    .font(.title2).foregroundStyle(.tint)
                                     .frame(width: 96, height: 54)
+                                    .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.name).foregroundColor(.primary).lineLimit(2)
+                                    Text(entry.name).foregroundStyle(.primary).lineLimit(2)
                                     if let modified = entry.modified {
                                         Text(Self.dateText(modified))
-                                            .font(.caption).foregroundColor(.secondary)
+                                            .font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
+                                Spacer(minLength: 0)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("文件夹，\(entry.name)")
+                        .accessibilityHint("打开这个文件夹")
+                        .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
                     } else if entry.isVideo {
                         Button { play(entry) } label: {
@@ -1049,23 +1178,35 @@ struct SMBBrowseView: View {
                                                      entry: entry)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.name).foregroundColor(.primary).lineLimit(2)
+                                    Text(entry.name).foregroundStyle(.primary).lineLimit(2)
                                     Text(metaText(entry))
-                                        .font(.caption).foregroundColor(.secondary)
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
+                                Spacer(minLength: 0)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))")
+                        .accessibilityHint("播放这个视频")
+                        .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
                     } else {
                         HStack(spacing: 12) {
-                            Image(systemName: "doc").foregroundColor(.secondary)
+                            Image(systemName: "doc").font(.title3).foregroundStyle(.secondary)
                                 .frame(width: 96, height: 54)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.name).foregroundColor(.secondary).lineLimit(2)
+                                Text(entry.name).foregroundStyle(.secondary).lineLimit(2)
                                 Text(metaText(entry))
-                                    .font(.caption).foregroundColor(.secondary)
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
+                            Spacer(minLength: 0)
                         }
+                        .frame(minHeight: 44)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("文件，\(entry.name)，\(metaText(entry))，不支持播放")
+                        .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
                     }
                 }
@@ -1075,6 +1216,7 @@ struct SMBBrowseView: View {
             get: { renameEntry != nil },
             set: { if !$0 { renameEntry = nil } })) {
             TextField("新名称", text: $renameText)
+                .accessibilityLabel("新名称")
             Button("取消", role: .cancel) { renameEntry = nil }
             Button("确定") {
                 if let entry = renameEntry { performRename(entry) }
@@ -1140,8 +1282,10 @@ struct SMBBrowseView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.up.arrow.down.circle")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("排序")
+                .accessibilityLabel("排序与刷新")
             }
         }
         .refreshable { await load() }
@@ -1164,6 +1308,16 @@ struct SMBBrowseView: View {
         } label: {
             Label("删除", systemImage: "trash")
         }
+    }
+
+    /// VoiceOver equivalent of the long-press file menu.
+    @ViewBuilder
+    private func fileAccessibilityActions(_ entry: SMBEntry) -> some View {
+        Button("重命名") {
+            renameText = entry.name
+            renameEntry = entry
+        }
+        Button("删除", role: .destructive) { deleteEntry = entry }
     }
 
     private func performRename(_ entry: SMBEntry) {
@@ -1280,28 +1434,48 @@ struct SMBSettingsView: View {
             List {
                 if store.servers.isEmpty {
                     Section {
-                        VStack(alignment: .leading, spacing: 6) {
+                        ContentUnavailableView {
                             Label("还没有 SMB 服务器", systemImage: "server.rack")
-                                .font(.subheadline.weight(.semibold))
+                        } description: {
                             Text("添加后，底部导航栏会自动出现 SMB 页签，可直接浏览共享文件夹播放。")
-                                .font(.footnote).foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        } actions: {
+                            Button("添加 SMB 服务器") { adding = true }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minHeight: 44)
                         }
-                        .padding(.vertical, 4)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
                 }
                 ForEach(store.servers) { server in
                     HStack(spacing: 12) {
-                        Image(systemName: "server.rack").foregroundColor(.teal)
+                        Image(systemName: "server.rack").font(.title3)
+                            .foregroundStyle(.teal)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(server.displayName)
-                            Text(server.subtitle).font(.caption).foregroundColor(.secondary)
+                            Text(server.subtitle).font(.caption).foregroundStyle(.secondary)
                             if let status = testStatus[server.id], !status.isEmpty {
-                                Text(status).font(.caption2).foregroundColor(.secondary)
+                                HStack(spacing: 4) {
+                                    if status == "测试中…" {
+                                        ProgressView().controlSize(.small)
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(status).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
                         Spacer()
                         Button("编辑") { editing = server }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .accessibilityLabel("编辑 \(server.displayName)")
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityActions {
+                        Button("编辑") { editing = server }
+                        Button("连接测试") { test(server) }
+                        Button("删除", role: .destructive) { pendingDelete = server }
                     }
                     .contextMenu {
                         Button { editing = server } label: { Label("编辑", systemImage: "pencil") }
@@ -1317,6 +1491,7 @@ struct SMBSettingsView: View {
                     Button { adding = true } label: {
                         Label("添加 SMB 服务器", systemImage: "plus.circle.fill")
                     }
+                    .frame(minHeight: 44)
                 } footer: {
                     Text("支持 SMB2/3。共享名称留空时先列出服务器上的共享文件夹；填写后直接打开。密码只保存在本机钥匙串，不写入设置文件。")
                         .fixedSize(horizontal: false, vertical: true)
@@ -1327,6 +1502,7 @@ struct SMBSettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
                 }
             }
         }
@@ -1383,6 +1559,7 @@ struct SMBEditView: View {
     // its text field, and focus is logged for diagnosis.
     private enum Field: Hashable { case address, username, password, name, port, share, path, domain }
     @FocusState private var focusedField: Field?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
@@ -1391,12 +1568,19 @@ struct SMBEditView: View {
                     field("地址") {
                         TextField("如 192.168.1.10", text: $config.address)
                             .keyboardType(.URL)
+                            .textContentType(.URL)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("SMB 服务器地址")
                             .focused($focusedField, equals: .address)
                     }
                     .onTapGesture { focusedField = .address }
-                    Text("登录").font(.subheadline).foregroundColor(.secondary)
+                    Text("登录").font(.subheadline).foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
                     field("用户名") {
                         TextField("留空为访客 guest", text: $config.username)
+                            .textContentType(.username)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("用户名，留空为访客 guest")
                             .focused($focusedField, equals: .username)
                     }
                     .onTapGesture { focusedField = .username }
@@ -1404,52 +1588,80 @@ struct SMBEditView: View {
                         HStack {
                             if showPassword {
                                 TextField("", text: $password)
+                                    .textContentType(.password)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("密码")
                                     .focused($focusedField, equals: .password)
                             } else {
                                 SecureField("", text: $password)
+                                    .textContentType(.password)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("密码")
                                     .focused($focusedField, equals: .password)
                             }
                             Button { showPassword.toggle() } label: {
                                 Image(systemName: showPassword ? "eye.slash" : "eye")
-                                    .foregroundColor(.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
                         }
                     }
-                    Text("名称").font(.subheadline).foregroundColor(.secondary)
+                    Text("名称").font(.subheadline).foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
                     field(nil) {
                         TextField("SMB", text: $config.name)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("服务器名称")
                             .focused($focusedField, equals: .name)
                     }
                     .onTapGesture { focusedField = .name }
 
                     VStack(alignment: .leading, spacing: 14) {
                         Button {
-                            withAnimation { showAdvanced.toggle() }
+                            withAnimation(reduceMotion ? nil : .default) {
+                                showAdvanced.toggle()
+                            }
                         } label: {
                             HStack {
-                                Text("进阶设定").font(.headline).foregroundColor(.primary)
+                                Text("进阶设定").font(.headline).foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: showAdvanced ? "chevron.up" : "chevron.down")
-                                    .foregroundColor(.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("进阶设定")
+                        .accessibilityValue(showAdvanced ? "已展开" : "已收起")
+                        .accessibilityHint(showAdvanced ? "收起进阶设定" : "展开进阶设定")
                         if showAdvanced {
                             advancedRow("端口") {
                                 TextField("445", text: $portText).keyboardType(.numberPad)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("端口")
                                     .focused($focusedField, equals: .port)
                             }
                             advancedRow("共享名称") {
                                 TextField("选填", text: $config.share)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("共享名称，选填")
                                     .focused($focusedField, equals: .share)
                             }
                             Text("留空可浏览服务器上的共享文件夹；也可填写共享名称直接开启。")
-                                .font(.footnote).foregroundColor(.secondary)
+                                .font(.footnote).foregroundStyle(.secondary)
                             advancedRow("路径") {
                                 TextField("选填", text: $config.path)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("路径，选填")
                                     .focused($focusedField, equals: .path)
                             }
                             advancedRow("域") {
                                 TextField("选填", text: $config.domain)
+                                    .frame(minHeight: 44)
+                                    .accessibilityLabel("域，选填")
                                     .focused($focusedField, equals: .domain)
                             }
                         }
@@ -1461,17 +1673,23 @@ struct SMBEditView: View {
                     Button {
                         Task { await runTest() }
                     } label: {
-                        HStack {
-                            if testing { ProgressView() }
+                        HStack(spacing: 10) {
+                            if testing {
+                                ProgressView().accessibilityHidden(true)
+                            }
                             Text(testing ? "测试中…" : "连接测试")
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .disabled(testing || config.address.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityLabel(testing ? "正在测试连接" : "连接测试")
                     if !status.isEmpty {
-                        Text(status).font(.footnote).foregroundColor(.secondary)
+                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityLabel("连接测试结果，\(status)")
                     }
                     Text("密码只保存在本机钥匙串。")
-                        .font(.footnote).foregroundColor(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding(20)
             }
@@ -1481,9 +1699,11 @@ struct SMBEditView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
+                        .frame(minWidth: 44, minHeight: 44)
                         .disabled(config.address.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
@@ -1498,10 +1718,11 @@ struct SMBEditView: View {
                                       @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let label {
-                Text(label).font(.caption).foregroundColor(.secondary)
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
             content()
-                .autocapitalization(.none)
+                .textInputAutocapitalization(.never)
                 .disableAutocorrection(true)
         }
         .padding(14)
@@ -1516,11 +1737,13 @@ struct SMBEditView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(width: 76, alignment: .leading)
+                .accessibilityHidden(true)
             content()
                 .lineLimit(1)
                 .textInputAutocapitalization(.never)
                 .disableAutocorrection(true)
         }
+        .frame(minHeight: 44)
     }
 
     private func currentConfig() -> SMBServerConfig {

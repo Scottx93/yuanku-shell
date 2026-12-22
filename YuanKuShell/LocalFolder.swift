@@ -161,7 +161,12 @@ struct LocalFolderTabView: View {
                             Button(role: .destructive) { showRemove = true } label: {
                                 Label("移除这个文件夹页签", systemImage: "trash")
                             }
-                        } label: { Image(systemName: "ellipsis.circle") }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("文件夹选项")
                     }
                 }
                 .confirmationDialog("移除「\(folder.name)」页签？",
@@ -181,6 +186,7 @@ struct LocalFolderListView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
     @State private var entries: [LocalFolderEntry] = []
     @State private var query = ""
+    @State private var loaded = false
 
     private var shown: [LocalFolderEntry] {
         query.isEmpty ? entries
@@ -189,39 +195,71 @@ struct LocalFolderListView: View {
     private var videos: [LocalFolderEntry] { shown.filter { !$0.isDirectory } }
 
     var body: some View {
-        List {
-            if shown.isEmpty {
-                Text("这个文件夹里没有视频或子文件夹")
-                    .font(.footnote).foregroundColor(.secondary)
-            }
-            ForEach(shown) { entry in
-                if entry.isDirectory {
-                    NavigationLink {
-                        LocalFolderListView(dir: entry.url, title: entry.name, onPlay: onPlay)
-                    } label: {
-                        Label(entry.name, systemImage: "folder.fill").lineLimit(2)
-                    }
-                } else {
-                    Button {
-                        AppLog.write("local", "folder play name=\(entry.name)")
-                        onPlay(entry.url, videos.map {
-                            PlaylistItem(url: $0.url, title: $0.name)
-                        })
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "play.rectangle.fill")
-                                .foregroundColor(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.name).lineLimit(2)
-                                let size = LocalFolderBrowser.sizeText(entry.size)
-                                if !size.isEmpty {
-                                    Text(size).font(.caption).foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
+        Group {
+            if !loaded {
+                ProgressView("正在读取文件夹…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if shown.isEmpty && !query.isEmpty {
+                ContentUnavailableView {
+                    Label("没有匹配项", systemImage: "magnifyingglass")
+                } description: {
+                    Text("当前文件夹没有与「\(query)」匹配的项目。")
+                } actions: {
+                    Button("清除搜索") { query = "" }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
                 }
+            } else if shown.isEmpty {
+                ContentUnavailableView {
+                    Label("这个文件夹是空的", systemImage: "folder")
+                } description: {
+                    Text("里面没有视频或子文件夹。")
+                } actions: {
+                    Button("重新读取") { reload() }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                }
+            } else {
+                List {
+                    ForEach(shown) { entry in
+                        if entry.isDirectory {
+                            NavigationLink {
+                                LocalFolderListView(dir: entry.url, title: entry.name, onPlay: onPlay)
+                            } label: {
+                                Label(entry.name, systemImage: "folder.fill").lineLimit(2)
+                                    .frame(minHeight: 44)
+                            }
+                            .accessibilityLabel("文件夹，\(entry.name)")
+                            .accessibilityHint("打开这个文件夹")
+                        } else {
+                            Button {
+                                AppLog.write("local", "folder play name=\(entry.name)")
+                                onPlay(entry.url, videos.map {
+                                    PlaylistItem(url: $0.url, title: $0.name)
+                                })
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "play.rectangle.fill")
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.name).lineLimit(2)
+                                        let size = LocalFolderBrowser.sizeText(entry.size)
+                                        if !size.isEmpty {
+                                            Text(size).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("视频，\(entry.name)")
+                            .accessibilityHint("播放这个视频")
+                }
+            }
+        }
             }
         }
         .navigationTitle(title)
@@ -232,6 +270,7 @@ struct LocalFolderListView: View {
     }
     private func reload() {
         entries = LocalFolderBrowser.entries(in: dir)
+        loaded = true
         AppLog.write("local", "folder list title=\(title) entries=\(entries.count)")
     }
 }
