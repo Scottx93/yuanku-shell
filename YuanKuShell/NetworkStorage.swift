@@ -165,6 +165,13 @@ struct LocalFilesView: View {
     @State private var importingPhotos = false
     @State private var status = ""
     @State private var docs: [URL] = []
+    private enum DocAction {
+        case hide(URL)        // 删除记录：只从列表移除，文件保留
+        case deleteFile(URL)  // 删除文件：删 App 副本并移除记录
+        var url: URL { switch self { case .hide(let u), .deleteFile(let u): return u } }
+        var isDeleteFile: Bool { if case .deleteFile = self { return true }; return false }
+    }
+    @State private var pendingAction: DocAction?
     @ObservedObject private var folderStore = LocalFolderStore.shared
     var body: some View {
         List {
@@ -197,7 +204,26 @@ struct LocalFilesView: View {
                 Section("本机已存视频") {
                     ForEach(docs, id: \.self) { u in
                         Button { play(u) } label: {
-                            Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2)
+                            HStack {
+                                Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2)
+                                Spacer()
+                                if let size = Self.fileSizeText(u) {
+                                    Text(size).font(.footnote).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) { pendingAction = .deleteFile(u) } label: {
+                                Label("删除文件", systemImage: "trash")
+                            }
+                        }
+                        .contextMenu {
+                            Button { pendingAction = .hide(u) } label: {
+                                Label("删除记录", systemImage: "minus.circle")
+                            }
+                            Button(role: .destructive) { pendingAction = .deleteFile(u) } label: {
+                                Label("删除文件", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -209,6 +235,7 @@ struct LocalFilesView: View {
             guard case .success(let urls) = r, let u = urls.first else { return }
             let scoped = u.startAccessingSecurityScopedResource()
             let dest = Self.docsDir().appendingPathComponent(u.lastPathComponent)
+            Self.unhideDoc(dest)
             try? FileManager.default.removeItem(at: dest)
             if (try? FileManager.default.copyItem(at: u, to: dest)) != nil { play(dest) } else { play(u) }
             if scoped { u.stopAccessingSecurityScopedResource() }
@@ -244,6 +271,68 @@ struct LocalFilesView: View {
                 ? "已添加文件夹页签：\(u.lastPathComponent)" : "添加文件夹失败"
         }
         .onAppear { docs = Self.listDocs() }
+        .confirmationDialog(pendingAction?.isDeleteFile == true ? "删除文件？" : "删除记录？",
+            isPresented: Binding(
+            get: { pendingAction != nil },
+            set: { if !$0 { pendingAction = nil } }),
+            titleVisibility: .visible) {
+            Button(pendingAction?.isDeleteFile == true ? "删除文件" : "删除记录",
+                   role: pendingAction?.isDeleteFile == true ? .destructive : nil) {
+                if let action = pendingAction {
+                    if action.isDeleteFile { deleteDoc(action.url) } else { hideDoc(action.url) }
+                }
+                pendingAction = nil
+            }
+            Button("取消", role: .cancel) { pendingAction = nil }
+        } message: {
+            if pendingAction?.isDeleteFile == true {
+                Text("删除 App 里保存的副本并移除记录，不影响相册或文件 App 里的原件。")
+            } else {
+                Text("只从列表移除这条记录，文件仍保留在 App 里并继续占空间。")
+            }
+        }
+    }
+    private func hideDoc(_ u: URL) {
+        var hidden = Self.hiddenDocs()
+        hidden.insert(Self.relKey(u))
+        Self.saveHiddenDocs(hidden)
+        AppLog.write("local", "doc record hidden name=\(u.lastPathComponent)")
+        status = "已删除记录：\(u.lastPathComponent)（文件仍在 App 里占空间）"
+        docs = Self.listDocs()
+    }
+    private func deleteDoc(_ u: URL) {
+        do {
+            try FileManager.default.removeItem(at: u)
+            Self.unhideDoc(u)
+            AppLog.write("local", "doc deleted name=\(u.lastPathComponent)")
+            status = "已删除文件：\(u.lastPathComponent)"
+        } catch {
+            status = "删除失败：\(u.lastPathComponent)"
+            AppLog.write("local", "doc delete failed name=\(u.lastPathComponent)")
+        }
+        docs = Self.listDocs()
+    }
+    // 删除记录的排除名单：按相对 Documents 的路径持久化，重启后不重现。
+    private static let hiddenDocsKey = "yuanku.hiddenLocalDocs.v1"
+    static func relKey(_ u: URL) -> String {
+        let base = docsDir().standardizedFileURL.path + "/"
+        let path = u.standardizedFileURL.path
+        return path.hasPrefix(base) ? String(path.dropFirst(base.count)) : u.lastPathComponent
+    }
+    static func hiddenDocs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: hiddenDocsKey) ?? [])
+    }
+    static func saveHiddenDocs(_ hidden: Set<String>) {
+        UserDefaults.standard.set(Array(hidden).sorted(), forKey: hiddenDocsKey)
+    }
+    /// 重新导入/上传同名文件时取消排除，让新文件正常显示。
+    static func unhideDoc(_ u: URL) {
+        var hidden = hiddenDocs()
+        if hidden.remove(relKey(u)) != nil { saveHiddenDocs(hidden) }
+    }
+    static func fileSizeText(_ u: URL) -> String? {
+        guard let size = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
+        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
     private func play(_ u: URL) {
         let list = (docs.isEmpty ? [u] : docs).map { PlaylistItem(url: $0, title: $0.lastPathComponent) }
@@ -255,10 +344,13 @@ struct LocalFilesView: View {
     }
     static func listDocs() -> [URL] {
         let fm = FileManager.default
+        let hidden = hiddenDocs()
         var out: [URL] = []
         for dir in [docsDir(), docsDir().appendingPathComponent("WiFiUploads")] {
             let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-            out += items.filter { videoExts.contains($0.pathExtension.lowercased()) }
+            out += items.filter {
+                videoExts.contains($0.pathExtension.lowercased()) && !hidden.contains(relKey($0))
+            }
         }
         return out.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
@@ -279,6 +371,7 @@ struct ImportedMovie: Transferable {
                 dest = dir.appendingPathComponent(
                     "\(dest.deletingPathExtension().lastPathComponent)-\(stamp).\(dest.pathExtension)")
             }
+            LocalFilesView.unhideDoc(dest)
             try FileManager.default.copyItem(at: received.file, to: dest)
             AppLog.write("local", "photos imported name=\(dest.lastPathComponent)")
             return ImportedMovie(url: dest)
@@ -491,6 +584,7 @@ final class WiFiServer: ObservableObject {
         let dir = LocalFilesView.docsDir().appendingPathComponent("WiFiUploads")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent((name as NSString).lastPathComponent)
+        LocalFilesView.unhideDoc(dest)
         try? Data(body).write(to: dest)
         DispatchQueue.main.async { self.received.append(dest.lastPathComponent) }
     }
