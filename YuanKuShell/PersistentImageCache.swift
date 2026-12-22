@@ -347,6 +347,60 @@ final class PersistentImageCache: ObservableObject {
     }
 }
 
+/// Serves yuanku-cache://cover?rel=... / photo?file=... from the
+/// persistent image cache (build 43 web-list wiring). Misses fail
+/// the load; the page JS keeps/falls back to the original URL.
+final class PersistentImageCacheSchemeHandler: NSObject,
+    WKURLSchemeHandler {
+    static let shared = PersistentImageCacheSchemeHandler()
+    static let scheme = "yuanku-cache"
+
+    func webView(_ webView: WKWebView,
+                 start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              let comps = URLComponents(url: url,
+                                        resolvingAgainstBaseURL: false)
+        else {
+            urlSchemeTask.didFailWithError(
+                URLError(.badURL))
+            return
+        }
+        let query = Dictionary(
+            uniqueKeysWithValues: (comps.queryItems ?? []).compactMap {
+                item in item.value.map { (item.name, $0) }
+            })
+        let fileURL: URL?
+        switch comps.host {
+        case "cover":
+            fileURL = query["rel"].flatMap {
+                PersistentImageCache.cachedCoverFileURL(rel: $0)
+            }
+        case "photo":
+            fileURL = query["file"].flatMap {
+                PersistentImageCache.cachedPhotoFileURL(file: $0)
+            }
+        default:
+            fileURL = nil
+        }
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL) else {
+            urlSchemeTask.didFailWithError(
+                URLError(.fileDoesNotExist))
+            return
+        }
+        let response = URLResponse(
+            url: url, mimeType: "image/jpeg",
+            expectedContentLength: data.count,
+            textEncodingName: nil)
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+
+    func webView(_ webView: WKWebView,
+                 stop urlSchemeTask: WKURLSchemeTask) {}
+}
+
 /// Lock-protected value shared across the NWPathMonitor queue, the
 /// main actor, the engine actor and task-group bodies.
 private final class PICLocked<Value>: @unchecked Sendable {
