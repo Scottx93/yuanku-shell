@@ -1009,6 +1009,7 @@ struct SMBBrowseView: View {
     @State private var selecting = false
     @State private var selectedNames: Set<String> = []
     @State private var generatedNames: Set<String> = []
+    @State private var highGeneratedNames: Set<String> = []
     @State private var batchQueuedCount: Int?
     // Build 45 batch delete over the same multi-select.
     @State private var confirmBatchDelete = false
@@ -1211,9 +1212,28 @@ struct SMBBrowseView: View {
                                         Text(metaText(entry))
                                             .font(.caption).foregroundStyle(.secondary)
                                         if generatedNames.contains(entry.name) {
-                                            Text("已有字幕")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.secondary)
+                                            let high = highGeneratedNames
+                                                .contains(entry.name)
+                                            Text(high ? "高精字幕" : "字幕")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(high
+                                                    ? Color(red: 0.23, green: 0.14, blue: 0)
+                                                    : Color.white)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background {
+                                                    if high {
+                                                        LinearGradient(
+                                                            colors: [Color(red: 0.96, green: 0.77, blue: 0.33),
+                                                                     Color(red: 0.83, green: 0.53, blue: 0.02)],
+                                                            startPoint: .topLeading,
+                                                            endPoint: .bottomTrailing)
+                                                    } else {
+                                                        Color(red: 0.08, green: 0.40, blue: 0.75)
+                                                    }
+                                                }
+                                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                                .accessibilityHidden(true)
                                         }
                                     }
                                 }
@@ -1223,7 +1243,8 @@ struct SMBBrowseView: View {
                             .contentShape(Rectangle())
                             .opacity(1)
                         }
-                        .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))\(generatedNames.contains(entry.name) ? "，已有字幕" : "")\(selecting ? (selectedNames.contains(entry.name) ? "，已选" : "，未选") : "")")
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))\(generatedNames.contains(entry.name) ? (highGeneratedNames.contains(entry.name) ? "，高精字幕" : "，已有字幕") : "")\(selecting ? (selectedNames.contains(entry.name) ? "，已选" : "，未选") : "")")
                         .accessibilityHint(selecting
                             ? (generatedNames.contains(entry.name)
                                ? "已有字幕，生成时会跳过，可勾选删除" : "点按勾选或取消")
@@ -1581,6 +1602,7 @@ struct SMBBrowseView: View {
     private func refreshGenerated() {
         guard let share else {
             generatedNames = []
+            highGeneratedNames = []
             return
         }
         let candidates = entries
@@ -1593,6 +1615,7 @@ struct SMBBrowseView: View {
             }
         guard !candidates.isEmpty else {
             generatedNames = []
+            highGeneratedNames = []
             return
         }
         Task.detached(priority: .utility) {
@@ -1603,7 +1626,16 @@ struct SMBBrowseView: View {
                     || PregenSubtitleCache.hasLocalTrack(
                         videoID: $0.batchID, index: index)
             }.map(\.name))
-            await MainActor.run { generatedNames = hit }
+            let high = Set(candidates.filter {
+                PregenSubtitleCache.hasHighPrecisionTrack(
+                    videoID: $0.playerID, index: index)
+                    || PregenSubtitleCache.hasHighPrecisionTrack(
+                        videoID: $0.batchID, index: index)
+            }.map(\.name))
+            await MainActor.run {
+                generatedNames = hit
+                highGeneratedNames = high
+            }
         }
     }
 
@@ -1684,6 +1716,7 @@ struct SMBBrowseView: View {
             entries.removeAll { deleted.contains($0.name) }
             selectedNames = Set(failed.map(\.0))
             generatedNames.subtract(deleted)
+            highGeneratedNames.subtract(deleted)
             batchDeleting = false
             if failed.isEmpty {
                 selecting = false
