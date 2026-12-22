@@ -3095,6 +3095,22 @@ final class PregenManager: ObservableObject {
     private var transcriptionDone = false
     private var translationGivenUp = false
     private var needsTranslation = false
+    /// Build 45: Chinese source with a Chinese target needs
+    /// no translation in principle, but Whisper (base/small,
+    /// greedy, no prompt) often transcribes Chinese speech
+    /// straight into English. Those Latin-only cues go
+    /// through an en->target fallback session so the track
+    /// still comes out Chinese; Chinese cues pass through.
+    private var chineseFallback = false
+    private static func looksEnglish(_ text: String) -> Bool {
+        var latin = 0
+        for scalar in text.unicodeScalars {
+            if (0x3400...0x9FFF).contains(scalar.value) { return false }
+            if (65...90).contains(scalar.value)
+                || (97...122).contains(scalar.value) { latin += 1 }
+        }
+        return latin >= 3
+    }
     private var consumerToken = 0
     private var transcribeProgress: Double = 0
     private var jobStartedAt = Date.distantPast
@@ -3760,8 +3776,11 @@ final class PregenManager: ObservableObject {
         translateStartedAt = nil; translateEndedAt = nil
         needsTranslation =
             AIModelStatus.translationSourceId(for: lang) != target
+        chineseFallback = !needsTranslation
+            && ["zh", "yue", "zh-Hans", "zh-Hant"].contains(lang)
         #if !canImport(Translation)
         needsTranslation = false
+        chineseFallback = false
         #endif
         // Build 43 checkpoint resume: a stored checkpoint
         // for this exact video+lang+target+model prefills
@@ -3789,9 +3808,18 @@ final class PregenManager: ObservableObject {
                 let key = "\(Int((cue.start * 10).rounded()))|\(cue.original)"
                 guard pipelineSeen.insert(key).inserted else { continue }
                 var c = cue
-                if !c.translated.isEmpty {
+                if chineseFallback, Self.looksEnglish(c.original),
+                   c.translated == c.original {
+                    // Checkpoint from before the fallback:
+                    // English whisper output filled as its
+                    // own translation; requeue it.
+                    c.translated = ""
+                    translationQueue.append(pipelineCues.count)
+                } else if !c.translated.isEmpty {
                     translationDoneCount += 1
-                } else if !needsTranslation {
+                } else if !needsTranslation
+                            && !(chineseFallback
+                                 && Self.looksEnglish(c.original)) {
                     c.translated = c.original
                     translationDoneCount += 1
                 } else {
@@ -3817,7 +3845,7 @@ final class PregenManager: ObservableObject {
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
         armTranslationWatchdog(gen: gen)
         #if canImport(Translation)
-        if needsTranslation {
+        if needsTranslation || chineseFallback {
             // Session up front (build 33 pipeline): the root
             // consumer waits on the queue and batch-translates
             // cues as recognition produces them. This is the
@@ -3825,7 +3853,9 @@ final class PregenManager: ObservableObject {
             // realtime session is never shared or starved.
             translationConfig = TranslationSession.Configuration(
                 source: Locale.Language(
-                    identifier: AIModelStatus.translationSourceId(for: lang)),
+                    identifier: needsTranslation
+                        ? AIModelStatus.translationSourceId(for: lang)
+                        : "en"),
                 target: Locale.Language(identifier: target))
         }
         #endif
@@ -3939,7 +3969,10 @@ final class PregenManager: ObservableObject {
             let key = "\(Int((cue.start * 10).rounded()))|\(cue.original)"
             guard pipelineSeen.insert(key).inserted else { continue }
             var c = cue
-            if !needsTranslation || translationGivenUp {
+            if translationGivenUp
+                || (!needsTranslation
+                    && !(chineseFallback
+                         && Self.looksEnglish(c.original))) {
                 c.translated = c.original
                 translationDoneCount += 1
             } else {
@@ -4078,7 +4111,9 @@ final class PregenManager: ObservableObject {
                 if self.translationConfig == nil {
                     self.translationConfig = TranslationSession.Configuration(
                         source: Locale.Language(
-                            identifier: AIModelStatus.translationSourceId(for: self.pendingLang)),
+                            identifier: self.needsTranslation
+                                ? AIModelStatus.translationSourceId(for: self.pendingLang)
+                                : "en"),
                         target: Locale.Language(identifier: self.pendingTarget))
                 } else {
                     self.translationConfig?.invalidate()
@@ -4163,7 +4198,7 @@ final class PregenManager: ObservableObject {
             () -> (gen: Int, token: Int, active: Bool) in
             consumerToken += 1
             return (generation, consumerToken,
-                    generating && needsTranslation)
+                    generating && (needsTranslation || chineseFallback))
         }
         guard claim.active else { return }
         let gen = claim.gen

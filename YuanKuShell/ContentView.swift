@@ -1049,8 +1049,11 @@ struct SettingsTabView: View {
                                     confirmRemoveSource = true
                                 } label: {
                                     Image(systemName: "minus.circle.fill")
-                                        .higIconTapTarget()
+                                        .foregroundColor(.red)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("删除来源文件夹，\(src)")
                             }
                         }
@@ -1068,7 +1071,9 @@ struct SettingsTabView: View {
                         }
                         Button(rescanning ? "扫描中…" : "重新扫描") { Task { await rescan() } }
                             .disabled(rescanning)
-                            .higTextTapTarget()
+                            .buttonStyle(.borderless)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         if !rescanMsg.isEmpty { Text(rescanMsg).font(.footnote).foregroundColor(.secondary) }
                         }
                         if meRole == "user" {
