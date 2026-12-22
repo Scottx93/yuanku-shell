@@ -259,6 +259,7 @@ struct ContentView: View {
 /// PiP entry stays here; Settings no longer shows tasks.
 struct GenerationTasksView: View {
     @ObservedObject private var pregenManager = PregenManager.shared
+    @State private var confirmClearCompletedTasks = false
 
     var body: some View {
         NavigationStack {
@@ -520,7 +521,6 @@ struct SettingsTabView: View {
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
-    @State private var confirmClearCompletedTasks = false
     @State private var showAppLog = false
     @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
