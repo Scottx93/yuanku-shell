@@ -92,7 +92,16 @@ final class LiveTranslateController: ObservableObject {
     /// landing -- that was the 1.2-2.3s-early bug in build 30.
     /// -1 = unknown (display immediately).
     @Published var originalAudioStart: Double = -1
+    /// Raw analyzer range.start for the current sentence (build 32
+    /// logging/calibration). May be the cumulative segment start,
+    /// i.e. earlier than this sentence; never used unbounded.
+    @Published var originalRawRangeStart: Double = -1
+    /// FFmpeg PTS vs VLC audible-clock offset. Both are media
+    /// time (VLC cacheMs only buffers, its clock is media time),
+    /// so no fixed offset is applied; logged to prove it.
+    let timingOffsetSec: Double = 0
     private var sentenceFirstAudioEnd: Double = -1
+    private var prevFinalAudioEnd: Double = -1
     /// Playback clock provider wired by the player view (VLC
     /// single engine): stamps input buffers so recognised text
     /// carries the position of the sound it came from.
@@ -122,6 +131,7 @@ final class LiveTranslateController: ObservableObject {
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         originalIsFinal = false
         originalAudioStart = -1
+        originalRawRangeStart = -1
         sentenceFirstAudioEnd = -1
         original = ""
         translated = ""
@@ -433,19 +443,49 @@ final class LiveTranslateController: ObservableObject {
             && (text.hasPrefix(original) || original.hasPrefix(text))
         if !sameSentence {
             sentenceFirstAudioEnd = audioEnd
-            let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 6.0 : 12.0
-            let estDur = max(0.6, Double(text.count) / rate)
+            originalRawRangeStart = audioStart
+            // Build 32 root fix: build 31 used
+            // max(rawStart, audioEnd - max(0.6, chars/rate) - 0.3),
+            // so every short sentence got end-start == 0.9s and
+            // the real (earlier) voice start was discarded --
+            // lagSec looked small while subtitles landed after
+            // the voice had begun. Now: slower speaking rate, no
+            // 0.6s floor, and the raw range.start bounded below
+            // by the previous final sentence's end (raw range is
+            // a cumulative segment, prev end is this sentence's
+            // earliest possible start) and by a duration cap so
+            // a silence gap cannot pull it absurdly early.
+            let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 5.0 : 10.0
+            let estDur = min(4.0, max(0.35, Double(text.count) / rate))
             if audioEnd >= 0 {
-                var start = audioEnd - min(estDur, 1.2)
+                var start = audioEnd - estDur - 0.35
                 if audioStart >= 0, audioStart < audioEnd {
-                    start = max(audioStart, audioEnd - estDur - 0.3)
+                    var lower = audioStart
+                    if prevFinalAudioEnd >= 0, prevFinalAudioEnd <= audioEnd,
+                       audioEnd - prevFinalAudioEnd <= 8 {
+                        lower = max(lower, prevFinalAudioEnd)
+                    }
+                    let bounded = max(lower, audioEnd - estDur - 1.2)
+                    if bounded <= start + 0.5 { start = min(start, bounded) }
                 }
-                originalAudioStart = max(0, start)
+                originalAudioStart = max(0, start + timingOffsetSec)
             } else {
                 originalAudioStart = -1
             }
-        } else if originalAudioStart < 0, audioEnd >= 0 {
-            originalAudioStart = max(0, audioEnd - 0.5)
+        } else {
+            if audioStart >= 0 { originalRawRangeStart = audioStart }
+            if originalAudioStart < 0, audioEnd >= 0 {
+                originalAudioStart = max(0, audioEnd - 0.5)
+            } else if complete, audioEnd >= 0, originalAudioStart >= 0 {
+                // Final text is longer than first appearance:
+                // refine start earlier if duration implies it.
+                let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 5.0 : 10.0
+                let estDur = min(5.0, Double(text.count) / rate)
+                let refined = audioEnd - estDur - 0.35
+                if refined < originalAudioStart {
+                    originalAudioStart = max(0, refined)
+                }
+            }
         }
         // Same text re-reported as volatile after pause-finalising:
         // keep it final, do not flip back to provisional.
@@ -460,6 +500,7 @@ final class LiveTranslateController: ObservableObject {
         originalIsFinal = complete
         if text != original { original = text }
         if changed { sentenceRevision += 1 }
+        if complete, audioEnd >= 0 { prevFinalAudioEnd = audioEnd }
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         scheduleSilenceClear(after: 2.5)
         if !complete {
@@ -696,7 +737,9 @@ final class LiveTranslateController: ObservableObject {
         firstAudioAt = nil
         originalAudioEnd = -1
         originalAudioStart = -1
+        originalRawRangeStart = -1
         sentenceFirstAudioEnd = -1
+        prevFinalAudioEnd = -1
         lastResultAt = .distantPast
         lastEnergyAt = .distantPast
         audioEnergyDetected = false
@@ -2554,6 +2597,23 @@ struct LivePlayerView: View {
     /// any newer sentence / seek / clear.
     @State private var pendingDisplayTask: Task<Void, Never>?
     @State private var pendingDisplaySeq = 0
+    /// Build 32 display queue: short sentences are no longer
+    /// cancelled by the next sentence (build 31 showed 11 of 23
+    /// translated sentences). Each cue gets a minimum reading
+    /// time; cues expired >1.5s behind their start (and past
+    /// their end) are dropped with a log line.
+    struct DisplayCue {
+        var text: String; var source: String
+        var start: Double; var end: Double
+        var rawStart: Double; var offset: Double
+        var gen: Int; var final: Bool
+    }
+    @State private var displayQueue: [DisplayCue] = []
+    @State private var displayShownAt = Date.distantPast
+    @State private var displayMinSec: Double = 0
+    @State private var pendingTranslationStart: Double = -1
+    @State private var pendingTranslationEnd: Double = -1
+    @State private var pendingTranslationRawStart: Double = -1
     /// Future-subtitle hold (v1.0.8): a translation whose audio
     /// ends >1.5s ahead of the picture clock is stashed here and
     /// shown when the picture catches up, never early. Pacing
@@ -2844,7 +2904,7 @@ struct LivePlayerView: View {
                 isPlaying = false
             }
         }
-        .onDisappear { waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
+        .onDisappear { waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }
             if controller.originalIsFinal {
@@ -2864,7 +2924,7 @@ struct LivePlayerView: View {
             let sentenceAudioDur = controller.originalAudioEnd >= 0
                 && controller.originalAudioStart >= 0
                 ? controller.originalAudioEnd - controller.originalAudioStart : 0
-            guard sentenceAudioDur > 4 else { return }
+            guard sentenceAudioDur > 2.5 else { return }
             // Provisional sentence: 150ms THROTTLE (v4.5 fast
             // path restored). The v4.6 350ms debounce reset on
             // every volatile update, so during continuous speech
@@ -2874,13 +2934,13 @@ struct LivePlayerView: View {
             // schedule ONE send at the 150ms boundary carrying the
             // latest text (never rescheduled by newer updates).
             let sinceLast = Date().timeIntervalSince(lastProvisionalSentAt)
-            if sinceLast >= 0.15 {
+            if sinceLast >= 0.7 {
                 lastProvisionalSentText = text
                 lastProvisionalSentAt = Date()
                 sendForTranslation(text, final: false)
             } else if !provisionalScheduled {
                 provisionalScheduled = true
-                let wait = 0.15 - sinceLast
+                let wait = 0.7 - sinceLast
                 translateDebounce?.cancel()
                 translateDebounce = Task { [self] in
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -2925,7 +2985,7 @@ struct LivePlayerView: View {
         .onChange(of: controller.isReady) { _ in checkSubtitleReady() }
         .onChange(of: controller.translated) { text in
             if !text.isEmpty, let t0 = seekSubtitleStartAt {
-                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) sentenceStart=\(String(format: "%.1f", controller.originalAudioStart)) sentenceEnd=\(String(format: "%.1f", controller.originalAudioEnd)) source=live")
+                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) rawRangeStart=\(String(format: "%.1f", controller.originalRawRangeStart)) estimatedStart=\(String(format: "%.1f", controller.originalAudioStart)) sentenceEnd=\(String(format: "%.1f", controller.originalAudioEnd)) offset=\(String(format: "%.2f", controller.timingOffsetSec)) source=live")
                 seekSubtitleStartAt = nil
             }
             checkSubtitleReady()
@@ -2941,6 +3001,7 @@ struct LivePlayerView: View {
         .onChange(of: speed) { _ in
             // Rate change resync: drop in-flight subtitle/translation.
             translateSeq += 1; translateDebounce?.cancel()
+            clearDisplayQueue()
             controller.clearSubtitles(); lastSent = ""
         }
         .sheet(isPresented: $showMoreMenu) {
@@ -3090,10 +3151,11 @@ struct LivePlayerView: View {
                 }
                 checkSubtitleReady()
             }
-            let (text, gen, revision, isFinal, sentAt) = await MainActor.run {
+            let (text, gen, revision, isFinal, sentAt, tStart, tEnd, tRaw) = await MainActor.run {
                 (pendingTranslationText, controller.generation,
                  pendingTranslationRevision, pendingTranslationFinal,
-                 pendingTranslationSentAt)
+                 pendingTranslationSentAt, pendingTranslationStart,
+                 pendingTranslationEnd, pendingTranslationRawStart)
             }
             guard !text.isEmpty else { return }
             let translateStart = Date()
@@ -3118,14 +3180,20 @@ struct LivePlayerView: View {
                     // translation beats a blank overlay; the next
                     // provisional/final replaces it. Final results
                     // still require the exact sentence on screen.
+                    // Build 32: a final sentence whose original
+                    // has already moved on still enters the
+                    // display queue (timing snapshot taken at
+                    // send time); the queue drops it only if
+                    // genuinely expired. Provisional still must
+                    // belong to the current sentence.
                     guard controller.generation == gen,
-                          isFinal ? controller.original == text
-                                  : (controller.original == text
-                                     || controller.original.hasPrefix(text))
+                          isFinal || controller.original == text
+                            || controller.original.hasPrefix(text)
                     else { return }
                     presentTranslated(
                         LiveTranslateController.latestUtterance(response.targetText),
-                        source: text)
+                        source: text, start: tStart, end: tEnd,
+                        rawStart: tRaw, final: isFinal)
                 }
             }
         }
@@ -3147,73 +3215,95 @@ struct LivePlayerView: View {
         }
         return current
     }
-    private func presentTranslated(_ text: String, source: String) {
-        // Build 31: display aligned to SENTENCE START on the VLC
-        // clock. Recognition/translation still run ahead via the
-        // pacing lead, but the overlay updates when playback
-        // reaches the sentence (0.25s early allowance), target
-        // lag within +-0.5s. This is not the old audioEnd hold:
-        // a sentence recognised early is shown at its first word,
-        // not parked until its last word has been spoken.
-        // Seek: if the drag point falls inside the sentence
-        // (start <= target <= end) or the sentence already
-        // started, show immediately -- never wait for the next
-        // sentence.
-        pendingDisplayTask?.cancel(); pendingDisplayTask = nil
+    private func presentTranslated(_ text: String, source: String,
+                                   start: Double, end: Double,
+                                   rawStart: Double, final: Bool) {
+        // Build 32: enqueue instead of cancel-and-replace.
+        // Display at estimated sentence start minus 0.3s on the
+        // VLC clock; seek-inside sentences show immediately.
+        let cue = DisplayCue(text: text, source: source, start: start,
+                             end: end, rawStart: rawStart,
+                             offset: controller.timingOffsetSec,
+                             gen: controller.generation, final: final)
+        // Provisional -> final of same sentence updates in place.
+        if let i = displayQueue.firstIndex(where: {
+            $0.gen == cue.gen && ($0.source == source || source.hasPrefix($0.source))
+        }) {
+            displayQueue[i] = cue
+        } else {
+            displayQueue.append(cue)
+            displayQueue.sort { $0.start < $1.start }
+            if displayQueue.count > 6 {
+                let dropped = displayQueue.removeFirst()
+                AppLog.write("subtitle", "dropped subtitle reason=queue-overflow rawRangeStart=\(String(format: "%.1f", dropped.rawStart)) estimatedStart=\(String(format: "%.1f", dropped.start)) offset=\(String(format: "%.2f", dropped.offset)) displayVlc=\(String(format: "%.1f", playbackClock())) lagSec=\(String(format: "%.1f", playbackClock() - dropped.start))")
+            }
+        }
+        runDisplayQueue()
+    }
+
+    private func runDisplayQueue() {
+        guard pendingDisplayTask == nil else { return }
         pendingDisplaySeq += 1
         let seq = pendingDisplaySeq
-        let sentenceStart = controller.originalAudioStart
-        let sentenceEnd = controller.originalAudioEnd
-        let gen = controller.generation
-        func showNow() {
-            // Superseded/cleared while waiting: never resurrect.
-            guard controller.original == source
-                    || controller.original.hasPrefix(source) else { return }
-            let displayVlc = playbackClock()
-            if sentenceEnd >= 0, displayVlc - sentenceEnd > 6 {
-                AppLog.write("subtitle", "dropped stale subtitle sentenceStart=\(String(format: "%.1f", sentenceStart)) sentenceEnd=\(String(format: "%.1f", sentenceEnd)) displayVlc=\(String(format: "%.1f", displayVlc)) lagSec=\(String(format: "%.1f", sentenceStart >= 0 ? displayVlc - sentenceStart : -1))")
-                return
-            }
-            AppLog.write("subtitle", "subtitle aligned sentenceStart=\(String(format: "%.1f", sentenceStart)) sentenceEnd=\(String(format: "%.1f", sentenceEnd)) displayVlc=\(String(format: "%.1f", displayVlc)) lagSec=\(String(format: "%.1f", sentenceStart >= 0 ? displayVlc - sentenceStart : -1))")
-            controller.translated = text
-            if seekBaselineAt != nil,
-               Date().timeIntervalSince(seekBaselineAt!) > 20 {
-                seekBaselineAt = nil
-            }
-        }
-        guard sentenceStart >= 0 else { showNow(); return }
-        let now = playbackClock()
-        let seekInside = seekBaselineAt != nil
-            && sentenceStart <= seekSubtitleTarget
-            && (sentenceEnd < 0 || seekSubtitleTarget <= sentenceEnd + 1)
-        if seekInside || now >= sentenceStart - 0.25 {
-            showNow(); return
-        }
-        // Future sentence: schedule at sentenceStart - 0.25 on
-        // the playback clock. Poll the real VLC clock (rate /
-        // pause safe) instead of sleeping a fixed wall interval.
         pendingDisplayTask = Task { [self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 80_000_000)
-                guard !Task.isCancelled else { return }
-                let due = await MainActor.run { () -> Bool in
-                    guard pendingDisplaySeq == seq,
-                          controller.generation == gen,
-                          controller.original == source
-                            || controller.original.hasPrefix(source)
-                    else { return true }
-                    return playbackClock() >= sentenceStart - 0.25
-                }
-                if due {
-                    await MainActor.run {
-                        guard pendingDisplaySeq == seq,
-                              controller.generation == gen else { return }
-                        showNow()
+                let done = await MainActor.run { () -> Bool in
+                    guard pendingDisplaySeq == seq else { return true }
+                    // Drop cues from a previous generation (seek/video).
+                    while let head = displayQueue.first,
+                          head.gen != controller.generation {
+                        displayQueue.removeFirst()
                     }
-                    return
+                    guard let cue = displayQueue.first else { return true }
+                    let now = playbackClock()
+                    let seekInside = seekBaselineAt != nil
+                        && cue.start <= seekSubtitleTarget
+                        && (cue.end < 0 || seekSubtitleTarget <= cue.end + 1)
+                    // Expired: >1.5s behind start and past end.
+                    // Seek-inside first cue is exempt (drag baseline).
+                    if !seekInside, cue.start >= 0,
+                       now - cue.start > 1.5, cue.end >= 0, now - cue.end > 0.8 {
+                        displayQueue.removeFirst()
+                        AppLog.write("subtitle", "dropped subtitle reason=expired rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", now - cue.start))")
+                        return false
+                    }
+                    // Minimum reading time for the cue on screen.
+                    if Date().timeIntervalSince(displayShownAt) < displayMinSec,
+                       !seekInside {
+                        return false
+                    }
+                    if cue.start >= 0, !seekInside, now < cue.start - 0.3 {
+                        return false // future sentence: wait for its start
+                    }
+                    displayQueue.removeFirst()
+                    AppLog.write("subtitle", "subtitle aligned rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) dropped=false")
+                    controller.translated = cue.text
+                    displayShownAt = Date()
+                    displayMinSec = min(2.0, max(0.8, Double(cue.text.count) / 12.0))
+                    if seekBaselineAt != nil,
+                       Date().timeIntervalSince(seekBaselineAt!) > 20 {
+                        seekBaselineAt = nil
+                    }
+                    return displayQueue.isEmpty
                 }
+                if done { break }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            await MainActor.run {
+                if pendingDisplaySeq == seq { pendingDisplayTask = nil }
+            }
+            // Cues may have arrived while finishing.
+            await MainActor.run {
+                if !displayQueue.isEmpty { runDisplayQueue() }
             }
         }
+    }
+
+    private func clearDisplayQueue() {
+        displayQueue = []
+        pendingDisplayTask?.cancel(); pendingDisplayTask = nil
+        pendingDisplaySeq += 1
+        displayMinSec = 0
     }
 
     private func sendForTranslation(_ text: String, final: Bool) {
@@ -3224,18 +3314,29 @@ struct LivePlayerView: View {
         lastSent = key
         // A newer sentence supersedes any held future subtitle.
         pendingTranslationSentAt = Date()
+        pendingTranslationStart = controller.originalAudioStart
+        pendingTranslationEnd = controller.originalAudioEnd
+        pendingTranslationRawStart = controller.originalRawRangeStart
         pendingTranslationText = text
         pendingTranslationRevision = controller.sentenceRevision
         pendingTranslationFinal = final
         if !needsTranslation(controller.sourceLang) {
             // Same script: show original (中文原声→简体 / 粤语→繁体).
-            presentTranslated(text, source: text); return
+            presentTranslated(text, source: text,
+                              start: pendingTranslationStart,
+                              end: pendingTranslationEnd,
+                              rawStart: pendingTranslationRawStart,
+                              final: final); return
         }
         // Repeated phrase: serve from cache, no session round-trip.
         let cacheKey = "\(controller.sourceLang)|\(targetLanguage)|\(text)"
         if let cached = translationCache[cacheKey] {
             AppLog.write("translate", "cache hit chars=\(text.count) final=\(final) latencyMs=0")
-            presentTranslated(cached, source: text)
+            presentTranslated(cached, source: text,
+                              start: pendingTranslationStart,
+                              end: pendingTranslationEnd,
+                              rawStart: pendingTranslationRawStart,
+                              final: final)
             return
         }
         #if canImport(Translation)
