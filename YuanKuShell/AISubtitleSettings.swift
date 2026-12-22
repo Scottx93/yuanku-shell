@@ -80,10 +80,7 @@ struct AIModelStatus: Equatable {
         let target = target ?? UserDefaults.standard.string(forKey: "aiSubtitleTarget") ?? "zh-Hans"
         let localeId = Self.localeId(for: langId)
         var speech: AIModelComponent
-        if AISubtitleEngine.current != .apple {
-            // WhisperKit model auto-downloads on first use.
-            speech = .installed
-        } else if #available(iOS 26, *), SpeechTranscriber.isAvailable {
+        if #available(iOS 26, *), SpeechTranscriber.isAvailable {
             if let locale = await SpeechTranscriber.supportedLocale(
                 equivalentTo: Locale(identifier: localeId)) {
                 let installed = await SpeechTranscriber.installedLocales
@@ -160,8 +157,7 @@ struct AISubtitleSettingsView: View {
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var enabledLanguagesRaw: String = "en,ja,ko,zh"
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
-    @AppStorage("aiSubtitleEngine") private var engine: String = "apple"
-    @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
+     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("whisperModel") private var whisperModelRaw: String = "base"
     @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
@@ -252,18 +248,7 @@ struct AISubtitleSettingsView: View {
                         Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
                             .font(.footnote).foregroundColor(.secondary)
                         Divider().padding(.vertical, 6)
-                        Text("实时字幕引擎").font(.body.weight(.semibold))
-                        Picker("实时字幕引擎", selection: $engine) {
-                            Text("Apple").tag("apple")
-                            Text("Whisper").tag("whisper")
-                            Text("混合").tag("hybrid")
-                        }
-                        .pickerStyle(.segmented)
-                        Text(engine == "whisper"
-                             ? "WhisperKit 流式（CoreML 神经引擎）：使用下面所选模型（Base/Small/Medium），首次自动下载；拖动后从拖动点重新开始识别。更准但延迟和耗电更高。"
-                             : engine == "hybrid"
-                             ? "Apple + Whisper 混合：Apple 先出字幕，Whisper（神经引擎，所选模型）随后修正替换；拖动后两者都从拖动点重新开始。"
-                             : "苹果端侧流式识别，边播边出字幕；模型由系统管理。")
+                        Text("实时字幕：苹果端侧流式识别，边播边出字幕；模型由系统管理。Whisper 只用于预生成字幕。")
                             .font(.footnote).foregroundColor(.secondary)
                         Text("已有本机预生成字幕时优先显示它。")
                             .font(.footnote).foregroundColor(.secondary)
@@ -272,7 +257,7 @@ struct AISubtitleSettingsView: View {
                     GroupBox {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
-                                Text("Whisper 所选模型用于预生成字幕；实时引擎选 Whisper 流式时也使用该模型。")
+                                Text("Whisper 所选模型只用于预生成字幕。")
                                     .font(.footnote).foregroundColor(.secondary)
                                 Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
                                 Text("默认开启：生成字幕时切到其他 App 自动浮出生成小窗继续生成；关掉则切后台可能被系统暂停。视频小窗始终只能手动开启。")

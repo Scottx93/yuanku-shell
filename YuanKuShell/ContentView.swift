@@ -29,6 +29,17 @@ final class WebBridge: ObservableObject {
         let result = try await webView.callAsyncJavaScript(js, arguments: arguments, in: nil, contentWorld: .page)
         return (result as? String) ?? "\(result ?? "")"
     }
+
+    /// Re-check the 资源库 list's 「字幕」 badges against the
+    /// on-device pregenerated tracks (build 31). The page only
+    /// ever learns which of its own rels have a local track;
+    /// nothing is sent to the server, and the web page in a
+    /// browser is unchanged.
+    func refreshSubtitleBadges() {
+        webView?.evaluateJavaScript(
+            "window.__yuankuRefreshSubtitleBadges && window.__yuankuRefreshSubtitleBadges()",
+            completionHandler: nil)
+    }
 }
 
 struct ContentView: View {
@@ -179,7 +190,21 @@ struct ContentView: View {
                 selectedTab = lastTab
             } else {
                 lastTab = tab
+                // Back on 资源库 (e.g. after deleting a local
+                // track in 设置): refresh 字幕 badges.
+                if tab == .library { bridge.refreshSubtitleBadges() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .yuankuLocalSubtitlesChanged)) { _ in
+            // Generation finished / local track deleted:
+            // refresh list badges without a page reload.
+            bridge.refreshSubtitleBadges()
+        }
+        .onChange(of: playerURL) { url in
+            // Leaving the player: a track may have been
+            // generated or deleted inside it.
+            if url == nil { bridge.refreshSubtitleBadges() }
         }
         .fullScreenCover(item: Binding(get: { playerURL.map { IdentifiedURL(url: $0) } }, set: { playerURL = $0?.url })) { item in
             LivePlayerView(url: item.url, playlist: playlist, bridge: bridge)
@@ -2037,6 +2062,18 @@ struct PlaylistItem: Identifiable, Equatable {
     var id: String { url.absoluteString }
 }
 
+/// WKUserContentController retains its message handlers;
+/// this weak proxy avoids retaining the coordinator (and
+/// through it the whole view tree) for the web view's life.
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct WebView: UIViewRepresentable {
     @Binding var playerURL: URL?
     @Binding var playlist: [PlaylistItem]
@@ -2088,6 +2125,95 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(
             WKUserScript(source: hideSettingsJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
+        // 「字幕」 badge on list cards whose video already has a
+        // pregenerated track ON THIS iPhone (build 31). The
+        // server cannot know (tracks are local-only and the App
+        // never uploads the list), so the App injects this:
+        // the page posts the rels it rendered, native answers
+        // which have a local track, JS marks those cards.
+        // Browser use of the web page is untouched.
+        let subtitleBadgeJS = """
+        (function(){
+          if (window.__yuankuSubtitleBadgeInstalled) return;
+          window.__yuankuSubtitleBadgeInstalled = true;
+          var known = {};    // rel -> true/false
+          var pending = {};  // rel -> true (asked, awaiting answer)
+          var timer = null;
+          function injectCSS(){
+            if (document.getElementById('yuanku-sub-badge-css')) return;
+            var s = document.createElement('style');
+            s.id = 'yuanku-sub-badge-css';
+            s.textContent = '.yuanku-sub-badge{background:#1565c0;color:#fff;'
+              + 'border-radius:5px;padding:1px 6px;font-weight:700;font-size:11px;}';
+            (document.head || document.documentElement).appendChild(s);
+          }
+          function apply(){
+            var links = document.querySelectorAll('a[data-video-rel]');
+            for (var i = 0; i < links.length; i++) {
+              var rel = links[i].dataset.videoRel;
+              if (!(rel in known)) continue;
+              var card = links[i].closest('.vitem') || links[i].parentElement;
+              if (!card) continue;
+              var meta = card.querySelector('.vmeta');
+              if (!meta) continue;
+              var badge = meta.querySelector('.yuanku-sub-badge');
+              if (known[rel] && !badge) {
+                badge = document.createElement('span');
+                badge.className = 'yuanku-sub-badge';
+                badge.textContent = '字幕';
+                meta.insertBefore(badge, meta.firstChild);
+              } else if (!known[rel] && badge) {
+                badge.remove();
+              }
+            }
+          }
+          function scan(){
+            injectCSS();
+            var links = document.querySelectorAll('a[data-video-rel]');
+            if (!links.length) return;
+            var ask = [];
+            for (var i = 0; i < links.length; i++) {
+              var rel = links[i].dataset.videoRel;
+              if (rel && !(rel in known) && !pending[rel]) {
+                pending[rel] = true;
+                ask.push(rel);
+              }
+            }
+            apply();
+            if (ask.length && window.webkit && window.webkit.messageHandlers
+                && window.webkit.messageHandlers.yuankuSubtitleBadge) {
+              window.webkit.messageHandlers.yuankuSubtitleBadge.postMessage(ask);
+            }
+          }
+          function schedule(){
+            if (timer) return;
+            timer = setTimeout(function(){ timer = null; scan(); }, 150);
+          }
+          window.__yuankuSubtitleBadgeResult = function(checked, matched){
+            var hit = {};
+            (matched || []).forEach(function(r){ hit[r] = true; });
+            (checked || []).forEach(function(r){
+              known[r] = !!hit[r];
+              delete pending[r];
+            });
+            apply();
+          };
+          window.__yuankuRefreshSubtitleBadges = function(){
+            known = {}; pending = {};
+            schedule();
+          };
+          document.addEventListener('DOMContentLoaded', schedule);
+          new MutationObserver(schedule).observe(
+            document.documentElement, {childList:true, subtree:true});
+          schedule();
+        })();
+        """
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: subtitleBadgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+        cfg.userContentController.add(
+            WeakScriptMessageHandler(context.coordinator),
+            name: "yuankuSubtitleBadge")
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -2126,7 +2252,41 @@ struct WebView: UIViewRepresentable {
             applyTheme(to: uiView)
         }
     }
-    class Coordinator: NSObject, WKNavigationDelegate {
+    class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        /// 字幕 badge lookup (build 31): the page posts the rels
+        /// it rendered; answer which have a pregenerated track
+        /// on this iPhone, using the same videoID ("rel:"+rel)
+        /// and cache key playback uses. One directory index per
+        /// batch, hashing off the main thread, so a thousand-
+        /// card list never stalls scrolling. Nothing leaves
+        /// the device.
+        func userContentController(_ userContentController: WKUserContentController,
+                                   didReceive message: WKScriptMessage) {
+            guard message.name == "yuankuSubtitleBadge",
+                  let rels = message.body as? [String], !rels.isEmpty,
+                  let webView = message.webView else { return }
+            let batch = Array(rels.prefix(2000))
+            DispatchQueue.global(qos: .userInitiated).async {
+                let index = PregenSubtitleCache.localIndex()
+                let matched = batch.filter {
+                    PregenSubtitleCache.hasLocalTrack(
+                        videoID: "rel:" + $0, index: index)
+                }
+                guard let checkedJSON = try? JSONSerialization.data(
+                        withJSONObject: batch),
+                      let matchedJSON = try? JSONSerialization.data(
+                        withJSONObject: matched),
+                      let checked = String(data: checkedJSON, encoding: .utf8),
+                      let hits = String(data: matchedJSON, encoding: .utf8)
+                else { return }
+                DispatchQueue.main.async {
+                    webView.evaluateJavaScript(
+                        "window.__yuankuSubtitleBadgeResult && "
+                        + "window.__yuankuSubtitleBadgeResult(\(checked), \(hits))",
+                        completionHandler: nil)
+                }
+            }
+        }
         var parent: WebView
         var appliedTheme: String
         weak var refreshControl: UIRefreshControl?

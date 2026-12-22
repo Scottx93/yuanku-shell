@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: xcode-27
@@ -57,5 +61,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VERSION=$(grep -m1 'CFBundleShortVersionString' project.yml | sed -E 's/.*: *"?([^"]+)"?/\1/')
+          BUILD=$(grep -m1 'CFBundleVersion' project.yml | sed -E 's/.*: *"?([^"]+)"?/\1/')
+          echo "Release version: v$VERSION build $BUILD"
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest YuanKuShell.ipa --title "Latest Build" --notes "Unsigned IPA built from ${{ github.sha }}." --latest
+          gh release create latest YuanKuShell.ipa --title "源库 v$VERSION build $BUILD" --notes "源库 v$VERSION build $BUILD — Unsigned IPA built from ${{ github.sha }}." --latest

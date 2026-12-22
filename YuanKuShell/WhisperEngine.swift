@@ -15,20 +15,19 @@ enum AISubtitleModelCategory {
     case streaming, segment
 }
 enum AISubtitleEngine: String {
-    case apple, whisper, hybrid
+    // Build 31 (user): realtime subtitles are Apple streaming
+    // ONLY. The Whisper streaming and Apple+Whisper hybrid
+    // engines from build 29 are removed; Whisper remains for
+    // pre-generated subtitles only.
+    case apple
     var category: AISubtitleModelCategory { .streaming }
-    /// Realtime playback engine (build 29): user-selectable in
-    /// 设置 › AI 字幕, default Apple. "whisper" = WhisperKit
-    /// streaming (CoreML / Neural Engine, VAD segments, window
-    /// resets on seek at the drag point).
     static var current: AISubtitleEngine {
-        // Build 29 supplement: three-way realtime engine.
-        // hybrid = Apple shows first, Whisper corrects/replaces.
-        switch UserDefaults.standard.string(forKey: "aiSubtitleEngine") {
-        case "whisper": return .whisper
-        case "hybrid": return .hybrid
-        default: return .apple
+        // Migrate a saved whisper/hybrid selection to apple.
+        let saved = UserDefaults.standard.string(forKey: "aiSubtitleEngine")
+        if saved != nil, saved != "apple" {
+            UserDefaults.standard.set("apple", forKey: "aiSubtitleEngine")
         }
+        return .apple
     }
 }
 
@@ -457,10 +456,12 @@ final class WhisperRecognizer {
         return w
     }
     static func prewarm() {
-        guard AISubtitleEngine.current != .apple else { return }
-        // WhisperKit streaming: warm the CoreML pipeline (model
-        // auto-downloads on first use).
-        Task { _ = try? await WhisperKitPregen.shared.pipeline(model: WhisperModel.selected) }
+        // Pre-generation warm-up only (realtime is Apple-only
+        // since build 31): load the shared whisper.cpp context
+        // off the main thread if the model is downloaded.
+        DispatchQueue.global(qos: .utility).async {
+            _ = loadShared()
+        }
     }
 
     private let lang: String
@@ -617,116 +618,6 @@ final class WhisperRecognizer {
             guard let self, !text.isEmpty else { return }
             self.lock.lock(); let stopped = self.stopped; self.lock.unlock()
             if !stopped { self.onText(text) }
-        }
-    }
-}
-
-/// WhisperKit streaming recognizer (build 29): PCM -> 16kHz mono
-/// Float -> energy VAD segmentation (silence ~0.45s or max ~4s)
-/// -> WhisperKit transcribe (CoreML, Neural Engine) -> sentence
-/// text into the existing translation pipeline. Seek/swipe uses
-/// the normal stop/start cycle, so the window resets at the drag
-/// point and recognition starts from there. Latest-only queue:
-/// a newer segment replaces a queued older one.
-final class WhisperKitStreamRecognizer {
-    private let lang: String
-    private let onText: (String) -> Void
-    private let lock = NSLock()
-    private var samples: [Float] = []
-    private var speechSamples = 0
-    private var silenceSamples = 0
-    private var hasSpeech = false
-    private var stopped = false
-    private var transcribing = false
-    private var pendingSegment: [Float]?
-    private var converter: AVAudioConverter?
-    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                             sampleRate: 16000, channels: 1, interleaved: false)!
-
-    init(lang: String, onText: @escaping (String) -> Void) {
-        self.lang = lang; self.onText = onText
-    }
-    func stop() {
-        lock.lock(); stopped = true; samples = []
-        pendingSegment = nil; lock.unlock()
-    }
-    func append(_ buffer: AVAudioPCMBuffer) {
-        guard let converted = convertTo16k(buffer),
-              let channel = converted.floatChannelData?[0] else { return }
-        let frames = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
-        guard !frames.isEmpty else { return }
-        var sum: Float = 0
-        for s in frames { sum += s * s }
-        let rms = sqrt(sum / Float(frames.count))
-        lock.lock()
-        if stopped { lock.unlock(); return }
-        samples.append(contentsOf: frames)
-        if rms > 0.012 {
-            hasSpeech = true; speechSamples += frames.count; silenceSamples = 0
-        } else if hasSpeech {
-            silenceSamples += frames.count
-        }
-        let shouldFlush = hasSpeech && speechSamples > 4800 &&
-            (silenceSamples > 7200 || samples.count > 64000)
-        var segment: [Float] = []
-        if shouldFlush {
-            segment = Array(samples.suffix(72000))
-            samples = Array(samples.suffix(4800))
-            hasSpeech = false; speechSamples = 0; silenceSamples = 0
-        } else if !hasSpeech && samples.count > 16000 {
-            samples = Array(samples.suffix(4800))
-        }
-        lock.unlock()
-        if !segment.isEmpty { transcribe(segment) }
-    }
-    private func convertTo16k(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        if buffer.format.sampleRate == 16000 && buffer.format.channelCount == 1
-            && buffer.format.commonFormat == .pcmFormatFloat32 { return buffer }
-        if converter == nil || converter!.inputFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: targetFormat)
-        }
-        guard let converter else { return nil }
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 1024
-        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return nil }
-        var error: NSError?; var fed = false
-        converter.convert(to: out, error: &error) { _, status in
-            if fed { status.pointee = .noDataNow; return nil }
-            fed = true; status.pointee = .haveData; return buffer
-        }
-        return error == nil && out.frameLength > 0 ? out : nil
-    }
-    private func transcribe(_ segment: [Float]) {
-        lock.lock()
-        if stopped { lock.unlock(); return }
-        if transcribing { pendingSegment = segment; lock.unlock(); return }
-        transcribing = true
-        lock.unlock()
-        run(segment)
-    }
-    private func run(_ segment: [Float]) {
-        let lang = self.lang
-        let model = WhisperModel.selected
-        Task { [weak self] in
-            let t0 = Date()
-            var text = ""
-            do {
-                let segs = try await WhisperKitPregen.shared.transcribe(
-                    samples: segment, lang: lang, model: model)
-                text = segs.map(\.text).joined(separator: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            } catch {
-                AppLog.write("whisper", "whisperkit stream error \(error.localizedDescription)")
-            }
-            AppLog.write("whisper", "whisperkit stream segment audioSec=\(String(format: "%.1f", Double(segment.count) / 16000)) inferMs=\(Int(Date().timeIntervalSince(t0) * 1000)) model=\(model.rawValue) coreml=ane chars=\(text.count)")
-            guard let self else { return }
-            self.lock.lock()
-            let pending = self.pendingSegment
-            self.pendingSegment = nil
-            let stopped = self.stopped
-            if pending == nil || stopped { self.transcribing = false }
-            self.lock.unlock()
-            if !stopped, !text.isEmpty { self.onText(text) }
-            if let pending, !stopped { self.run(pending) }
         }
     }
 }

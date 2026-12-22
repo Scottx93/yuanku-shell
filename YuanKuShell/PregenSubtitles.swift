@@ -28,6 +28,13 @@ struct PregenCue: Codable, Equatable {
     }
 }
 
+extension Notification.Name {
+    /// Local pregenerated tracks changed (save/delete/clear):
+    /// the 资源库 list refreshes its 「字幕」 badges (build 31).
+    static let yuankuLocalSubtitlesChanged =
+        Notification.Name("yuankuLocalSubtitlesChanged")
+}
+
 /// Pre-generated subtitle track cache: one JSON per
 /// video + recognition language + translation target + Whisper model,
 /// in Application Support/SubtitleCache. A cached track opens
@@ -84,6 +91,8 @@ enum PregenSubtitleCache {
             try? data.write(to: url.deletingPathExtension()
                 .appendingPathExtension("meta.json"), options: .atomic)
         }
+        NotificationCenter.default.post(
+            name: .yuankuLocalSubtitlesChanged, object: nil)
     }
     /// Every cache key this video could have: all recognition
     /// languages x targets x model tiers (incl. removed Medium).
@@ -106,6 +115,43 @@ enum PregenSubtitleCache {
             FileManager.default.fileExists(atPath: fileURL(key: $0).path)
         } || listLocal().contains { $0.meta?.videoID == videoID }
     }
+    /// One-pass index of every local track for list badges
+    /// (build 31): cache filenames (covers legacy tracks with
+    /// no meta sidecar, matched by recomputing the same key
+    /// playback uses) + videoIDs from meta sidecars. One
+    /// directory listing, no cue files decoded.
+    struct LocalIndex {
+        var keys: Set<String> = []
+        var videoIDs: Set<String> = []
+    }
+    static func localIndex() -> LocalIndex {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SubtitleCache", isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        var index = LocalIndex()
+        for url in files {
+            let name = url.lastPathComponent
+            if name.hasSuffix(".meta.json") {
+                if let data = try? Data(contentsOf: url),
+                   let meta = try? JSONDecoder().decode(Meta.self, from: data),
+                   let videoID = meta.videoID {
+                    index.videoIDs.insert(videoID)
+                }
+            } else if url.pathExtension == "json" {
+                index.keys.insert(url.deletingPathExtension().lastPathComponent)
+            }
+        }
+        return index
+    }
+    /// Badge check against a prebuilt index: same match key as
+    /// playback (videoID -> key(videoID|lang|target|model)),
+    /// so a badge never appears for a different video that
+    /// merely shares a filename.
+    static func hasLocalTrack(videoID: String, index: LocalIndex) -> Bool {
+        if index.videoIDs.contains(videoID) { return true }
+        return keysForVideo(videoID: videoID).contains { index.keys.contains($0) }
+    }
     /// Delete every local track for this video; returns count.
     @discardableResult
     static func deleteAllForVideo(videoID: String) -> Int {
@@ -114,10 +160,20 @@ enum PregenSubtitleCache {
             keys.insert(entry.key)
         }
         var removed = 0
-        for key in keys
-        where FileManager.default.fileExists(atPath: fileURL(key: key).path) {
+        for key in keys {
+            let cueExists = FileManager.default.fileExists(
+                atPath: fileURL(key: key).path)
+            // Also sweep orphan meta sidecars (cue file already
+            // gone): the badge index reads videoIDs from meta,
+            // so a leftover sidecar would keep the badge alive
+            // after deletion. delete() removes both files and
+            // posts the badge-refresh notification.
+            let metaExists = FileManager.default.fileExists(
+                atPath: fileURL(key: key).deletingPathExtension()
+                    .appendingPathExtension("meta.json").path)
+            guard cueExists || metaExists else { continue }
             delete(key: key)
-            removed += 1
+            if cueExists { removed += 1 }
         }
         return removed
     }
@@ -126,6 +182,8 @@ enum PregenSubtitleCache {
         try? FileManager.default.removeItem(
             at: fileURL(key: key).deletingPathExtension()
                 .appendingPathExtension("meta.json"))
+        NotificationCenter.default.post(
+            name: .yuankuLocalSubtitlesChanged, object: nil)
     }
     /// All local tracks for the manage page, newest first. Older
     /// caches without a meta sidecar still list (model unknown).
@@ -153,6 +211,8 @@ enum PregenSubtitleCache {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SubtitleCache", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
+        NotificationCenter.default.post(
+            name: .yuankuLocalSubtitlesChanged, object: nil)
     }
     static var usageText: String {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

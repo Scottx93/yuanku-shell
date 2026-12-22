@@ -82,6 +82,17 @@ final class LiveTranslateController: ObservableObject {
     /// audioTimeRange against the VLC-clock-stamped input
     /// buffers (v1.0.6 timing alignment). -1 = unknown.
     @Published var originalAudioEnd: Double = -1
+    /// VLC clock (seconds) where the current sentence STARTS
+    /// (build 31 sentence-start alignment). Estimated in
+    /// updateOriginal from the analyzer range + first-appearance
+    /// audio end, capped by a speaking-rate duration estimate so
+    /// a cumulative result range cannot pull it too early.
+    /// The view displays the translation when the VLC clock
+    /// reaches this time (minus ~0.25s), never on recognition
+    /// landing -- that was the 1.2-2.3s-early bug in build 30.
+    /// -1 = unknown (display immediately).
+    @Published var originalAudioStart: Double = -1
+    private var sentenceFirstAudioEnd: Double = -1
     /// Playback clock provider wired by the player view (VLC
     /// single engine): stamps input buffers so recognised text
     /// carries the position of the sound it came from.
@@ -110,6 +121,8 @@ final class LiveTranslateController: ObservableObject {
         sentenceRevision += 1
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         originalIsFinal = false
+        originalAudioStart = -1
+        sentenceFirstAudioEnd = -1
         original = ""
         translated = ""
     }
@@ -406,11 +419,34 @@ final class LiveTranslateController: ObservableObject {
     /// as a sentence (pause-based 断句 for languages/results that
     /// rarely emit punctuation). The overlay only ever holds the
     /// latest sentence — nothing accumulates.
-    func updateOriginal(raw: String, recognizerFinal: Bool, audioEnd: Double = -1) {
+    func updateOriginal(raw: String, recognizerFinal: Bool,
+                        audioStart: Double = -1, audioEnd: Double = -1) {
         if audioEnd >= 0 { originalAudioEnd = audioEnd }
         let (text, punctuated) = Self.currentSentence(raw)
         guard !text.isEmpty else { return }
         let complete = recognizerFinal || punctuated
+        // Sentence-start estimate (build 31). A growing/shrinking
+        // provisional of the same sentence keeps its start; a new
+        // sentence stamps a fresh one. Speaking-rate cap: en/fr/de
+        // ~12 chars/s, ja/zh/ko ~6 chars/s, plus 0.3s slack.
+        let sameSentence = !original.isEmpty && !originalIsFinal
+            && (text.hasPrefix(original) || original.hasPrefix(text))
+        if !sameSentence {
+            sentenceFirstAudioEnd = audioEnd
+            let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 6.0 : 12.0
+            let estDur = max(0.6, Double(text.count) / rate)
+            if audioEnd >= 0 {
+                var start = audioEnd - min(estDur, 1.2)
+                if audioStart >= 0, audioStart < audioEnd {
+                    start = max(audioStart, audioEnd - estDur - 0.3)
+                }
+                originalAudioStart = max(0, start)
+            } else {
+                originalAudioStart = -1
+            }
+        } else if originalAudioStart < 0, audioEnd >= 0 {
+            originalAudioStart = max(0, audioEnd - 0.5)
+        }
         // Same text re-reported as volatile after pause-finalising:
         // keep it final, do not flip back to provisional.
         if text == original && originalIsFinal && !complete { return }
@@ -445,6 +481,15 @@ final class LiveTranslateController: ObservableObject {
 
     /// Clear the overlay after ~2.5s without new speech.
     private func scheduleSilenceClear(after seconds: Double = 2.5) {
+        // Build 31: a sentence recognised ahead of playback is
+        // displayed at its sentence start, which may be after
+        // the plain 2.5s silence window; do not clear it before
+        // it has had its display time.
+        var seconds = seconds
+        if originalAudioStart >= 0, let clock = clockProvider?(),
+           originalAudioStart > clock {
+            seconds = min(8, originalAudioStart - clock + 2.5)
+        }
         clearTask?.cancel()
         let gen = generation
         let shown = original
@@ -509,8 +554,7 @@ final class LiveTranslateController: ObservableObject {
     /// prepare) so enabling translation / swiping to the next video
     /// starts without cold delay. Safe to call repeatedly.
     func warmUp(lang: String? = nil) {
-        if AISubtitleEngine.current == .whisper { WhisperRecognizer.prewarm(); return }
-        let target = lang ?? sourceLang
+         let target = lang ?? sourceLang
         // Already running this language: prewarming another
         // analyzer for it only burns a recognizer slot (running +
         // same-lang prepared + next-lang prepared hit the system
@@ -598,9 +642,7 @@ final class LiveTranslateController: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
-    private var whisperRecognizer: WhisperRecognizer?
-    private var whisperKitRecognizer: WhisperKitStreamRecognizer?
-
+ 
     /// Single-recognizer clean (user 2026-12-21): cancel the
     /// active task, end its audio request, release the old
     /// analyzer stream and drop buffered tap audio, so exactly
@@ -653,6 +695,8 @@ final class LiveTranslateController: ObservableObject {
         startedAt = Date()
         firstAudioAt = nil
         originalAudioEnd = -1
+        originalAudioStart = -1
+        sentenceFirstAudioEnd = -1
         lastResultAt = .distantPast
         lastEnergyAt = .distantPast
         audioEnergyDetected = false
@@ -660,7 +704,7 @@ final class LiveTranslateController: ObservableObject {
         audioReceived = false
         speechDetected = false
         startupStage = "启动端侧识别…"
-        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) source=\(externalMode ? "vlc-single" : "avplayer-tap") model=\(WhisperModel.selected.rawValue) realtimeModel=\(WhisperRecognizer.realtimeModel.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
+        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) source=\(externalMode ? "vlc-single" : "avplayer-tap") model=\(WhisperModel.selected.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
         clearSubtitles()
         // Single recognizer: any remnant from a previous session
         // (stream not yet cancelled) is cleaned before claiming
@@ -712,9 +756,7 @@ final class LiveTranslateController: ObservableObject {
         clearTask?.cancel(); clearTask = nil
         if analyzerStop != nil { lastAnalyzerStopAt = Date() }
         analyzerStop?(); analyzerStop = nil
-        whisperRecognizer?.stop(); whisperRecognizer = nil
-        whisperKitRecognizer?.stop(); whisperKitRecognizer = nil
-        clearSubtitles()
+         clearSubtitles()
         enabled = false
         recognitionTask?.cancel(); recognitionTask = nil
         recognitionRequest?.endAudio(); recognitionRequest = nil
@@ -726,128 +768,13 @@ final class LiveTranslateController: ObservableObject {
         status = ""
     }
     private func begin(player: AVPlayer?) {
-        // Build 29: realtime engine selectable (default Apple).
-        // Whisper = WhisperKit streaming on the Neural Engine.
-        if AISubtitleEngine.current == .whisper {
-            beginWhisper(player: player)
-            return
-        }
-        if AISubtitleEngine.current == .hybrid {
-            beginHybridWhisper(player: player)
-            // fall through: Apple pipeline shows subtitles first
-        }
+        // Build 31 (user): realtime subtitles are Apple
+        // streaming only; Whisper/hybrid streaming removed.
         if #available(iOS 26, *), SpeechTranscriber.isAvailable {
             beginAnalyzer(player: player)
             return
         }
         beginLegacy(player: player)
-    }
-
-    /// Hybrid correction (build 29 supplement): WhisperKit
-    /// listens on the same PCM via the box tee; its segment
-    /// result replaces the Apple sentence (final), then Apple
-    /// continues with the next sentence. Seek stop/start resets
-    /// both windows at the drag point.
-    private func beginHybridWhisper(player: AVPlayer?) {
-        let gen = generation
-        let lang = sourceLang
-        let recognizer = WhisperKitStreamRecognizer(lang: lang) { [weak self] text in
-            Task { @MainActor in
-                guard let self, self.enabled, self.generation == gen,
-                      self.sourceLang == lang else { return }
-                AppLog.write("subtitle", "hybrid whisper correction chars=\(text.count)")
-                self.updateOriginal(raw: text, recognizerFinal: true)
-            }
-        }
-        whisperKitRecognizer = recognizer
-        Task { _ = try? await WhisperKitPregen.shared.pipeline(
-            model: WhisperModel.selected) }
-        // Tee is wired when the Apple path attaches its handler;
-        // store on the box now (external) or via tapStorage once
-        // beginAnalyzer/beginLegacy creates it.
-        if externalMode, let externalBox {
-            externalBox.teeOnBuffer = { buffer, _ in recognizer.append(buffer) }
-        } else {
-            // AV tap path creates its box inside begin*; poll
-            // briefly for tapStorage and tee onto it.
-            Task { @MainActor [weak self] in
-                for _ in 0..<50 {
-                    guard let self, self.enabled, self.generation == gen else { return }
-                    if let box = self.tapStorage {
-                        box.teeOnBuffer = { buffer, _ in recognizer.append(buffer) }
-                        return
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
-            }
-        }
-        AppLog.write("subtitle", "hybrid start lang=\(lang) model=\(WhisperModel.selected.rawValue)")
-    }
-
-    /// Whisper streaming engine (build 29): PCM (VLC/FFmpeg
-    /// external box or AVPlayer tap) -> VAD segments ->
-    /// WhisperKit (CoreML / Neural Engine) -> sentence text into
-    /// the same updateOriginal/translation flow. Seek/swipe
-    /// restarts via stop/start, resetting the window at the
-    /// drag point. Model auto-downloads on first use.
-    private func beginWhisper(player: AVPlayer?) {
-        let gen = generation
-        let lang = sourceLang
-        let box: TapBox
-        if externalMode, let externalBox {
-            box = externalBox; box.buffering = true; tapStorage = box
-        } else {
-            guard player?.currentItem != nil else {
-                status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
-            }
-            box = TapBox(); box.buffering = true; tapStorage = box
-        }
-        box.onSpeechEnergy = { [weak self] in
-            Task { @MainActor in self?.noteAudioEnergy() }
-        }
-        box.onFirstBuffer = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
-                self.audioReceived = true
-                if self.firstAudioAt == nil { self.firstAudioAt = Date() }
-                if self.original.isEmpty && !self.speechDetected {
-                    if self.isReady { self.noteReadyWaitingForSpeech() }
-                    else { self.startupStage = "已收到音频，识别启动中…" }
-                }
-            }
-        }
-        if !externalMode {
-            guard let item = player?.currentItem, attachTap(item: item, box: box) else {
-                status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
-            }
-        }
-        let recognizer = WhisperKitStreamRecognizer(lang: lang) { [weak self] text in
-            Task { @MainActor in
-                guard let self, self.enabled, self.generation == gen,
-                      self.sourceLang == lang else { return }
-                self.updateOriginal(raw: text, recognizerFinal: true)
-            }
-        }
-        whisperKitRecognizer = recognizer
-        box.setOnBuffer { buffer, _ in recognizer.append(buffer) }
-        status = "Whisper 流式识别中（神经引擎）"
-        AppLog.write("subtitle", "whisperkit stream start lang=\(lang) model=\(WhisperModel.selected.rawValue)")
-        Task { [weak self] in
-            let ok = (try? await WhisperKitPregen.shared.pipeline(
-                model: WhisperModel.selected)) != nil
-            await MainActor.run {
-                guard let self, self.enabled, self.generation == gen else { return }
-                if ok {
-                    self.isReady = true; self.status = ""
-                    AppLog.write("subtitle", "whisperkit stream ready")
-                    self.noteReadyWaitingForSpeech()
-                } else {
-                    self.status = "Whisper 模型加载失败"
-                    self.enabled = false; self.isStarting = false
-                }
-            }
-        }
     }
 
     /// Apple official on-device path (iOS 26+): SpeechAnalyzer +
@@ -1050,8 +977,11 @@ final class LiveTranslateController: ObservableObject {
                         // timeline = VLC clock (stamped above).
                         let audioEnd = result.range.end.seconds.isFinite
                             ? result.range.end.seconds : -1
+                        let audioStart = result.range.start.seconds.isFinite
+                            ? result.range.start.seconds : -1
                         self.updateOriginal(raw: String(result.text.characters),
                                             recognizerFinal: result.isFinal,
+                                            audioStart: audioStart,
                                             audioEnd: audioEnd)
                     }
                 } catch {
@@ -2618,6 +2548,12 @@ struct LivePlayerView: View {
     @State private var lastProvisionalSentAt = Date.distantPast
     @State private var provisionalScheduled = false
     @State private var pendingTranslationSentAt = Date.distantPast
+    /// Build 31 sentence-start display scheduling: a translated
+    /// sentence recognised early waits here until the VLC clock
+    /// reaches its sentence start (minus 0.25s). Superseded by
+    /// any newer sentence / seek / clear.
+    @State private var pendingDisplayTask: Task<Void, Never>?
+    @State private var pendingDisplaySeq = 0
     /// Future-subtitle hold (v1.0.8): a translation whose audio
     /// ends >1.5s ahead of the picture clock is stashed here and
     /// shown when the picture catches up, never early. Pacing
@@ -2918,6 +2854,17 @@ struct LivePlayerView: View {
                 sendForTranslation(text, final: true)
                 return
             }
+            // Build 31: provisional text is NOT translated/shown
+            // for normal sentences -- whole-sentence display only,
+            // so the overlay never jumps word by word. A long
+            // sentence (>4s of audio, still no 断句) sends its
+            // confirmed-so-far text once per throttle window so it
+            // cannot land seconds late (build 30 long sentence
+            // was +1.2s). Same sentence start alignment applies.
+            let sentenceAudioDur = controller.originalAudioEnd >= 0
+                && controller.originalAudioStart >= 0
+                ? controller.originalAudioEnd - controller.originalAudioStart : 0
+            guard sentenceAudioDur > 4 else { return }
             // Provisional sentence: 150ms THROTTLE (v4.5 fast
             // path restored). The v4.6 350ms debounce reset on
             // every volatile update, so during continuous speech
@@ -2978,7 +2925,7 @@ struct LivePlayerView: View {
         .onChange(of: controller.isReady) { _ in checkSubtitleReady() }
         .onChange(of: controller.translated) { text in
             if !text.isEmpty, let t0 = seekSubtitleStartAt {
-                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) audioEnd=\(String(format: "%.1f", controller.originalAudioEnd)) source=live")
+                AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) sentenceStart=\(String(format: "%.1f", controller.originalAudioStart)) sentenceEnd=\(String(format: "%.1f", controller.originalAudioEnd)) source=live")
                 seekSubtitleStartAt = nil
             }
             checkSubtitleReady()
@@ -3017,9 +2964,8 @@ struct LivePlayerView: View {
                     Section {
                         if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
                             || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
-                            Button("删除本机字幕", role: .destructive) {
-                                showMoreMenu = false
-                                deletePregenTrack()
+                            Button("删除本视频字幕", role: .destructive) {
+                                showDeleteSubtitleConfirm = true
                             }
                         }
                         if item.rel != nil && videoProtectionEnabled {
@@ -3036,6 +2982,17 @@ struct LivePlayerView: View {
                 }
                 .navigationTitle("更多选项")
                 .toolbar { Button("关闭") { showMoreMenu = false } }
+                .confirmationDialog("删除本视频的全部本机字幕？",
+                                    isPresented: $showDeleteSubtitleConfirm,
+                                    titleVisibility: .visible) {
+                    Button("删除本视频字幕", role: .destructive) {
+                        showMoreMenu = false
+                        deletePregenTrack()
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
+                }
             }
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
@@ -3191,31 +3148,72 @@ struct LivePlayerView: View {
         return current
     }
     private func presentTranslated(_ text: String, source: String) {
-        var current = playbackClock()
-        if let at = seekBaselineAt {
-            let elapsed = Date().timeIntervalSince(at)
-            if elapsed < 20 {
-                current = max(current, seekSubtitleTarget + elapsed)
-            } else {
+        // Build 31: display aligned to SENTENCE START on the VLC
+        // clock. Recognition/translation still run ahead via the
+        // pacing lead, but the overlay updates when playback
+        // reaches the sentence (0.25s early allowance), target
+        // lag within +-0.5s. This is not the old audioEnd hold:
+        // a sentence recognised early is shown at its first word,
+        // not parked until its last word has been spoken.
+        // Seek: if the drag point falls inside the sentence
+        // (start <= target <= end) or the sentence already
+        // started, show immediately -- never wait for the next
+        // sentence.
+        pendingDisplayTask?.cancel(); pendingDisplayTask = nil
+        pendingDisplaySeq += 1
+        let seq = pendingDisplaySeq
+        let sentenceStart = controller.originalAudioStart
+        let sentenceEnd = controller.originalAudioEnd
+        let gen = controller.generation
+        func showNow() {
+            // Superseded/cleared while waiting: never resurrect.
+            guard controller.original == source
+                    || controller.original.hasPrefix(source) else { return }
+            let displayVlc = playbackClock()
+            if sentenceEnd >= 0, displayVlc - sentenceEnd > 6 {
+                AppLog.write("subtitle", "dropped stale subtitle sentenceStart=\(String(format: "%.1f", sentenceStart)) sentenceEnd=\(String(format: "%.1f", sentenceEnd)) displayVlc=\(String(format: "%.1f", displayVlc)) lagSec=\(String(format: "%.1f", sentenceStart >= 0 ? displayVlc - sentenceStart : -1))")
+                return
+            }
+            AppLog.write("subtitle", "subtitle aligned sentenceStart=\(String(format: "%.1f", sentenceStart)) sentenceEnd=\(String(format: "%.1f", sentenceEnd)) displayVlc=\(String(format: "%.1f", displayVlc)) lagSec=\(String(format: "%.1f", sentenceStart >= 0 ? displayVlc - sentenceStart : -1))")
+            controller.translated = text
+            if seekBaselineAt != nil,
+               Date().timeIntervalSince(seekBaselineAt!) > 20 {
                 seekBaselineAt = nil
             }
         }
-        let audioEnd = controller.originalAudioEnd
-        if audioEnd >= 0, current - audioEnd > 6 {
-            AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
-            return
+        guard sentenceStart >= 0 else { showNow(); return }
+        let now = playbackClock()
+        let seekInside = seekBaselineAt != nil
+            && sentenceStart <= seekSubtitleTarget
+            && (sentenceEnd < 0 || seekSubtitleTarget <= sentenceEnd + 1)
+        if seekInside || now >= sentenceStart - 0.25 {
+            showNow(); return
         }
-        // Build 30 (user): NO hold of any kind. Whole sentence
-        // is recognised/translated early via the pacing lead
-        // (1.2s normal / 2.5s after seek) and displayed the
-        // moment translation lands -- aligned to voice time by
-        // the lead, never parked waiting for the clock. After a
-        // seek the drag point is the baseline, so subtitles
-        // appear immediately.
-        if audioEnd >= 0 {
-            AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
+        // Future sentence: schedule at sentenceStart - 0.25 on
+        // the playback clock. Poll the real VLC clock (rate /
+        // pause safe) instead of sleeping a fixed wall interval.
+        pendingDisplayTask = Task { [self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled else { return }
+                let due = await MainActor.run { () -> Bool in
+                    guard pendingDisplaySeq == seq,
+                          controller.generation == gen,
+                          controller.original == source
+                            || controller.original.hasPrefix(source)
+                    else { return true }
+                    return playbackClock() >= sentenceStart - 0.25
+                }
+                if due {
+                    await MainActor.run {
+                        guard pendingDisplaySeq == seq,
+                              controller.generation == gen else { return }
+                        showNow()
+                    }
+                    return
+                }
+            }
         }
-        controller.translated = text
     }
 
     private func sendForTranslation(_ text: String, final: Bool) {
@@ -3478,22 +3476,22 @@ struct LivePlayerView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "trash").frame(width: 24)
-                            Text("删除本机字幕")
+                            Text("删除本视频字幕")
                             Spacer()
                         }
                         .padding(.horizontal, 20).padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .confirmationDialog("删除这部视频的全部本机字幕？",
+                    .confirmationDialog("删除本视频的全部本机字幕？",
                                         isPresented: $showDeleteSubtitleConfirm,
                                         titleVisibility: .visible) {
-                        Button("删除本机字幕", role: .destructive) {
+                        Button("删除本视频字幕", role: .destructive) {
                             showSubtitleMenu = false
                             deletePregenTrack()
                         }
                         Button("取消", role: .cancel) {}
                     } message: {
-                        Text("删除这部视频在本机保存的全部预生成字幕（所有语言/模型），不影响服务端。")
+                        Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
                     }
                 }
                 Text("字幕只保存在本机，不上传服务端；重新生成会覆盖本机字幕。")
@@ -3731,14 +3729,16 @@ struct LivePlayerView: View {
         }
     }
     private func deletePregenTrack() {
-        // Every local track for this video (all languages,
-        // targets and model tiers), not just the current one.
+        // Every local track for THIS video only (all languages,
+        // targets and model tiers), never clearAll: other
+        // videos' local subtitles stay untouched (user
+        // 2026-12-22). Global clear lives in Settings only.
         let removed = PregenSubtitleCache.deleteAllForVideo(videoID: pregenVideoID)
         AppLog.write("pregen", "deleted local tracks count=\(removed)")
         pregenCues = []
         pregenTrackModel = ""
         pregenTrackRevision += 1
-        waitHint = "本机字幕已删除"
+        waitHint = "本视频字幕已删除"
         if !manualOff && defaultTranslateEnabled { applyTranslation(force: true) }
     }
     /// (Re)start translation for the current video unless the user
