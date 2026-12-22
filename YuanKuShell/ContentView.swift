@@ -1559,6 +1559,12 @@ struct SettingsTabView: View {
         }
     }
 
+    static func backupFileName(_ value: Any?) -> String? {
+        guard let dict = value as? [String: Any] else { return nil }
+        let latest = (dict["latest"] as? [String: Any]) ?? dict
+        return latest["name"] as? String
+    }
+
     /// Download latest backup zip to this phone (cookies from the
     /// logged-in web view), then offer ShareLink to save it.
     private func downloadBackup() async {
