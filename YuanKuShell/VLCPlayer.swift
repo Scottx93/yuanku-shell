@@ -572,8 +572,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// canStartPictureInPictureAutomaticallyFromInline
     /// = false in PiPManager.attach).
     @MainActor func togglePiP() {
-        guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
-            AppLog.write("player", "vlc pip toggle ignored: video PiP disabled in settings")
+        // Switch off = no video PiP at all, manual included
+        // (Scott confirmed 2026-12-23); stopping stays allowed.
+        if !isPiPActive,
+           !(UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true) {
+            AppLog.write("player", "vlc pip toggle ignored: videoPiPEnabled off")
             return
         }
         if isPiPActive {

@@ -2232,8 +2232,12 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         controller?.canStartPictureInPictureAutomaticallyFromInline = false
     }
     func toggle() {
-        guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
-            AppLog.write("player", "pip toggle ignored: video PiP disabled in settings"); return
+        // Switch off = no video PiP at all, manual included
+        // (Scott confirmed 2026-12-23).
+        if controller?.isPictureInPictureActive != true, !startRequested,
+           !(UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true) {
+            AppLog.write("player", "pip toggle ignored: videoPiPEnabled off")
+            return
         }
         guard let controller else {
             AppLog.write("player", "pip toggle ignored: no controller supported=\(isSupported)")
@@ -4635,6 +4639,7 @@ struct LivePlayerView: View {
     // (west = English, asia = Japanese). Manual off lasts for this
     // player session; manual language lasts until the next swipe.
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
+    @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
     @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
@@ -4825,7 +4830,6 @@ struct LivePlayerView: View {
                                           : String(format: "%02d:%02d", t/60, t%60)
     }
 
-    @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     /// Formats AVPlayer cannot open at all (no tracks, tap attach
     /// fails, clock never advances): VLC must play these alone,
     /// whatever engine the user picked, or they simply don't play
@@ -5047,7 +5051,7 @@ struct LivePlayerView: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("旋转画面")
-                        if videoPiPEnabled && PiPManager.shared.isSupported {
+                        if PiPManager.shared.isSupported && videoPiPEnabled {
                             // VLC mode: the AVPlayerLayer is not on
                             // screen, so AVPlayer PiP has nothing to
                             // float; VLCKit 4's own PiP controller

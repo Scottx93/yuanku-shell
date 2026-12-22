@@ -733,7 +733,14 @@ enum PregenTranscriber {
             // capability / sync / download failure returns nil
             // here and the build-42 paths below run unchanged
             // (with resume seek/filter applied).
-            if let rel, !rel.isEmpty {
+            // Build 44: 设置「源库」服务端音频抽取开关
+            // (default on); off skips protocol 0.3 and the
+            // local extraction paths below run instead.
+            let serverAudioEnabled = UserDefaults.standard.object(forKey: "serverAudioExtractEnabled") as? Bool ?? true
+            if !serverAudioEnabled {
+                AppLog.write("pregen", "protocol0.3 server audio disabled in settings; local extraction")
+            }
+            if serverAudioEnabled, let rel, !rel.isEmpty {
                 if let cues = try await serverAudioTranscribe(
                     sourceURL: sourceURL, serverRel: rel,
                     resumeSec: resume, lang: lang, model: model,
@@ -1039,6 +1046,36 @@ enum PregenTranscriber {
         return false
     }
 
+    /// Declared audio params from the handshake (protocol 0.3
+    /// bitrate optimisation): target bitrate + the realtime
+    /// factor the stream must sustain. Defaults match the
+    /// pre-optimisation server (64kbps, 2x) when undeclared.
+    private static func capabilitiesAudioParams(
+        _ obj: Any) -> (bitrateKbps: Double, minFactor: Double) {
+        var kbps = 64.0
+        var factor = 2.0
+        func walk(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                for (key, v) in dict {
+                    let k = key.lowercased()
+                    if k == "bitratekbps" || k == "targetbitratekbps",
+                       let n = v as? NSNumber, n.doubleValue > 0 {
+                        kbps = n.doubleValue
+                    }
+                    if k == "minrealtimefactor",
+                       let n = v as? NSNumber, n.doubleValue > 0 {
+                        factor = n.doubleValue
+                    }
+                    walk(v)
+                }
+            } else if let array = value as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(obj)
+        return (kbps, factor)
+    }
+
     /// Build 43 protocol 0.3 server audio track. Returns nil
     /// for ANY capability/sync/download/recognition failure
     /// that happens before cues are emitted, so the caller
@@ -1078,13 +1115,17 @@ enum PregenTranscriber {
         guard await waitIfPaused() else { throw PregenError.cancelled }
         let cookie = await cookieHeader(for: sourceURL)
         var capRequest = URLRequest(url: capURL)
-        capRequest.timeoutInterval = 15
+        // Handshake must be fast (server answers from memory);
+        // 2s and we go local instead of stalling generation.
+        capRequest.timeoutInterval = 2
         capRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         if let cookie { capRequest.setValue(cookie, forHTTPHeaderField: "Cookie") }
         let capConfig = URLSessionConfiguration.default
         capConfig.httpCookieStorage = nil
-        capConfig.timeoutIntervalForRequest = 15
-        capConfig.timeoutIntervalForResource = 30
+        capConfig.timeoutIntervalForRequest = 2
+        capConfig.timeoutIntervalForResource = 2
+        var declaredKbps = 64.0
+        var minFactor = 2.0
         do {
             let (data, response) = try await URLSession(configuration: capConfig)
                 .data(for: capRequest)
@@ -1095,6 +1136,9 @@ enum PregenTranscriber {
                 AppLog.write("pregen", "protocol0.3 capabilities unavailable status=\(status); fallback to local extraction")
                 return nil
             }
+            let params = capabilitiesAudioParams(obj)
+            declaredKbps = params.bitrateKbps
+            minFactor = params.minFactor
             guard capabilitiesAllowAudioTrack(obj) else {
                 let keys = (obj as? [String: Any])?.keys.sorted()
                     .joined(separator: ",") ?? "?"
@@ -1127,11 +1171,11 @@ enum PregenTranscriber {
                 if expected > 0 {
                     progress(0.25 * min(1, Double(bytes) / Double(expected)))
                 } else if let durationSec, durationSec > 0 {
-                    // Chunked response: rough estimate at
-                    // ~128kbps AAC (16KB/s) so the bar moves;
+                    // Chunked response: estimate from the
+                    // declared bitrate so the bar moves;
                     // cosmetic only.
                     progress(min(0.24, 0.25 * Double(bytes)
-                                 / (durationSec * 16000)))
+                                 / (durationSec * declaredKbps * 125)))
                 }
             })
         var audioRequest = URLRequest(url: audioURL)
@@ -1148,63 +1192,177 @@ enum PregenTranscriber {
             taskProvider: { delegate.task }, isCancelled: isCancelled,
             waitIfPaused: waitIfPaused,
             onCancel: { delegate.markGateCancelled() })
-        let outcome: PregenServerAudioOutcome
-        do {
-            outcome = try await withCheckedThrowingContinuation {
+        // Build 44: recognize while downloading. The ADTS
+        // stream appends to `temp`; once ~96s of audio is on
+        // disk (by declared bitrate) recognition starts on the
+        // prefix, then each pass resumes from the recognized
+        // second after ~64s more audio arrives. Cue times
+        // shift by resumeSec + pass start (stream 0 == the
+        // startSec point; the raw offset header is never
+        // added). A pass that hits the growing EOF early
+        // (partial last frame) just waits for more bytes;
+        // failure after cues emitted surfaces with the
+        // checkpoint intact, failure before any cue falls
+        // back to local extraction exactly like build 43.
+        defer {
+            monitor.cancel()
+            session.finishTasksAndInvalidate()
+        }
+        let downloadTask = Task {
+            try await withCheckedThrowingContinuation {
                 (cont: CheckedContinuation<PregenServerAudioOutcome, Error>) in
                 delegate.continuation = cont
                 delegate.task = session.dataTask(with: audioRequest)
                 delegate.task?.resume()
             }
-        } catch {
-            monitor.cancel()
-            session.finishTasksAndInvalidate()
-            throw error
         }
-        monitor.cancel()
-        session.finishTasksAndInvalidate()
+        var recognized = 0.0
+        var allCues: [PregenCue] = []
+        var emitted = false
+        var pass = 0
+        var lastPassBytes = 0
+        // Speed watchdog (bitrate handshake): the stream must
+        // sustain >= minFactor x realtime audio-seconds, else
+        // abort and fall back to local extraction. Sampled in
+        // >=5s windows after an 8s startup grace; two bad
+        // windows in a row = sustained. Suspended (pause gate)
+        // windows are discarded, never counted against it.
+        let downloadStart = Date()
+        var sampleAt = downloadStart
+        var sampleBytes = 0
+        var badWindows = 0
+        var slowAbort = false
+        func checkSpeed() {
+            if slowAbort || delegate.isFinished { return }
+            if delegate.task?.state == .suspended {
+                sampleAt = Date(); sampleBytes = delegate.bytesWritten
+                return
+            }
+            let now = Date()
+            let window = now.timeIntervalSince(sampleAt)
+            guard window >= 5,
+                  now.timeIntervalSince(downloadStart) >= 8 else { return }
+            let kbps = delegate.headerBitrateKbps ?? declaredKbps
+            guard kbps > 0 else { return }
+            let audioSec = Double(delegate.bytesWritten - sampleBytes)
+                * 8 / (kbps * 1000)
+            let factor = audioSec / window
+            sampleAt = now; sampleBytes = delegate.bytesWritten
+            if factor >= minFactor {
+                badWindows = 0
+            } else {
+                badWindows += 1
+                AppLog.write("pregen", "protocol0.3 speed below floor factor=\(String(format: "%.2f", factor))x floor=\(String(format: "%.1f", minFactor))x kbps=\(Int(kbps)) mode=\(delegate.headerMode ?? "-") badWindows=\(badWindows)")
+                if badWindows >= 2 { slowAbort = true }
+            }
+        }
+        while true {
+            if isCancelled() {
+                delegate.task?.cancel()
+                throw PregenError.cancelled
+            }
+            // Pass thresholds in audio-seconds via the declared
+            // (or header-actual, for AAC copy) bitrate: ~96s to
+            // start, ~64s more per pass, at any bitrate.
+            let kbpsNow = delegate.headerBitrateKbps ?? declaredKbps
+            let bytesPerSec = max(1, Int(kbpsNow * 125))
+            let need = pass == 0 ? bytesPerSec * 96
+                                 : lastPassBytes + bytesPerSec * 64
+            while !delegate.isFinished && delegate.bytesWritten < need {
+                if isCancelled() {
+                    delegate.task?.cancel()
+                    throw PregenError.cancelled
+                }
+                checkSpeed()
+                if slowAbort { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if slowAbort {
+                delegate.task?.cancel()
+                AppLog.write("pregen", "protocol0.3 speed sustained below floor; abort server audio, fallback to local extraction emitted=\(emitted) recognizedSec=\(String(format: "%.1f", recognized))")
+                if emitted {
+                    // Checkpoint holds emitted cues; surface so
+                    // redo resumes there instead of duplicating.
+                    throw PregenError.readerFailed("服务器音频速度不达标，已保留断点")
+                }
+                return nil
+            }
+            checkSpeed()
+            if delegate.bytesWritten == 0 { break }
+            lastPassBytes = delegate.bytesWritten
+            pass += 1
+            phase("Whisper 识别中")
+            let passStart = recognized
+            AppLog.write("pregen", "protocol0.3 stream pass=\(pass) bytes=\(lastPassBytes) recognizedSec=\(String(format: "%.1f", recognized)) finished=\(delegate.isFinished)")
+            do {
+                _ = try await transcribeOnce(
+                    asset: AVURLAsset(url: temp), attempt: pass,
+                    lang: lang, model: model, isCancelled: isCancelled,
+                    progress: { _ in
+                        if let d = delegate.headerDurationSec, d > 0 {
+                            progress(min(0.85, 0.85 * recognized / d))
+                        }
+                    },
+                    onCues: { relCues in
+                        let out = shifted(relCues,
+                                          by: resumeSec + passStart)
+                        if !out.isEmpty {
+                            emitted = true
+                            allCues.append(contentsOf: out)
+                            onCues(out)
+                        }
+                    },
+                    waitIfPaused: waitIfPaused,
+                    startSec: recognized,
+                    onRecognized: { recognized = max(recognized, $0) })
+            } catch {
+                if isCancelled() {
+                    delegate.task?.cancel()
+                    throw PregenError.cancelled
+                }
+                if let e = error as? PregenError,
+                   e == .cancelled || e == .modelMissing {
+                    delegate.task?.cancel()
+                    throw e
+                }
+                let ns = error as NSError
+                AppLog.write("pregen", "protocol0.3 stream pass=\(pass) failed domain=\(ns.domain) code=\(ns.code) recognizedSec=\(String(format: "%.1f", recognized)) emitted=\(emitted) finished=\(delegate.isFinished)")
+                if delegate.isFinished {
+                    if emitted { throw error }
+                    break
+                }
+                // Growing-file EOF: wait for more audio and
+                // retry from the recognized second.
+                lastPassBytes = delegate.bytesWritten
+                continue
+            }
+            if delegate.isFinished {
+                // Bytes that arrived during the last pass may
+                // hold unrecognized audio: one more pass.
+                if delegate.bytesWritten > lastPassBytes
+                    && recognized > passStart { continue }
+                break
+            }
+            if recognized <= passStart {
+                lastPassBytes = delegate.bytesWritten
+            }
+        }
+        let outcome = try await downloadTask.value
         switch outcome {
         case .fallback(let reason):
-            AppLog.write("pregen", "protocol0.3 audio fallback reason=\(reason); local extraction next")
+            AppLog.write("pregen", "protocol0.3 audio fallback reason=\(reason) emitted=\(emitted)")
+            if emitted {
+                throw PregenError.readerFailed("服务器音频中断：\(reason)")
+            }
             return nil
-        case .downloaded(let rawOffsetSec, let durationSec, let bytes):
-            // Protocol 0.3: stream 0 == video 0 (or the
-            // startSec point); the server already pads/trims
-            // the audio offset, so cues shift by resumeSec
-            // only. X-Yuanku-Audio-Offset-Sec is the raw
-            // track offset, logged for diagnosis, never added.
-            let offsetSec = resumeSec
-            _ = rawOffsetSec
-            guard bytes > 0 else {
+        case .downloaded(_, let durationSec, let bytes):
+            guard bytes > 0 || emitted else {
                 AppLog.write("pregen", "protocol0.3 audio empty; fallback to local extraction")
                 return nil
             }
-            AppLog.write("pregen", "protocol0.3 audio downloaded bytes=\(bytes) offsetSec=\(String(format: "%.2f", offsetSec)) durationSec=\(durationSec.map { String(format: "%.1f", $0) } ?? "-") resumeSec=\(String(format: "%.1f", resumeSec))")
-            phase("Whisper 识别中")
-            var emitted = false
-            do {
-                return try await transcribeLocalWithRetry(
-                    file: temp, attempt: 0,
-                    lang: lang, model: model, isCancelled: isCancelled,
-                    progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                    onCues: { newCues in
-                        if !newCues.isEmpty { emitted = true }
-                        onCues(newCues)
-                    },
-                    waitIfPaused: waitIfPaused,
-                    resumeSec: 0, cueOffsetSec: offsetSec)
-            } catch {
-                if isCancelled() { throw PregenError.cancelled }
-                if let e = error as? PregenError,
-                   e == .cancelled || e == .modelMissing { throw e }
-                let ns = error as NSError
-                AppLog.write("pregen", "protocol0.3 recognize failed domain=\(ns.domain) code=\(ns.code) emitted=\(emitted) \(error.localizedDescription)")
-                // Cues already streamed: keep checkpoint
-                // progress and surface the error; re-running
-                // the whole local path would duplicate them.
-                if emitted { throw error }
-                return nil
-            }
+            AppLog.write("pregen", "protocol0.3 stream done bytes=\(bytes) passes=\(pass) recognizedSec=\(String(format: "%.1f", recognized)) durationSec=\(durationSec.map { String(format: "%.1f", $0) } ?? "-") cues=\(allCues.count)")
+            progress(0.85)
+            return allCues.sorted { $0.start < $1.start }
         }
     }
 
@@ -1474,7 +1632,8 @@ enum PregenTranscriber {
                                        progress: @escaping (Double) -> Void,
                                        onCues: @escaping ([PregenCue]) -> Void = { _ in },
                                        waitIfPaused: @escaping () async -> Bool = { true },
-                                       startSec: Double = 0) async throws -> [PregenCue] {
+                                       startSec: Double = 0,
+                                       onRecognized: @escaping (Double) -> Void = { _ in }) async throws -> [PregenCue] {
         AppLog.write("pregen", "reader attempt=\(attempt) loading tracks startSec=\(String(format: "%.1f", startSec))")
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw PregenError.noAudioTrack }
@@ -1576,6 +1735,7 @@ enum PregenTranscriber {
                 newCues.append(PregenCue(start: start, end: end, original: text, translated: ""))
             }
             cues.append(contentsOf: newCues)
+            onRecognized(doneSec)
             AppLog.write("pregen", "whisper chunk index=\(chunkIndex) offsetSec=\(String(format: "%.1f", offset)) audioSec=\(String(format: "%.1f", audioSec)) inferSec=\(String(format: "%.2f", inferSec)) speedX=\(inferSec > 0 ? String(format: "%.1f", audioSec / inferSec) : "?") segments=\(segments.count) cuesSoFar=\(cues.count) progressPct=\(pct) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(readerT0)))")
             // Pipeline hand-off (build 33): translate this
             // chunk's cues while the next chunk recognizes.
@@ -1702,6 +1862,8 @@ final class PregenServerAudioDelegate: NSObject, URLSessionDataDelegate {
     private var bytes = 0
     private var offsetSec: Double?
     private var durationSec: Double?
+    private var bitrateKbps: Double?
+    private var mode: String?
     private var fallbackReason: String?
     private var gateCancelled = false
     private var finished = false
@@ -1719,6 +1881,19 @@ final class PregenServerAudioDelegate: NSObject, URLSessionDataDelegate {
     }
     private var isGateCancelled: Bool {
         lock.lock(); defer { lock.unlock() }; return gateCancelled
+    }
+    // Build 44 streaming recognition reads these while the
+    // download is still running.
+    var bytesWritten: Int { lock.lock(); defer { lock.unlock() }; return bytes }
+    var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
+    var headerDurationSec: Double? {
+        lock.lock(); defer { lock.unlock() }; return durationSec
+    }
+    var headerBitrateKbps: Double? {
+        lock.lock(); defer { lock.unlock() }; return bitrateKbps
+    }
+    var headerMode: String? {
+        lock.lock(); defer { lock.unlock() }; return mode
     }
 
     private func finish(_ result: Result<PregenServerAudioOutcome, Error>) {
@@ -1766,10 +1941,15 @@ final class PregenServerAudioDelegate: NSObject, URLSessionDataDelegate {
         offsetSec = header(["X-Yuanku-Audio-Offset-Sec",
                             "X-Yuanku-Offset-Sec",
                             "X-Yuanku-Audio-Offset"]).flatMap(Double.init)
+        lock.lock()
+        bitrateKbps = header(["X-Yuanku-Audio-Bitrate-Kbps"])
+            .flatMap(Double.init)
+        mode = header(["X-Yuanku-Audio-Mode"])
         durationSec = header(["X-Yuanku-Audio-Duration-Sec",
                               "X-Yuanku-Audio-Duration",
                               "X-Yuanku-Duration-Sec",
                               "X-Yuanku-Duration"]).flatMap(Double.init)
+        lock.unlock()
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         handle = try? FileHandle(forWritingTo: destination)
         guard handle != nil else {
@@ -1793,7 +1973,7 @@ final class PregenServerAudioDelegate: NSObject, URLSessionDataDelegate {
             dataTask.cancel()
             return
         }
-        bytes += data.count
+        lock.lock(); bytes += data.count; lock.unlock()
         progress(bytes, dataTask.response?.expectedContentLength ?? -1,
                  durationSec)
     }

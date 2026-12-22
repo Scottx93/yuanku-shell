@@ -702,7 +702,6 @@ struct SettingsTabView: View {
     var onSave: () -> Void
 
     @State private var draft: String = ""
-    @State private var language: String = "zh"
     @State private var sources: [String] = []
     @State private var newSource: String = ""
     @State private var status: String = "正在读取网页设置…（电脑离线时仍显示全部设置项）"
@@ -760,6 +759,7 @@ struct SettingsTabView: View {
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
+    @AppStorage("serverAudioExtractEnabled") private var serverAudioExtractEnabled: Bool = true
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
@@ -890,9 +890,12 @@ struct SettingsTabView: View {
                 }
 
                 if showPlaybackSettings {
-                    Toggle("视频小窗", isOn: $videoPiPEnabled)
-                        .font(.body).higTextTapTarget()
-                        .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("视频小窗", isOn: $videoPiPEnabled)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+                    }
+                    .padding(.vertical, 4)
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("任务小窗", isOn: $pregenPiPEnabled)
                             .font(.body).higTextTapTarget()
@@ -980,6 +983,18 @@ struct SettingsTabView: View {
                     }
                     .padding(.vertical, 4)
 
+                    // Build 44: protocol 0.3 server-side audio
+                    // extraction for pregeneration; off falls
+                    // back to local extraction.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
+                            .font(.body).higTextTapTarget()
+                            .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
+                        Text("生成字幕时由服务端抽取音频流；关闭后在本机抽取。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+
                     VStack(alignment: .leading, spacing: 10) {
                         Text(meRole == "admin" ? "用户管理" : "账号").font(.headline)
                         if meName.isEmpty {
@@ -994,18 +1009,6 @@ struct SettingsTabView: View {
                     }
                     .padding(.vertical, 4)
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("语言 / Language").font(.headline)
-                        Picker("语言", selection: $language) {
-                            Text("中文").tag("zh")
-                            Text("English").tag("en")
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(minHeight: 44)
-                        .onChange(of: language) { newValue in Task { await setLanguage(newValue) } }
-                        Text("与网页设置同步，保存在服务端。").font(.footnote).foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 4)
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
                     // 来源文件夹与重新扫描在服务端。
@@ -1133,8 +1136,13 @@ struct SettingsTabView: View {
         // 设置 refresh by pulling down at the top, instead of
         // force-refreshing on every tab switch.
         .refreshable { await forceRefresh() }
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.large)
+        // Build 44: no 设置 title at all (Scott) -- hide the
+        // navigation bar so the 客户端 section header sits at
+        // the safe-area top instead of sliding clipped under
+        // a transparent collapsed-title bar.
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
         .confirmationDialog(
             "清理持久图片？",
             isPresented: $confirmClearPersistentImages,
@@ -1588,18 +1596,13 @@ struct SettingsTabView: View {
         const s = await j('/api/sources');
         const b = await j('/api/backup/latest');
         const us = await j('/api/users');
-        return JSON.stringify({u:u, s:s, b:b, us:us,
-          lsLang:(localStorage.getItem('actorLang')||localStorage.getItem('language')||localStorage.getItem('lang')||'')});
+        return JSON.stringify({u:u, s:s, b:b, us:us});
         """
         guard let out = await run("读取设置", js, quiet: true),
               let data = out.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         let uEnv = root["u"] as? [String: Any]
         let userdata = (uEnv?["data"] as? [String: Any])?["userdata"] as? [String: Any]
-        let prefs = userdata?["prefs"] as? [String: Any]
-        if let lang = (prefs?["lang"] as? String) ?? (root["lsLang"] as? String), !lang.isEmpty {
-            language = lang.lowercased().hasPrefix("en") ? "en" : "zh"
-        }
         if let list = ((root["s"] as? [String: Any])?["data"] as? [String: Any])?["sources"] as? [String] {
             sources = list
         } else if let list = userdata?["sources"] as? [String] {
@@ -1732,35 +1735,6 @@ struct SettingsTabView: View {
         meName = ""; meRole = ""; users = []; meExpiresAt = nil
     }
 
-    private func setLanguage(_ lang: String) async {
-        // Protocol 0.1 §8.2: GET {ok,userdata}, change only
-        // userdata.prefs.lang, POST the whole userdata object back.
-        let js = """
-        const r = await fetch('/api/userdata', {cache: 'no-store'});
-        const d = await r.json().catch(() => null);
-        if (!r.ok || !d || !d.ok || !d.userdata || typeof d.userdata !== 'object') {
-          return JSON.stringify({_status: r.status, data: d});
-        }
-        const u = d.userdata;
-        if (!u.prefs || typeof u.prefs !== 'object') u.prefs = {};
-        u.prefs.lang = lang;
-        const p = await fetch('/api/userdata', {method:'POST', cache: 'no-store',
-          headers:{'Content-Type':'application/json'}, body: JSON.stringify(u)});
-        const pd = await p.json().catch(() => null);
-        if (p.ok && pd && pd.ok) {
-          localStorage.setItem('actorLang', lang);
-          localStorage.setItem('language', lang); localStorage.setItem('lang', lang);
-          location.reload();
-        }
-        return JSON.stringify({_status: p.status, data: pd});
-        """
-        let out = await run("语言已保存到服务端", js, arguments: ["lang": lang])
-        if let out, let data = out.data(using: .utf8),
-           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let err = Self.apiErrorText(root) {
-            status = "语言保存失败：" + err
-        }
-    }
 
     /// Protocol 0.1 §8.3: POST /api/sources {action:add|remove, path}
     /// one folder at a time; the response list is authoritative.
