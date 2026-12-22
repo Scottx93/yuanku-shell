@@ -8,6 +8,25 @@ import Speech
 import Translation
 #endif
 
+/// One side of the build 34 SMB language probe (ja vs en).
+/// Both sides consume the same PCM (TapBox onBuffer + tee);
+/// results only score until lock, then the winner's side flips
+/// isMain and its results drive updateOriginal like the normal
+/// single pipeline. lastEvent is replayed at lock so the
+/// opening sentence displays instead of being dropped.
+final class ProbeSide {
+    let lang: String
+    var feed: ((AVAudioPCMBuffer, Double) -> Void)?
+    var stop: (() -> Void)?
+    var isMain = false
+    var finalChars = 0
+    var volatileChars = 0
+    var finals = 0
+    var lastEvent: (raw: String, final: Bool, start: Double, end: Double)?
+    var score: Int { finalChars + volatileChars }
+    init(lang: String) { self.lang = lang }
+}
+
 /// Live on-device speech translation: MTAudioProcessingTap -> SFSpeechRecognizer
 /// (on-device when supported) -> Translation framework -> subtitle overlay.
 @MainActor
@@ -71,6 +90,20 @@ final class LiveTranslateController: ObservableObject {
     /// 字幕就绪再播放 together with translation-session readiness.
     @Published var isReady = false
     @Published var sourceLang = "ja"
+    /// Build 34 SMB audio language probe: when set before
+    /// start(), ja + en Apple analyzers run in parallel on the
+    /// same PCM, scoring recognised text; the winner locks and
+    /// continues as the single main pipeline (no restart, so
+    /// opening speech is not lost). nil = normal single start
+    /// (源库 path unchanged). Consumed by begin().
+    var probeGuessLang: String? = nil
+    /// Called on the main actor when the probe locks a language.
+    var onProbeLocked: ((String) -> Void)? = nil
+    @Published var probingLanguage = false
+    private var probeSides: [String: ProbeSide] = [:]
+    private var probeGuess: String = "ja"
+    private var probeStartedAt = Date.distantPast
+    private var probeTimeoutTask: Task<Void, Never>?
     /// True when `original` is a complete sentence: recognizer final
     /// result, terminal punctuation, or a ~0.8s pause in speech
     /// (断句). Provisional (volatile/partial) text has this false;
@@ -261,7 +294,7 @@ final class LiveTranslateController: ObservableObject {
                 guard !Task.isCancelled else { return }
                 let shouldRecover = await MainActor.run { () -> Bool in
                     guard let self, self.enabled, self.generation == gen,
-                          self.isReady,
+                          self.isReady, !self.probingLanguage,
                           self.audioEnergyDetected else { return false }
                     let now = Date()
                     let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
@@ -309,6 +342,9 @@ final class LiveTranslateController: ObservableObject {
             await MainActor.run {
                 guard let self, self.enabled, self.generation == gen,
                       self.original.isEmpty else { return }
+                // Probe suppresses display until lock; original
+                // staying empty is expected, not a stuck pipeline.
+                if self.probingLanguage { return }
                 AppLog.write("subtitle", "startup check ready=\(self.isReady) audio=\(self.audioReceived) speech=\(self.speechDetected) stage=\(self.startupStage)")
                 if self.isReady && self.audioReceived && !self.speechDetected {
                     if self.audioEnergyDetected {
@@ -824,6 +860,13 @@ final class LiveTranslateController: ObservableObject {
     }
     func stop() {
         generation += 1
+        if probingLanguage {
+            AppLog.write("subtitle", "probe cancelled scores=\(probeScoreText()) guess=\(probeGuess)")
+        }
+        probeTimeoutTask?.cancel(); probeTimeoutTask = nil
+        probingLanguage = false
+        probeSides = [:]
+        probeGuessLang = nil
         deferredRecoverTask?.cancel(); deferredRecoverTask = nil
         stallWatchdogTask?.cancel(); stallWatchdogTask = nil
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
@@ -848,10 +891,340 @@ final class LiveTranslateController: ObservableObject {
         // Build 31 (user): realtime subtitles are Apple
         // streaming only; Whisper/hybrid streaming removed.
         if #available(iOS 26, *), SpeechTranscriber.isAvailable {
+            if let guess = probeGuessLang {
+                probeGuessLang = nil
+                beginAnalyzerProbe(player: player, guess: guess)
+                return
+            }
             beginAnalyzer(player: player)
             return
         }
+        if probeGuessLang != nil {
+            // No SpeechAnalyzer on this OS: single pipeline on
+            // the filename guess (manual switch still available).
+            AppLog.write("subtitle", "probe unavailable pre-iOS26, single lang=\(sourceLang)")
+            probeGuessLang = nil
+        }
         beginLegacy(player: player)
+    }
+
+    // MARK: Build 34 SMB audio language probe (ja vs en)
+
+    private func probeScoreText() -> String {
+        ["ja", "en"].map { lang in
+            let s = probeSides[lang]
+            return "\(lang):\(s?.score ?? 0)(finals=\(s?.finals ?? 0))"
+        }.joined(separator: " ")
+    }
+
+    /// Build one probe analyzer. Limited code-16 backoff
+    /// (1.5/3/6s): if a side cannot claim a recognizer slot the
+    /// probe falls back to the single guess pipeline instead of
+    /// retrying forever like the main path.
+    @available(iOS 26, *)
+    private func buildProbeAnalyzer(lang: String)
+        async -> (SpeechTranscriber, SpeechAnalyzer, AVAudioFormat?)? {
+        guard let locale = await SpeechTranscriber.supportedLocale(
+            equivalentTo: Locale(identifier: Self.localeId(for: lang))) else {
+            AppLog.write("subtitle", "probe locale unsupported lang=\(lang)")
+            return nil
+        }
+        var transcriber = SpeechTranscriber(
+            locale: locale, transcriptionOptions: [],
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: [.audioTimeRange])
+        let installed = await SpeechTranscriber.installedLocales
+        if !installed.contains(where: {
+            $0.identifier(.bcp47) == locale.identifier(.bcp47)
+        }) {
+            do {
+                if let request = try await AssetInventory
+                    .assetInstallationRequest(supporting: [transcriber]) {
+                    try await request.downloadAndInstall()
+                }
+            } catch {
+                let ns = error as NSError
+                AppLog.write("subtitle", "probe asset install error lang=\(lang) domain=\(ns.domain) code=\(ns.code)")
+            }
+        }
+        for attempt in 1...3 {
+            let analyzer = SpeechAnalyzer(modules: [transcriber])
+            let format = await SpeechAnalyzer
+                .bestAvailableAudioFormat(compatibleWith: [transcriber])
+            guard let fmt = format else { return (transcriber, analyzer, nil) }
+            do {
+                try await analyzer.prepareToAnalyze(in: fmt)
+                return (transcriber, analyzer, format)
+            } catch {
+                let ns = error as NSError
+                AppLog.write("subtitle", "probe prepare error lang=\(lang) domain=\(ns.domain) code=\(ns.code) attempt=\(attempt)")
+                await analyzer.cancelAndFinishNow()
+                if ns.code == 16 {
+                    recognizerBackoffUntil = Date()
+                        .addingTimeInterval(min(1.5 * pow(2.0, Double(attempt - 1)), 6))
+                }
+                if attempt == 3 { return nil }
+                try? await Task.sleep(nanoseconds: UInt64(
+                    min(1.5 * pow(2.0, Double(attempt - 1)), 6) * 1_000_000_000))
+                transcriber = SpeechTranscriber(
+                    locale: locale, transcriptionOptions: [],
+                    reportingOptions: [.volatileResults, .fastResults],
+                    attributeOptions: [.audioTimeRange])
+            }
+        }
+        return nil
+    }
+
+    /// SMB auto subtitles (build 34, user): ja + en analyzers in
+    /// parallel on the same PCM; display is suppressed until
+    /// lock (steadier than showing the filename guess, which
+    /// may be the wrong language), then the winner continues as
+    /// the main pipeline and its latest sentence is replayed
+    /// through the build 33 alignment, so opening speech shows
+    /// instead of being lost. No speech / music / breathing:
+    /// scores stay near zero and the probe simply waits for the
+    /// first real sentence, capped at 45s so the second
+    /// recognizer slot is not held indefinitely (then the
+    /// leader, else the filename guess, locks).
+    @available(iOS 26, *)
+    private func beginAnalyzerProbe(player: AVPlayer?, guess: String) {
+        let gen = generation
+        probeGuess = guess
+        probingLanguage = true
+        probeStartedAt = Date()
+        startupStage = "判断语言中（日语/英语）…"
+        AppLog.write("subtitle", "probe start guess=\(guess) langs=ja,en")
+        // Free every other recognizer slot first: probe holds
+        // two, and a prepared analyzer on top is what used to
+        // trip code 16.
+        discardPreparedAnalyzers()
+        let box: TapBox
+        if externalMode, let externalBox {
+            box = externalBox; box.buffering = true; tapStorage = box
+        } else {
+            guard player?.currentItem != nil else {
+                probingLanguage = false
+                status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+            }
+            box = TapBox(); box.buffering = true; tapStorage = box
+        }
+        box.onSpeechEnergy = { [weak self] in
+            Task { @MainActor in self?.noteAudioEnergy() }
+        }
+        box.onFirstBuffer = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.audioReceived { AppLog.write("subtitle", "first audio buffer") }
+                self.audioReceived = true
+                if self.firstAudioAt == nil { self.firstAudioAt = Date() }
+            }
+        }
+        if !externalMode {
+            guard let item = player?.currentItem,
+                  attachTap(item: item, box: box) else {
+                AppLog.write("subtitle", "probe attach tap failed, fallback single lang=\(guess)")
+                probingLanguage = false
+                beginAnalyzer(player: player)
+                return
+            }
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let sinceStop = Date().timeIntervalSince(self.lastAnalyzerStopAt)
+            if sinceStop < 0.6 {
+                try? await Task.sleep(nanoseconds: UInt64((0.6 - sinceStop) * 1_000_000_000))
+                guard self.enabled, self.generation == gen else { return }
+            }
+            // Build both before attaching consumers: the box
+            // buffers opening PCM meanwhile and replays it to
+            // both sides (setOnBuffer replay also feeds tee).
+            var built: [String: (SpeechTranscriber, SpeechAnalyzer, AVAudioFormat?)] = [:]
+            for lang in ["ja", "en"] {
+                if let side = await self.buildProbeAnalyzer(lang: lang) {
+                    built[lang] = side
+                }
+                guard self.enabled, self.generation == gen else {
+                    for (_, s) in built { await s.1.cancelAndFinishNow() }
+                    return
+                }
+            }
+            guard built.count == 2 else {
+                for (_, s) in built { await s.1.cancelAndFinishNow() }
+                guard self.enabled, self.generation == gen else { return }
+                AppLog.write("subtitle", "probe build failed built=\(built.keys.sorted()) fallback single lang=\(guess)")
+                self.probingLanguage = false
+                self.sourceLang = guess
+                self.beginAnalyzer(player: player)
+                return
+            }
+            var sides: [String: ProbeSide] = [:]
+            for lang in ["ja", "en"] {
+                let (transcriber, analyzer, format) = built[lang]!
+                let side = ProbeSide(lang: lang)
+                let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+                let stampGate = MonotonicAudioStamp()
+                side.feed = { buffer, rawStamp in
+                    let out = (format.flatMap { convert(buffer, to: $0) }) ?? buffer
+                    let startTime = stampGate.stamp(raw: rawStamp, buffer: out)
+                    continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: startTime))
+                }
+                let resultsTask = Task { [weak self] in
+                    do {
+                        for try await result in transcriber.results {
+                            guard let self, self.enabled,
+                                  self.generation == gen else { break }
+                            let audioEnd = result.range.end.seconds.isFinite
+                                ? result.range.end.seconds : -1
+                            let audioStart = result.range.start.seconds.isFinite
+                                ? result.range.start.seconds : -1
+                            self.probeResult(side: side,
+                                             raw: String(result.text.characters),
+                                             recognizerFinal: result.isFinal,
+                                             audioStart: audioStart,
+                                             audioEnd: audioEnd, gen: gen)
+                        }
+                    } catch {
+                        let ns = error as NSError
+                        AppLog.write("subtitle", "probe results error lang=\(lang) domain=\(ns.domain) code=\(ns.code)")
+                        await MainActor.run {
+                            self?.probeSideFailed(lang: lang, gen: gen)
+                        }
+                    }
+                }
+                side.stop = {
+                    continuation.finish()
+                    resultsTask.cancel()
+                    Task { await analyzer.cancelAndFinishNow() }
+                }
+                sides[lang] = side
+                Task { [weak self] in
+                    do {
+                        try await analyzer.start(inputSequence: stream)
+                    } catch {
+                        let ns = error as NSError
+                        AppLog.write("subtitle", "probe analyzer start error lang=\(lang) domain=\(ns.domain) code=\(ns.code)")
+                        await MainActor.run {
+                            self?.probeSideFailed(lang: lang, gen: gen)
+                        }
+                    }
+                }
+            }
+            self.probeSides = sides
+            self.analyzerStop = {
+                for side in sides.values { side.stop?() }
+            }
+            // Guess side on the main consumer, other side on tee;
+            // setOnBuffer replays buffered opening audio to both.
+            let other = guess == "ja" ? "en" : "ja"
+            box.teeOnBuffer = sides[other]?.feed
+            if let feed = sides[guess]?.feed { box.setOnBuffer(feed) }
+            self.status = ""
+            self.isReady = true
+            AppLog.write("subtitle", "probe ready guess=\(guess)")
+            self.probeTimeoutTask?.cancel()
+            self.probeTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.enabled, self.generation == gen,
+                          self.probingLanguage else { return }
+                    let ja = self.probeSides["ja"]?.score ?? 0
+                    let en = self.probeSides["en"]?.score ?? 0
+                    let winner = ja == en ? self.probeGuess : (ja > en ? "ja" : "en")
+                    self.lockProbe(winner: winner, reason: "timeout45s")
+                }
+            }
+        }
+    }
+
+    private func probeResult(side: ProbeSide, raw: String,
+                             recognizerFinal: Bool,
+                             audioStart: Double, audioEnd: Double,
+                             gen: Int) {
+        if side.isMain {
+            updateOriginal(raw: raw, recognizerFinal: recognizerFinal,
+                           audioStart: audioStart, audioEnd: audioEnd)
+            return
+        }
+        guard probingLanguage, generation == gen else { return }
+        let sentence = Self.currentSentence(raw).text
+        let chars = sentence.filter { $0.isLetter || $0.isNumber }.count
+        side.lastEvent = (raw, recognizerFinal, audioStart, audioEnd)
+        if recognizerFinal {
+            side.finalChars += chars
+            side.volatileChars = 0
+            side.finals += 1
+        } else {
+            side.volatileChars = max(side.volatileChars, chars)
+        }
+        if chars > 0 {
+            // Speech is arriving: keep stall/startup recovery
+            // from tearing the probe down mid-judgement.
+            lastResultAt = Date()
+            speechDetected = true
+        }
+        evaluateProbeLock()
+    }
+
+    private func evaluateProbeLock() {
+        guard probingLanguage,
+              let ja = probeSides["ja"], let en = probeSides["en"] else { return }
+        let leader = ja.score >= en.score ? ja : en
+        let other = leader === ja ? en : ja
+        let elapsed = Date().timeIntervalSince(probeStartedAt)
+        // Clear winner: enough recognised text and at least
+        // double the other side (wrong-language recognizers
+        // still emit some garbage, hence the margin).
+        if leader.score >= 10, leader.score >= other.score * 2 + 6 {
+            lockProbe(winner: leader.lang, reason: "clear-leader")
+        } else if leader.finals >= 1, leader.score >= 8,
+                  leader.score > other.score + 4 {
+            // First complete sentence already separates them.
+            lockProbe(winner: leader.lang, reason: "first-final")
+        } else if elapsed >= 12, leader.score >= 6,
+                  leader.score != other.score {
+            lockProbe(winner: leader.lang, reason: "elapsed12s")
+        }
+    }
+
+    private func probeSideFailed(lang: String, gen: Int) {
+        guard enabled, generation == gen else { return }
+        if probingLanguage {
+            // One side died: the survivor is the language.
+            lockProbe(winner: lang == "ja" ? "en" : "ja",
+                      reason: "side-error-\(lang)")
+        } else if probeSides[lang]?.isMain == true {
+            autoRecover(reason: "probe-winner-results-error")
+        }
+    }
+
+    private func lockProbe(winner: String, reason: String) {
+        guard probingLanguage, let winSide = probeSides[winner] else { return }
+        probingLanguage = false
+        probeTimeoutTask?.cancel(); probeTimeoutTask = nil
+        let elapsedMs = Int(Date().timeIntervalSince(probeStartedAt) * 1000)
+        AppLog.write("subtitle", "probe locked lang=\(winner) reason=\(reason) elapsedMs=\(elapsedMs) scores=\(probeScoreText()) guess=\(probeGuess)")
+        // Loser releases its recognizer slot; winner continues
+        // as the single main pipeline without restart.
+        for (lang, side) in probeSides where lang != winner {
+            side.stop?()
+        }
+        tapStorage?.teeOnBuffer = nil
+        if let feed = winSide.feed { tapStorage?.replaceOnBuffer(feed) }
+        analyzerStop = { winSide.stop?() }
+        probeSides = [winner: winSide]
+        sourceLang = winner
+        winSide.isMain = true
+        onProbeLocked?(winner)
+        // Replay the winner's latest sentence through the build
+        // 33 alignment so opening speech is not lost.
+        if let ev = winSide.lastEvent {
+            updateOriginal(raw: ev.raw, recognizerFinal: ev.final,
+                           audioStart: ev.start, audioEnd: ev.end)
+        } else {
+            startupStage = ""; isStarting = false
+            noteReadyWaitingForSpeech()
+        }
     }
 
     /// Apple official on-device path (iOS 26+): SpeechAnalyzer +
@@ -1432,9 +1805,24 @@ final class TapBox {
                 ? Double(queued.reduce(0) { $0 + Int($1.frameLength) }) / rate : 0
             AppLog.write("subtitle", "replaying buffered opening audio buffers=\(queued.count) seconds=\(String(format: "%.2f", secs))")
         }
+        // Replay reaches the tee consumer too (build 34 probe:
+        // both language analyzers must hear the opening audio,
+        // not only the main consumer).
+        let tee = teeOnBuffer
         for (i, buffer) in queued.enumerated() {
-            handler(buffer, i < stamps.count ? stamps[i] : -1)
+            let stamp = i < stamps.count ? stamps[i] : -1
+            handler(buffer, stamp)
+            tee?(buffer, stamp)
         }
+    }
+    /// Swap the main consumer without replay (build 34 probe
+    /// lock: winner side takes over the live PCM feed).
+    func replaceOnBuffer(_ handler: @escaping (AVAudioPCMBuffer, Double) -> Void) {
+        deliveryLock.lock()
+        pendingLock.lock()
+        onBuffer = handler
+        pendingLock.unlock()
+        deliveryLock.unlock()
     }
     private func hasConsumer() -> Bool {
         pendingLock.lock()
@@ -2780,7 +3168,6 @@ struct LivePlayerView: View {
     // player session; manual language lasts until the next swipe.
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
-    @AppStorage("autoSubtitleEnabled") private var autoSubtitleEnabled: Bool = true
     @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
     /// opening/switching/scrubbing holds playback until the first
@@ -2830,6 +3217,10 @@ struct LivePlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var manualOff = false
     @State private var manualLang: String? = nil   // nil = 自动辨识
+    /// Build 34: non-server language locked by the audio probe (or by
+    /// an existing local pregen track). nil while probing /
+    /// not SMB. Manual pick always wins over this.
+    @State private var probeLockedLang: String? = nil
     @State private var showSubtitleMenu = false
     @State private var showMoreMenu = false
     @State private var showTargetOptions = false
@@ -3837,10 +4228,10 @@ struct LivePlayerView: View {
         }
         return ordered
     }
-    /// 自动辨识 is a 源库 protocol feature: only shown when
-    /// connected to a 源库 server (bridge present) and the
-    /// server-issued switch is on. SMB/local hide it.
-    private var showAutoSubtitleRow: Bool { bridge != nil && autoSubtitleEnabled }
+    /// 自动辨识 row: always shown for every source (single
+    /// global switch model). 资源库 language follows the
+    /// server-issued rules; other sources (SMB/本机档案)
+    /// use the audio probe.
     /// 自动辨识: west -> English, asia -> Japanese (actor/studio
     /// classification already baked into item.region by the scrape).
     private func autoLang(for it: PlaylistItem) -> String {
@@ -3852,18 +4243,26 @@ struct LivePlayerView: View {
         if it.title.range(of: "[\u{3040}-\u{30ff}]", options: .regularExpression) != nil { return "ja" }
         return "en"
     }
-    private var effectiveLang: String { manualLang ?? autoLang(for: item) }
-    /// SMB has no region classification, so auto language
-    /// guessed wrong (Japanese video recognised as English,
-    /// user 2026-12-22): SMB subtitles stay OFF until the
-    /// user manually picks a language in the 字幕 menu.
-    private var isSMBItem: Bool {
-        item.smbServerID != nil || item.url.scheme == "yuanku-smb"
+    private var effectiveLang: String {
+        if let manualLang { return manualLang }
+        if let probeLockedLang { return probeLockedLang }
+        return autoLang(for: item)
     }
-    private var subtitlesNeedManualPick: Bool { isSMBItem && manualLang == nil }
+    /// Build 34 model (user): 默认开启翻译 is the global
+    /// switch for every source. 资源库 (server item, rel set)
+    /// language follows the server-issued rules and never
+    /// probes; every other source (SMB/本机档案/…) judges
+    /// language from the audio (ja/en probe). Manual pick/off
+    /// always win.
+    private var isServerItem: Bool { item.rel != nil }
+    /// Non-server item whose language the probe has not locked.
+    private var audioProbing: Bool {
+        !isServerItem
+            && manualLang == nil && probeLockedLang == nil
+    }
     private var subtitlesOnUI: Bool {
         controller.enabled || !pregenCues.isEmpty
-            || (!manualOff && defaultTranslateEnabled && !subtitlesNeedManualPick)
+            || (!manualOff && defaultTranslateEnabled)
     }
     private var targetName: String { targetLanguage == "zh-Hant" ? "繁体中文" : "简体中文" }
     /// No translation session needed when source script == target
@@ -3887,8 +4286,8 @@ struct LivePlayerView: View {
                     Image(systemName: "sparkles").font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("AI 字幕").font(.title3.weight(.semibold))
-                        Text(subtitlesNeedManualPick
-                             ? "未开启 · 请手动选择识别语言"
+                        Text(controller.probingLanguage
+                             ? "判断语言中（日语/英语）…"
                              : "\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）") → \(targetName)")
                             .font(.subheadline).foregroundColor(.secondary)
                     }
@@ -3911,7 +4310,8 @@ struct LivePlayerView: View {
                         manualOff = false
                         // Normal playback: Apple streaming realtime.
                         // Pregeneration only via 生成字幕 button.
-                        if pregenCues.isEmpty {
+                        if pregenCues.isEmpty,
+                           !loadLocalPregenIfExists(allowManual: true) {
                             applyTranslation(force: true)
                         }
                     }
@@ -4019,10 +4419,6 @@ struct LivePlayerView: View {
                         }
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
-                } else if subtitlesNeedManualPick {
-                    Text("SMB 播放请先在下方手动选择识别语言，再开启或生成字幕。")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .padding(.horizontal, 20).padding(.vertical, 10)
                 } else {
                     Button {
                         showSubtitleMenu = false
@@ -4073,22 +4469,23 @@ struct LivePlayerView: View {
                     .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 6)
                 // Header, checkmark and this label all read the one
                 // resolved language (manual pick, else auto by region).
-                if showAutoSubtitleRow {
                 modelRow(title: "自动辨识",
-                         subtitle: "欧美英语 · 亚洲日语 · 当前\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）")",
+                         subtitle: "当前\(langName(effectiveLang))\(manualLang == nil ? "（自动）" : "（手动）")",
                          selected: manualLang == nil && !manualOff, statusLabel: nil) {
                     manualLang = nil; manualOff = false
                     pregenCues = []; pregenTrackModel = ""
-                    if !loadLocalPregenIfExists() { applyTranslation(force: true) }
-                }
+                    if !loadLocalPregenIfExists(allowManual: true) { applyTranslation(force: true) }
                 }
                 ForEach(enabledSubtitleLanguages, id: \.self) { lang in
                     // Checkmark always sits on the language actually in
                     // use: the resolved auto language, or the manual pick.
                     modelRow(title: langName(lang), subtitle: nil,
-                             selected: effectiveLang == lang && !manualOff && !subtitlesNeedManualPick,
-                             autoBadge: manualLang == nil && effectiveLang == lang && !isSMBItem,
+                             selected: effectiveLang == lang && !manualOff && !controller.probingLanguage,
+                             autoBadge: manualLang == nil && effectiveLang == lang && (isServerItem || probeLockedLang == lang),
                              statusLabel: statusLabel(for: lang)) {
+                        if controller.probingLanguage || probeLockedLang != nil {
+                            AppLog.write("subtitle", "probe manual override lang=\(lang) wasProbing=\(controller.probingLanguage) locked=\(probeLockedLang ?? "none")")
+                        }
                         manualLang = lang; manualOff = false
                         // 未下载: tapping triggers the system download
                         // (speech asset + translation prepare prompt),
@@ -4098,7 +4495,7 @@ struct LivePlayerView: View {
                             downloadModels(lang)
                         }
                         pregenCues = []; pregenTrackModel = ""
-                        if !loadLocalPregenIfExists() { applyTranslation(force: true) }
+                        if !loadLocalPregenIfExists(allowManual: true) { applyTranslation(force: true) }
                     }
                 }
                 Spacer(minLength: 24)
@@ -4250,21 +4647,31 @@ struct LivePlayerView: View {
     /// first, legacy Medium tracks included). This only LOADS an existing track — generation
     /// still happens solely from the 生成字幕 button.
     @discardableResult
-    private func loadLocalPregenIfExists() -> Bool {
-        guard !manualOff, defaultTranslateEnabled, !subtitlesNeedManualPick else { return false }
+    private func loadLocalPregenIfExists(allowManual: Bool = false) -> Bool {
+        // Global switch off: no auto-load; manual open passes allowManual.
+        guard !manualOff, defaultTranslateEnabled || allowManual else { return false }
+        // Before probe lock: a local track in either
+        // language settles the language without probing.
+        var langs = [effectiveLang]
+        if audioProbing {
+            langs.append(effectiveLang == "ja" ? "en" : "ja")
+        }
         // Highest remaining tier first; legacy Medium tracks
         // (model removed in v5.7) still load via the raw key.
-        for modelRaw in ["small", "base", "medium"] {
-            let key = PregenSubtitleCache.key(
-                videoID: pregenVideoID, lang: effectiveLang,
-                target: targetLanguage, modelRaw: modelRaw)
-            if let cues = PregenSubtitleCache.load(key: key) {
-                pregenCues = cues
-                pregenTrackModel = modelRaw
-                controller.stop()
-                refreshPregenCueNow()
-                AppLog.write("pregen", "local track prioritized model=\(modelRaw) cues=\(cues.count)")
-                return true
+        for lang in langs {
+            for modelRaw in ["small", "base", "medium"] {
+                let key = PregenSubtitleCache.key(
+                    videoID: pregenVideoID, lang: lang,
+                    target: targetLanguage, modelRaw: modelRaw)
+                if let cues = PregenSubtitleCache.load(key: key) {
+                    pregenCues = cues
+                    pregenTrackModel = modelRaw
+                    if audioProbing { probeLockedLang = lang }
+                    controller.stop()
+                    refreshPregenCueNow()
+                    AppLog.write("pregen", "local track prioritized model=\(modelRaw) lang=\(lang) cues=\(cues.count)")
+                    return true
+                }
             }
         }
         return false
@@ -4275,6 +4682,13 @@ struct LivePlayerView: View {
     /// When the track lands, completedRevision loads it here if
     /// this video is still open.
     private func startPregen(hold: Bool, force: Bool) {
+        // Never generate against the filename guess while the
+        // audio probe has not locked the language yet.
+        if controller.probingLanguage {
+            AppLog.write("pregen", "generate deferred, language probe running")
+            waitHint = "语言判断中，稍后再生成字幕"
+            return
+        }
         let ok = pregenManager.start(
             item: item, videoID: pregenVideoID, lang: effectiveLang,
             target: targetLanguage, model: WhisperModel.selected,
@@ -4328,13 +4742,16 @@ struct LivePlayerView: View {
         controller.clearSubtitles()
         lastSent = ""; pendingTranslationText = ""
         guard defaultTranslateEnabled || force, !manualOff,
-              !subtitlesNeedManualPick,
               useVLC || player != nil else {
             if controller.enabled { controller.stop() }
             if waitingForSubtitles { finishSubtitleWait(hint: nil) }
             return
         }
         let lang = effectiveLang
+        // Build 34: non-server sources without a manual pick
+        // or locked language start the ja/en audio probe; lang
+        // here is only the filename guess. 资源库 never probes.
+        let probe = audioProbing
         if controller.enabled && controller.sourceLang != lang {
             // Language switch: clean the old recognizer fully
             // (cancel task, clear buffers, release old stream)
@@ -4365,7 +4782,27 @@ struct LivePlayerView: View {
         // here): the tap attaches now and buffers audio while the
         // analyzer finishes preparing, and the waiting pill shows
         // until the first subtitle lands.
-        controller.warmUp(lang: lang) // prewarm recognizer first (kept)
+        if probe {
+            controller.probeGuessLang = lang
+            controller.onProbeLocked = { locked in
+                // Winner already runs as the main pipeline;
+                // only the translation session must follow.
+                probeLockedLang = locked
+                lastSent = ""; pendingTranslationText = ""
+                translateGeneration += 1
+                #if canImport(Translation)
+                if needsTranslation(locked), translationLang != locked {
+                    translationLang = locked
+                    translationConfig = makeTranslationConfig(lang: locked)
+                }
+                #endif
+                prewarmTranslation(lang: locked)
+            }
+        } else {
+            controller.probeGuessLang = nil
+            controller.onProbeLocked = nil
+            controller.warmUp(lang: lang) // prewarm recognizer first (kept)
+        }
         if useVLC {
             // VLC decoded PCM -> recognizer; AVPlayer stays paused.
             controller.start(player: nil,
@@ -4374,6 +4811,10 @@ struct LivePlayerView: View {
             controller.start(player: player)
         }
         prewarmTranslation(lang: lang)
+        if probe {
+            // Warm the other language too: lock may land there.
+            prewarmTranslation(lang: lang == "ja" ? "en" : "ja")
+        }
         if items.indices.contains(index + 1) {
             prewarmTranslation(lang: autoLang(for: items[index + 1]))
         }
@@ -4556,7 +4997,9 @@ struct LivePlayerView: View {
     private func load(_ it: PlaylistItem) {
         // Manual language override ends on swipe/episode change;
         // manual off stays off for the whole player session.
+        // Audio-probe lock is per-video too: next video re-probes.
         manualLang = nil
+        probeLockedLang = nil
         seekSubtitleStartAt = nil
         if controller.enabled { controller.stop() }
         controller.clearSubtitles()
@@ -4618,7 +5061,7 @@ struct LivePlayerView: View {
         }
         // Pre-warm recognition + translation for this video and the
         // next in order, before either starts playing.
-        if defaultTranslateEnabled && !manualOff && !subtitlesNeedManualPick {
+        if defaultTranslateEnabled && !manualOff && !audioProbing {
             controller.warmUp(lang: effectiveLang) // prewarm kept in VLC mode too
             prewarmTranslation(lang: effectiveLang)
             if items.indices.contains(index + 1) {
@@ -4652,7 +5095,7 @@ struct LivePlayerView: View {
             // Prewarm while the user is still dragging so the
             // recognizer + translation session are hot on release
             // instead of cold-starting in endScrub.
-            if pregenCues.isEmpty && !manualOff && !subtitlesNeedManualPick {
+            if pregenCues.isEmpty && !manualOff && !audioProbing {
                 controller.warmUp(lang: effectiveLang)
                 prewarmTranslation(lang: effectiveLang)
             }

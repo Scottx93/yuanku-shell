@@ -376,8 +376,6 @@ struct SettingsTabView: View {
     @State private var imageCacheBytes: Int64 = 0
     @State private var showCacheOptions = false
     @State private var showEngineInfo = false
-    @AppStorage("autoSubtitleEnabled") private var autoSubtitleEnabled: Bool = true
-    @State private var autoSubtitleRulesText: String = "亚洲 → 日语 · 欧美 → 英语 · 其他 → 英语"
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -504,6 +502,7 @@ struct SettingsTabView: View {
                             }
                         }
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
+                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
                             HStack(spacing: 12) {
@@ -731,16 +730,6 @@ struct SettingsTabView: View {
                         .pickerStyle(.segmented)
                         .onChange(of: language) { newValue in Task { await setLanguage(newValue) } }
                         Text("与网页设置同步，保存在服务端。").font(.footnote).foregroundColor(.secondary)
-                    }
-
-                    card {
-                        Label("字幕自动识别", systemImage: "captions.bubble").font(.headline)
-                        Toggle("自动识别字幕语言", isOn: Binding(
-                            get: { autoSubtitleEnabled },
-                            set: { v in autoSubtitleEnabled = v
-                                   Task { await saveAutoSubtitle(v) } }))
-                        Text("识别规则（由源库媒体协议下发）：\(autoSubtitleRulesText)。只在连接源库播放时显示「自动辨识」；SMB/本机播放不显示。")
-                            .font(.footnote).foregroundColor(.secondary)
                     }
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
@@ -1210,8 +1199,7 @@ struct SettingsTabView: View {
         const s = await j('/api/sources');
         const b = await j('/api/backup/latest');
         const us = await j('/api/users');
-        const sa = await j('/api/subtitle-auto');
-        return JSON.stringify({u:u, s:s, b:b, us:us, sa:sa,
+        return JSON.stringify({u:u, s:s, b:b, us:us,
           lsLang:(localStorage.getItem('actorLang')||localStorage.getItem('language')||localStorage.getItem('lang')||'')});
         """
         guard let out = await run("读取设置", js, quiet: true),
@@ -1240,21 +1228,6 @@ struct SettingsTabView: View {
             meExpiresAt = (me["expiresAt"] as? NSNumber)?.doubleValue
             users = (usData?["users"] as? [[String: Any]]) ?? []
         }
-        if let sa = ((root["sa"] as? [String: Any])?["data"] as? [String: Any])?["autoSubtitle"] as? [String: Any] {
-            if let en = sa["enabled"] as? Bool { autoSubtitleEnabled = en }
-            if let rules = sa["rules"] as? [[String: Any]], !rules.isEmpty {
-                let names = ["asia": "亚洲", "west": "欧美"]
-                var parts = rules.compactMap { r -> String? in
-                    guard let region = r["region"] as? String,
-                          let lang = r["lang"] as? String else { return nil }
-                    return "\(names[region] ?? region) → \(AISubtitleLanguage.name(for: lang))"
-                }
-                if let fb = sa["fallback"] as? String {
-                    parts.append("其他 → \(AISubtitleLanguage.name(for: fb))")
-                }
-                if !parts.isEmpty { autoSubtitleRulesText = parts.joined(separator: " · ") }
-            }
-        }
         // Maintenance / auth / offline are different states (§3.6, §9.4).
         if let err = Self.apiErrorText(uEnv) {
             status = err == "服务端无响应"
@@ -1262,25 +1235,6 @@ struct SettingsTabView: View {
                 : err
         } else {
             status = "设置已与网页同步读取"
-        }
-    }
-
-    /// Protocol: POST /api/subtitle-auto {enabled} (admin);
-    /// rules are issued by the server, client only toggles.
-    private func saveAutoSubtitle(_ enabled: Bool) async {
-        let js = """
-        const p = await fetch('/api/subtitle-auto', {method:'POST', cache:'no-store',
-          headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({enabled: enabled})});
-        const d = await p.json().catch(() => null);
-        return JSON.stringify({_status: p.status, data: d});
-        """
-        let out = await run("字幕自动识别", js, arguments: ["enabled": enabled], quiet: true)
-        if let out, let data = out.data(using: .utf8),
-           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let err = Self.apiErrorText(root) {
-            status = "字幕自动识别：" + err
-            autoSubtitleEnabled = !enabled
         }
     }
 

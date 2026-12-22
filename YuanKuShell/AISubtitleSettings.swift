@@ -227,7 +227,7 @@ struct AISubtitleSettingsView: View {
                         }
                         Divider().padding(.vertical, 6)
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                        Divider().padding(.vertical, 6)
+                            .font(.footnote).foregroundColor(.secondary)
                         Divider().padding(.vertical, 6)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
                         Divider().padding(.vertical, 6)
