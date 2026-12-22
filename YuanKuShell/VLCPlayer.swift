@@ -292,7 +292,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip controller ready")
     }
 
-    func togglePiP() {
+    @MainActor func togglePiP() {
         guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
             AppLog.write("player", "vlc pip toggle ignored: video PiP disabled in settings")
             return
