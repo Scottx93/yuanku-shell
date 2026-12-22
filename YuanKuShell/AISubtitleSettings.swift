@@ -235,7 +235,7 @@ struct AISubtitleSettingsView: View {
                             PregenSubtitleManageView(bridge: bridge)
                         } label: {
                             HStack {
-                                Text("预生成字幕").foregroundColor(.primary)
+                                Text("字幕管理").foregroundColor(.primary)
                                 Spacer()
                                 Text("管理")
                                     .font(.footnote).foregroundColor(.secondary)
@@ -259,8 +259,11 @@ struct AISubtitleSettingsView: View {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
                                 Text("Whisper 所选模型只用于预生成字幕。")
                                     .font(.footnote).foregroundColor(.secondary)
-                                Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
-                                Text("默认开启：生成字幕时切到其他 App 自动浮出生成小窗继续生成；关掉则切后台可能被系统暂停。视频小窗始终只能手动开启。")
+                                Toggle("任务小窗", isOn: $pregenPiPEnabled)
+                                    .onChange(of: pregenPiPEnabled) { _, on in
+                                        PregenManager.shared.autoPiPToggleChanged(enabled: on)
+                                    }
+                                Text("默认开启：只要有活动生成任务就自动浮出任务小窗保活，任务结束/取消后自动关闭。如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。视频小窗始终只能手动开启，且优先于任务小窗。")
                                     .font(.footnote).foregroundColor(.secondary)
                                 Picker("预生成引擎", selection: $pregenEngine) {
                                     Text("Whisper.cpp").tag("whispercpp")
@@ -330,7 +333,7 @@ struct AISubtitleSettingsView: View {
                                 Divider()
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("预生成字幕缓存").font(.body)
+                                        Text("本机字幕缓存").font(.body)
                                         Text(pregenCacheText).font(.footnote).foregroundColor(.secondary)
                                     }
                                     Spacer()
@@ -585,19 +588,40 @@ struct AISubtitleSettingsView: View {
 
 }
 
-/// 设置 › 预生成字幕: manage page only (no auto switch).
+/// 设置 › 字幕管理: manage page only (no auto switch).
 /// Generation happens solely from the player's 生成字幕 button;
 /// normal playback always uses Apple streaming realtime.
+/// Build 40: renamed from 预生成字幕; batch select for
+/// multi-file SRT share + batch delete (local tracks only).
 struct PregenSubtitleManageView: View {
     var bridge: WebBridge? = nil
     @State private var localTracks: [PregenSubtitleCache.Entry] = []
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var shareURLs: [URL] = []
+    @State private var confirmBatchDelete = false
+    @State private var confirmClearAll = false
     @Environment(\.dismiss) private var dismiss
+
+    private var selectedEntries: [PregenSubtitleCache.Entry] {
+        localTracks.filter { selected.contains($0.key) }
+    }
+    private func exitSelecting() {
+        selecting = false
+        selected = []
+        shareURLs = []
+    }
+    private func refreshShareURLs() {
+        shareURLs = selecting
+            ? PregenSubtitleCache.exportSRTs(entries: selectedEntries)
+            : []
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    Text("预生成不会自动进行：只有在播放器里点「生成字幕」才会暂停播放、用 Whisper 转写完整音频并逐句翻译、显示生成进度。正常播放始终使用苹果流式实时字幕。生成的字幕只保存在本机，不上传服务端。")
+                    Text("字幕不会自动生成：只有在播放器里点「生成字幕」才会暂停播放、用 Whisper 转写完整音频并逐句翻译、显示生成进度。正常播放始终使用苹果流式实时字幕。生成的字幕只保存在本机，不上传服务端。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("本机字幕（\(localTracks.count)）") {
@@ -606,42 +630,121 @@ struct PregenSubtitleManageView: View {
                     }
                     ForEach(localTracks) { entry in
                       HStack(spacing: 10) {
+                        if selecting {
+                            Image(systemName: selected.contains(entry.key)
+                                  ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(selected.contains(entry.key)
+                                                 ? .accentColor : .secondary)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.meta?.title ?? "（旧缓存）").font(.body).lineLimit(2)
                             Text("\(entry.meta.map { $0.model.capitalized + " 模型" } ?? "模型未知") · \(entry.cues) 句 · \(String(format: "%.1f", Double(entry.bytes) / 1_000_000)) MB")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
                         Spacer()
-                        if let srt = PregenSubtitleCache.exportSRT(entry: entry) {
+                        if !selecting, let srt = PregenSubtitleCache.exportSRT(entry: entry) {
                             ShareLink(item: srt) {
                                 Image(systemName: "square.and.arrow.up")
                             }
                             .accessibilityLabel("分享字幕 SRT")
                         }
                       }
-                        .swipeActions {
+                      .contentShape(Rectangle())
+                      .onTapGesture {
+                          guard selecting else { return }
+                          if selected.contains(entry.key) {
+                              selected.remove(entry.key)
+                          } else {
+                              selected.insert(entry.key)
+                          }
+                          refreshShareURLs()
+                      }
+                      .swipeActions {
+                          if !selecting {
                             Button("删除", role: .destructive) {
                                 PregenSubtitleCache.delete(key: entry.key)
                                 localTracks = PregenSubtitleCache.listLocal()
                             }
-                        }
+                          }
+                      }
                     }
-                    if !localTracks.isEmpty {
+                    if !localTracks.isEmpty && !selecting {
                         Button("清空本机字幕", role: .destructive) {
-                            PregenSubtitleCache.clearAll()
-                            localTracks = []
+                            confirmClearAll = true
                         }
                     }
                 }
             }
-            .navigationTitle("预生成字幕")
+            .navigationTitle("字幕管理")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    if selecting {
+                        Button("取消") { exitSelecting() }
+                    } else {
+                        Button("关闭") { dismiss() }
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("刷新") { localTracks = PregenSubtitleCache.listLocal() }
+                    if selecting {
+                        Button(selected.count == localTracks.count
+                               && !localTracks.isEmpty ? "取消全选" : "全选") {
+                            if selected.count == localTracks.count {
+                                selected = []
+                            } else {
+                                selected = Set(localTracks.map(\.key))
+                            }
+                            refreshShareURLs()
+                        }
+                    } else if !localTracks.isEmpty {
+                        Button("批量操作") { selecting = true }
+                    }
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if selecting {
+                    HStack(spacing: 16) {
+                        Text("已选 \(selected.count) 部")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Spacer()
+                        ShareLink(items: shareURLs) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                        .disabled(shareURLs.isEmpty)
+                        Button(role: .destructive) {
+                            confirmBatchDelete = true
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        .disabled(selected.isEmpty)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.bar)
+                }
+            }
+            .confirmationDialog(
+                "删除所选 \(selected.count) 部本机字幕？",
+                isPresented: $confirmBatchDelete, titleVisibility: .visible) {
+                Button("删除 \(selected.count) 部", role: .destructive) {
+                    for key in selected {
+                        PregenSubtitleCache.delete(key: key)
+                    }
+                    localTracks = PregenSubtitleCache.listLocal()
+                    exitSelecting()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
+            }
+            .confirmationDialog(
+                "清空全部 \(localTracks.count) 部本机字幕？",
+                isPresented: $confirmClearAll, titleVisibility: .visible) {
+                Button("清空", role: .destructive) {
+                    PregenSubtitleCache.clearAll()
+                    localTracks = []
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
             }
             .task { localTracks = PregenSubtitleCache.listLocal() }
         }

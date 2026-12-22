@@ -34,7 +34,22 @@ final class LiveTranslateController: ObservableObject {
     @Published var original = ""
     @Published var translated = ""
     @Published var status = ""
-    @Published var enabled = false
+    /// Build 40 (user asked): realtime subtitles and subtitle
+    /// generation contend for the Neural Engine / translation
+    /// service (log 2026-12-23: Medium batch pushed realtime
+    /// lag median 0.1s -> 1.7s), so while realtime recognition
+    /// is on, generation pauses at chunk/batch boundaries and
+    /// resumes when realtime turns off / playback exits.
+    /// didSet catches every on/off path (start, stop, language
+    /// switch, auth denial, recognizer failure) in one place;
+    /// the realtime pipeline itself is untouched.
+    @Published var enabled = false {
+        didSet {
+            if enabled != oldValue {
+                PregenManager.shared.setLiveSubtitlesActive(enabled)
+            }
+        }
+    }
     /// True from the moment subtitles are requested until the first
     /// recognised text arrives; drives the 字幕启动中… indicator.
     @Published var isStarting = false
@@ -2153,6 +2168,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
                               self.controller?.isPictureInPictureActive != true else { return }
                         AppLog.write("player", "pip start timeout: no willStart in 4s, resetting startRequested")
                         self.startRequested = false
+                    PregenManager.shared.reconcileAutoPiP(reason: "video-pip-timeout")
                     }
                 }
                 self.startWatchdog = work
@@ -2192,6 +2208,10 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.isActive = false; self.startRequested = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip did stop")
+            // Video PiP released the single PiP slot: if a
+            // generation task is active, its keep-alive PiP
+            // (build 40, default on) takes over now.
+            PregenManager.shared.reconcileAutoPiP(reason: "video-pip-stopped")
         }
     }
     nonisolated func pictureInPictureController(
@@ -2202,6 +2222,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.isActive = false; self.startRequested = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip failed to start \(desc)")
+            PregenManager.shared.reconcileAutoPiP(reason: "video-pip-failed")
         }
     }
     nonisolated func pictureInPictureController(
@@ -2215,7 +2236,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
 }
 
 
-/// 字幕生成小窗：加高 PiP（user 2026-12-21 追加：更高、半个
+/// 任务小窗：加高 PiP（user 2026-12-21 追加：更高、半个
 /// App 图标大小的图标 + 标题 + 百分比）。用
 /// AVSampleBufferDisplayLayer 喂 640x176 帧，系统按帧宽高比
 /// 定小窗高度。PiP 活跃 + 后台音频会话使 App 切到其他 App
@@ -2248,7 +2269,14 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var willStartReceived = false
     private var startWatchdog: DispatchWorkItem?
     private var timeoutRetries = 0
+    private var failRetries = 0
+    private var failRetryWork: DispatchWorkItem?
     private weak var lastWindow: UIWindow?
+    /// Build 40: report auto-start failure / user closing the
+    /// window back to PregenManager so the task page can hint
+    /// at manual start. Failure never cancels generation.
+    var onFailure: ((String) -> Void)?
+    var onUserClosed: (() -> Void)?
     var isActive: Bool { controller?.isPictureInPictureActive == true }
     var isStartingOrActive: Bool { pendingStart || startRequested || isActive }
     var stateDescription: String {
@@ -2296,19 +2324,31 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         display.isOpaque = true
         display.backgroundColor = UIColor.black.cgColor
         if let window {
-            // Host fills the window BEHIND the root view (every
-            // screen paints an opaque background over it), with
-            // the sample-buffer layer centred on-screen. The
-            // build-24 host parked below the window left the
-            // layer outside the visible hierarchy and the PiP
-            // window rendered black (user 2026-12-22); the old
-            // 2x2 alpha-0.01 host was black for the same reason.
-            host.frame = window.bounds
+            // Build 40 reliability fix: log 2026-12-23 showed
+            // 9/9 starts failing -1001 (possible=true) while
+            // build 37 foreground starts succeeded. Two
+            // differences: starts were attempted as the app
+            // was leaving the foreground (batch keep-alive
+            // only kicked in on backgrounding, when AVKit
+            // refuses new PiP), and the host sat BEHIND the
+            // opaque root view (occluded layer). Now the host
+            // is a visible 320x88 card above everything, at
+            // the top (never over the subtitle bar), for the start transition
+            // only; willStart/didStart send it behind the root
+            // view so it never covers browsing, and failure
+            // teardown removes it. It reads as the progress
+            // card about to float, not a stray black frame.
+            // Top, not bottom (audit build 40): the start
+            // transition must never cover the player's
+            // subtitle bar / controls at the bottom.
+            host.frame = CGRect(x: (window.bounds.width - 320) / 2,
+                                y: window.safeAreaInsets.top + 12,
+                                width: 320, height: 88)
             host.alpha = 1
-            display.frame = CGRect(x: (window.bounds.width - 320) / 2,
-                                   y: (window.bounds.height - 88) / 2,
-                                   width: 320, height: 88)
-            window.insertSubview(host, at: 0)
+            host.layer.cornerRadius = 16
+            host.clipsToBounds = true
+            display.frame = host.bounds
+            window.addSubview(host)
         }
         // Sample-buffer PiP needs a running control timebase whose
         // clock the frame PTS follow; without it the system never
@@ -2332,8 +2372,13 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         controller = AVPictureInPictureController(contentSource: source)
         controller?.delegate = self
         controller?.requiresLinearPlayback = true
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            let ns = error as NSError
+            AppLog.write("pregen", "pregen pip audio session failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
+        }
         display.flush()
         enqueueFrame()
         // startPictureInPicture before isPictureInPicturePossible
@@ -2352,7 +2397,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 self.tryStart()
             }
         }
-        AppLog.write("pregen", "pregen pip start percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false)")
+        AppLog.write("pregen", "pregen pip start percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
     }
     func update(percent: Int) { self.percent = percent; if isActive { enqueueFrame() } }
     private func tryStart() {
@@ -2363,8 +2408,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             if startAttempts == 20 {
                 pendingStart = false; startRequested = false
                 AppLog.write("pregen", "pregen pip failed: never possible layerStatus=\(layer?.status.rawValue ?? -1) layerError=\(String(describing: layer?.error))")
+                let cb = onFailure
                 // Never leave the host parked in the window.
                 stop()
+                cb?("never-possible")
             }
             return
         }
@@ -2388,14 +2435,22 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                       !self.willStartReceived, !self.isActive else { return }
                 AppLog.write("pregen", "pregen pip start timeout: no willStart in 4s \(self.stateDescription) layerStatus=\(self.layer?.status.rawValue ?? -1) layerError=\(String(describing: self.layer?.error))")
                 let pct = self.percent, ttl = self.title, win = self.lastWindow
-                let canRetry = self.timeoutRetries < 1 && win != nil
+                // Audit build 40: retries must not bypass
+                // manual video PiP priority (user may have
+                // floated the video during the backoff);
+                // video-pip-stopped reconcile reopens us.
+                let canRetry = self.timeoutRetries < 3 && win != nil && UIApplication.shared.applicationState != .background
+                    && !PiPManager.shared.isStartingOrActive && !VLCEngine.anyPiPActive
                 self.teardown()
                 if canRetry {
                     self.timeoutRetries += 1
-                    AppLog.write("pregen", "pregen pip auto-retry after timeout (\(self.timeoutRetries)/1)")
+                    AppLog.write("pregen", "pregen pip auto-retry after timeout (\(self.timeoutRetries)/3)")
                     self.start(percent: pct, title: ttl, in: win)
+                } else if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+                    AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
                 } else {
                     AppLog.write("pregen", "pregen pip start reset after timeout; tap to retry")
+                    self.onFailure?("start-timeout")
                 }
             }
         }
@@ -2417,6 +2472,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         return true
     }
     private func teardown() {
+        failRetryWork?.cancel(); failRetryWork = nil
         stopTimerOnly()
         startWatchdog?.cancel(); startWatchdog = nil
         pendingStart = false; startRequested = false
@@ -2428,6 +2484,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     }
     func stop() {
         timeoutRetries = 0
+        failRetries = 0
         teardown()
     }
     /// Manual video PiP takeover: stop the generation PiP and
@@ -2449,7 +2506,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // Never fade the host: PiP mirrors its alpha and
             // the floating window goes black.
             self.hostView?.alpha = 1
+            if let host = self.hostView, let win = host.window {
+                win.insertSubview(host, at: 0)
+            }
             self.willStartReceived = true
+            self.failRetries = 0
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             self.timeoutRetries = 0
             self.enqueueFrame()
@@ -2461,6 +2522,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         Task { @MainActor in
             guard pictureInPictureController === self.controller else { return }
             self.willStartReceived = true
+            self.failRetries = 0
+            if let host = self.hostView, let win = host.window {
+                win.insertSubview(host, at: 0)
+            }
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("pregen", "pregen pip did start active=\(pictureInPictureController.isPictureInPictureActive)")
         }
@@ -2478,8 +2543,15 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             guard pictureInPictureController === self.controller else { return }
             AppLog.write("pregen", "pregen pip did stop")
             // Generation itself continues in PregenManager;
-            // only the floating window/host goes away.
+            // only the floating window/host goes away. The
+            // controller still being ours means the user (or
+            // restore-to-app) closed it -- our own stop()
+            // nils the controller first, so it never lands
+            // here. Report it so auto-reopen respects it for
+            // this job instead of fighting the user.
+            let cb = self.onUserClosed
             self.stop()
+            cb?()
         }
     }
     nonisolated func pictureInPictureController(
@@ -2491,8 +2563,42 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // PiP failure never cancels generation (build 28):
             // only the floating window goes away; PregenManager
             // + its background task + download retries continue.
-            AppLog.write("pregen", "pregen pip failed to start \(desc); generation continues")
-            self.stop()
+            AppLog.write("pregen", "pregen pip failed to start \(desc) appState=\(UIApplication.shared.applicationState.rawValue) failRetries=\(self.failRetries); generation continues")
+            // -1001 is often transient (start raced the
+            // foreground transition / previous PiP slot
+            // release). Retry a fresh controller up to 3
+            // times with backoff while still foreground;
+            // only then report failure for the task-page hint.
+            let pct = self.percent, ttl = self.title, win = self.lastWindow
+            let canRetry = self.failRetries < 3 && win != nil
+                && UIApplication.shared.applicationState != .background
+                && !PiPManager.shared.isStartingOrActive && !VLCEngine.anyPiPActive
+            let cb = self.onFailure
+            self.teardown()
+            if canRetry {
+                self.failRetries += 1
+                let delay = 0.8 * Double(self.failRetries)
+                AppLog.write("pregen", "pregen pip auto-retry after failure (\(self.failRetries)/3) delaySec=\(delay)")
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    guard !PiPManager.shared.isStartingOrActive,
+                          !VLCEngine.anyPiPActive else {
+                        AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
+                        return
+                    }
+                    self.start(percent: pct, title: ttl, in: win)
+                }
+                self.failRetryWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            } else if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+                // Video PiP took the slot during backoff:
+                // no failure suppression; its stop reconciles.
+                self.failRetries = 0
+                AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
+            } else {
+                self.failRetries = 0
+                cb?(desc)
+            }
         }
     }
     nonisolated func pictureInPictureController(
@@ -2628,11 +2734,86 @@ final class PregenManager: ObservableObject {
     /// an unexpected end (app killed mid-generation) also comes
     /// back as a retained task instead of vanishing.
     @Published private(set) var retainedFailed = false
-    /// Browsing progress card minimized to a small capsule
-    /// (build 37, user asked): remembered for this generation
-    /// only — reset on start / finish / fail / cancel, so a
-    /// new job or a retained failure always shows the full card.
-    @Published var capsuleMinimized = false
+    /// Build 40 (user asked): by default, whenever the task
+    /// bar has an active generation the generation PiP opens
+    /// automatically as keep-alive, and closes when no task
+    /// is active. pipNotice explains on the task page when
+    /// it could not open (video PiP occupying the slot,
+    /// start failure, user closed it, auto disabled).
+    @Published private(set) var pipNotice = ""
+    /// Job (generation id) whose auto PiP failed or was
+    /// closed by the user: do not auto-reopen for that job;
+    /// manual tap, the next job, or backgrounding retries.
+    private var pipSuppressedGeneration: Int?
+    private var pipWindowRetry: DispatchWorkItem?
+    var hasActiveTask: Bool { generating || batchActive }
+    /// Build 40 (user asked): generation paused because
+    /// realtime subtitles are using the Neural Engine /
+    /// translation service. True only while a job is actually
+    /// waiting at a chunk / translation-batch boundary (the
+    /// current chunk or batch always finishes first); the
+    /// task page and the player subtitle bar explain it.
+    /// Progress, queue and the keep-alive PiP are untouched:
+    /// generating stays true the whole pause.
+    @Published private(set) var pausedForLive = false
+    private var liveSubtitlesActive = false
+    private var appInBackground = false
+    /// Resume debounce: language switch / swipe stops and
+    /// restarts realtime within a second; generation must
+    /// not flap resume->pause (and burn a chunk) in between.
+    private var liveResumeNotBefore = Date.distantPast
+    private var livePauseWaiters = 0
+    /// Effective pause gate. Backgrounded with playback
+    /// paused (no manual video PiP) realtime consumes
+    /// nothing, so generation resumes there -- that is the
+    /// batch keep-alive case. Manual video PiP playing in
+    /// the background keeps realtime alive, so stay paused.
+    private var liveGateActive: Bool {
+        liveSubtitlesActive
+            && (!appInBackground
+                || PiPManager.shared.isActive
+                || VLCEngine.anyPiPActive)
+    }
+    func setLiveSubtitlesActive(_ active: Bool) {
+        guard liveSubtitlesActive != active else { return }
+        liveSubtitlesActive = active
+        if active {
+            AppLog.write("pregen", "realtime subtitles on: generation pauses at next chunk/batch boundary")
+        } else {
+            liveResumeNotBefore = Date().addingTimeInterval(1.2)
+            AppLog.write("pregen", "realtime subtitles off: generation resumes after debounce")
+        }
+    }
+    /// Wait at a chunk / translation-batch boundary while
+    /// realtime subtitles hold the gate. Returns false when
+    /// the job was cancelled / superseded while waiting.
+    /// Polling (250ms) keeps every state change -- realtime
+    /// off, exit playback, backgrounding, video PiP ending,
+    /// cancel -- on one simple path with no continuation
+    /// bookkeeping to leak.
+    func waitWhilePausedForLive(gen: Int) async -> Bool {
+        var counted = false
+        while !Task.isCancelled, gen == generation, generating,
+              liveGateActive || Date() < liveResumeNotBefore {
+            if liveGateActive, !counted {
+                counted = true
+                livePauseWaiters += 1
+                if !pausedForLive {
+                    pausedForLive = true
+                    AppLog.write("pregen", "generation paused: realtime subtitles in use (progress kept, pip kept)")
+                }
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if counted {
+            livePauseWaiters = max(livePauseWaiters - 1, 0)
+            if livePauseWaiters == 0, pausedForLive {
+                pausedForLive = false
+                AppLog.write("pregen", "generation resumed after realtime pause")
+            }
+        }
+        return !Task.isCancelled && gen == generation && generating
+    }
     #if canImport(Translation)
     @Published var translationConfig: TranslationSession.Configuration?
     #endif
@@ -2702,6 +2883,12 @@ final class PregenManager: ObservableObject {
     private static let retainedKey = "pregenRetainedTask"
 
     init() {
+        PregenPiPManager.shared.onFailure = { [weak self] reason in
+            self?.pipAutoFailed(reason)
+        }
+        PregenPiPManager.shared.onUserClosed = { [weak self] in
+            self?.pipUserClosed()
+        }
         loadRecentTasks()
         // A persisted task at launch means generation ended
         // unexpectedly (or failed earlier): retain it for the
@@ -2766,7 +2953,6 @@ final class PregenManager: ObservableObject {
     func dismissRetained() {
         guard retainedFailed, !generating else { return }
         clearRetained(); errorText = ""; phase = ""; progress = 0
-        capsuleMinimized = false
         AppLog.write("pregen", "retained task cancelled by user")
         advanceBatch()
     }
@@ -2784,6 +2970,14 @@ final class PregenManager: ObservableObject {
     struct BatchItem: Codable {
         var url: String; var title: String
         var region: String?; var rel: String?
+        /// Redo of a failed record (build 40): keep the
+        /// original model tier / languages / SMB source
+        /// instead of falling back to current settings.
+        var model: String? = nil
+        var lang: String? = nil; var target: String? = nil
+        var smbServerID: String? = nil; var smbShare: String? = nil
+        var smbPath: String? = nil; var smbSize: Int64 = 0
+        var studio: String? = nil; var actors: [String] = []
     }
     @Published private(set) var batchActive = false
     @Published private(set) var batchTotal = 0
@@ -2801,7 +2995,20 @@ final class PregenManager: ObservableObject {
         var title: String; var model: String
         var status: String; var date: Double
         var videoID: String? = nil
+        /// Source snapshot for the failed-row redo button
+        /// (build 40). Optional so pre-40 records (title /
+        /// model / status only) still decode; those have no
+        /// video address and cannot be redone directly.
+        var url: String? = nil; var region: String? = nil
+        var rel: String? = nil; var lang: String? = nil
+        var target: String? = nil; var modelRaw: String? = nil
+        var smbServerID: String? = nil; var smbShare: String? = nil
+        var smbPath: String? = nil; var smbSize: Int64? = nil
+        var studio: String? = nil; var actors: [String]? = nil
     }
+    /// Inline note under the task list (e.g. a legacy failed
+    /// record that cannot be redone for lack of an address).
+    @Published private(set) var taskListMessage = ""
     @Published private(set) var recentTasks: [TaskRecord] = []
     private static let recentKey = "pregenRecentTasks"
     private func loadRecentTasks() {
@@ -2810,14 +3017,110 @@ final class PregenManager: ObservableObject {
         else { return }
         recentTasks = list
     }
-    private func recordTask(title: String, model: String, status: String, videoID: String? = nil) {
-        recentTasks.insert(TaskRecord(
-            title: title, model: model, status: status,
-            date: Date().timeIntervalSince1970, videoID: videoID), at: 0)
-        recentTasks = Array(recentTasks.prefix(20))
+    private func persistRecentTasks() {
         if let data = try? JSONEncoder().encode(recentTasks) {
             UserDefaults.standard.set(data, forKey: Self.recentKey)
         }
+    }
+    private func recordTask(title: String, model: String, status: String,
+                            videoID: String? = nil,
+                            item: PlaylistItem? = nil,
+                            lang: String? = nil, target: String? = nil,
+                            modelRaw: String? = nil) {
+        // One row per video: a redo that finishes/fails
+        // again replaces its old failed row instead of
+        // stacking duplicates (build 40).
+        let identity = videoID ?? item.map { $0.rel.map { "rel:" + $0 } ?? $0.url.absoluteString }
+        recentTasks.removeAll { rec in
+            if let identity, let rid = rec.videoID
+                ?? rec.rel.map({ "rel:" + $0 }) ?? rec.url {
+                return rid == identity
+            }
+            return rec.title == title
+        }
+        recentTasks.insert(TaskRecord(
+            title: title, model: model, status: status,
+            date: Date().timeIntervalSince1970, videoID: videoID,
+            url: item?.url.absoluteString, region: item?.region,
+            rel: item?.rel, lang: lang, target: target,
+            modelRaw: modelRaw,
+            smbServerID: item?.smbServerID?.uuidString,
+            smbShare: item?.smbShare, smbPath: item?.smbPath,
+            smbSize: item?.smbSize, studio: item?.studio,
+            actors: item?.actors), at: 0)
+        recentTasks = Array(recentTasks.prefix(20))
+        persistRecentTasks()
+    }
+
+    /// Failed-row redo (build 40, user asked): re-queue the
+    /// video through the batch pipeline with its original
+    /// model tier / languages / source, and drop the failed
+    /// row (the outcome records a fresh row, deduped above).
+    /// Legacy records stored no video address: recover from
+    /// the retained task when it is the same title, else
+    /// say so instead of silently doing nothing.
+    func redoFailed(_ rec: TaskRecord) {
+        guard rec.status == "失败" else { return }
+        let model = rec.modelRaw.flatMap(WhisperModel.init(rawValue:))
+            ?? WhisperModel.allCases.first {
+                rec.model.hasPrefix($0.rawValue.capitalized)
+            } ?? WhisperModel.selected
+        var item: BatchItem?
+        if let url = rec.url {
+            item = BatchItem(
+                url: url, title: rec.title, region: rec.region,
+                rel: rec.rel, model: model.rawValue,
+                lang: rec.lang, target: rec.target,
+                smbServerID: rec.smbServerID, smbShare: rec.smbShare,
+                smbPath: rec.smbPath, smbSize: rec.smbSize ?? 0,
+                studio: rec.studio, actors: rec.actors ?? [])
+        } else if retainedFailed, title == rec.title,
+                  let pending = pendingItem {
+            item = BatchItem(
+                url: pending.url.absoluteString, title: rec.title,
+                region: pending.region, rel: pending.rel,
+                model: model.rawValue, lang: pendingLang,
+                target: pendingTarget,
+                smbServerID: pending.smbServerID?.uuidString,
+                smbShare: pending.smbShare, smbPath: pending.smbPath,
+                smbSize: pending.smbSize, studio: pending.studio,
+                actors: pending.actors)
+            // The retained copy is superseded by the queue.
+            clearRetained(); errorText = ""; phase = ""; progress = 0
+        }
+        guard let redo = item else {
+            taskListMessage = "「\(rec.title)」是旧失败记录，没存视频地址，无法直接重做；请在视频列表重新勾选批量生成。之后的失败记录可直接点重做。"
+            AppLog.write("pregen", "redo unavailable (legacy record, no url) title=\(rec.title)")
+            return
+        }
+        taskListMessage = ""
+        recentTasks.removeAll { $0.id == rec.id }
+        persistRecentTasks()
+        let already = batchCurrent?.url == redo.url
+            || batchQueue.contains { $0.url == redo.url }
+            || (generating && title == redo.title)
+        if already {
+            AppLog.write("pregen", "redo already queued/generating title=\(redo.title)")
+            return
+        }
+        AppLog.write("pregen", "redo failed task queued model=\(model.rawValue) title=\(redo.title)")
+        startBatch([redo])
+    }
+    /// Clear-completed icon beside the 生成任务 title
+    /// (build 40, user asked): removes only 已完成 rows.
+    /// Failed rows stay (redo button), skipped rows stay,
+    /// and generated subtitle files are untouched.
+    var completedTaskCount: Int {
+        recentTasks.filter { $0.status == "已完成" }.count
+    }
+    func clearCompletedTasks() {
+        let before = recentTasks.count
+        recentTasks.removeAll { $0.status == "已完成" }
+        let removed = before - recentTasks.count
+        guard removed > 0 else { return }
+        persistRecentTasks()
+        taskListMessage = "已清除 \(removed) 条已完成记录；失败记录保留，可点重做。"
+        AppLog.write("pregen", "cleared \(removed) completed task records")
     }
     /// Cancel one queued (not yet generating) batch item.
     func cancelQueued(at index: Int) {
@@ -2830,6 +3133,7 @@ final class PregenManager: ObservableObject {
             batchTotal = 0; batchDone = 0; batchSkipped = 0; batchFailed = 0
         }
         persistBatch()
+        reconcileAutoPiP(reason: "queued-cancelled")
     }
     private static let batchKey = "pregenBatchQueue"
     /// 1-based position of the item generating now.
@@ -2838,6 +3142,14 @@ final class PregenManager: ObservableObject {
     }
     var batchLabel: String {
         batchActive ? "批量生成 \(batchPosition)/\(batchTotal)" : ""
+    }
+    /// Bottom-nav badge for the 任务 tab (build 40):
+    /// batch position/total while a batch runs, 1/1 for a
+    /// single job, nil (no badge) when nothing is running.
+    var taskBadgeText: String? {
+        if batchActive { return "\(batchPosition)/\(batchTotal)" }
+        if generating { return "1/1" }
+        return nil
     }
 
     private func persistBatch() {
@@ -2848,7 +3160,15 @@ final class PregenManager: ObservableObject {
         let saved: [String: Any] = [
             "queue": batchQueue.map {
                 ["url": $0.url, "title": $0.title,
-                 "region": $0.region ?? "", "rel": $0.rel ?? ""]
+                 "region": $0.region ?? "", "rel": $0.rel ?? "",
+                 "model": $0.model ?? "", "lang": $0.lang ?? "",
+                 "target": $0.target ?? "",
+                 "smbServerID": $0.smbServerID ?? "",
+                 "smbShare": $0.smbShare ?? "",
+                 "smbPath": $0.smbPath ?? "",
+                 "smbSize": String($0.smbSize),
+                 "studio": $0.studio ?? "",
+                 "actors": $0.actors.joined(separator: "\u{1f}")]
             },
             "total": batchTotal, "done": batchDone,
             "skipped": batchSkipped, "failed": batchFailed,
@@ -2865,9 +3185,19 @@ final class PregenManager: ObservableObject {
         batchQueue = raw.compactMap { d in
             guard let url = d["url"] as? String,
                   let title = d["title"] as? String else { return nil }
-            let region = (d["region"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let rel = (d["rel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            return BatchItem(url: url, title: title, region: region, rel: rel)
+            func opt(_ k: String) -> String? {
+                (d[k] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            }
+            return BatchItem(
+                url: url, title: title, region: opt("region"),
+                rel: opt("rel"), model: opt("model"),
+                lang: opt("lang"), target: opt("target"),
+                smbServerID: opt("smbServerID"),
+                smbShare: opt("smbShare"), smbPath: opt("smbPath"),
+                smbSize: Int64(d["smbSize"] as? String ?? "") ?? 0,
+                studio: opt("studio"),
+                actors: (d["actors"] as? String)
+                    .map { $0.isEmpty ? [] : $0.components(separatedBy: "\u{1f}") } ?? [])
         }
         guard !batchQueue.isEmpty else { return }
         batchTotal = obj["total"] as? Int ?? batchQueue.count
@@ -2905,9 +3235,18 @@ final class PregenManager: ObservableObject {
         while let next = batchQueue.first {
             batchQueue.removeFirst()
             let videoID = next.rel.map { "rel:" + $0 } ?? next.url
+            let itemModel = next.model.flatMap(WhisperModel.init(rawValue:))
+                ?? WhisperModel.selected
             if PregenSubtitleCache.hasLocalTrack(videoID: videoID) {
                 batchSkipped += 1
-                recordTask(title: next.title, model: WhisperModel.selected.displayName, status: "已跳过（已有字幕）")
+                var skipItem = PlaylistItem(
+                    url: URL(string: next.url) ?? URL(fileURLWithPath: "/"),
+                    title: next.title)
+                skipItem.region = next.region; skipItem.rel = next.rel
+                recordTask(title: next.title, model: itemModel.displayName,
+                           status: "已跳过（已有字幕）", videoID: videoID,
+                           item: skipItem, lang: next.lang ?? batchLang(for: next),
+                           target: next.target, modelRaw: itemModel.rawValue)
                 AppLog.write("pregen", "batch skip existing title=\(next.title)")
                 continue
             }
@@ -2917,12 +3256,18 @@ final class PregenManager: ObservableObject {
             }
             var item = PlaylistItem(url: url, title: next.title)
             item.region = next.region; item.rel = next.rel
-            let target = UserDefaults.standard.string(forKey: "aiSubtitleTarget") ?? "zh-Hans"
+            item.studio = next.studio; item.actors = next.actors
+            item.smbServerID = next.smbServerID.flatMap(UUID.init(uuidString:))
+            item.smbShare = next.smbShare; item.smbPath = next.smbPath
+            item.smbSize = next.smbSize
+            let target = next.target
+                ?? UserDefaults.standard.string(forKey: "aiSubtitleTarget") ?? "zh-Hans"
             batchCurrent = next
             persistBatch()
             let ok = start(item: item, videoID: videoID,
-                           lang: batchLang(for: next), target: target,
-                           model: WhisperModel.selected, force: false)
+                           lang: next.lang ?? batchLang(for: next),
+                           target: target,
+                           model: itemModel, force: false)
             if !ok {
                 // Model missing etc.: stop the batch, keep the
                 // rest queued so fixing the cause and tapping
@@ -2932,6 +3277,9 @@ final class PregenManager: ObservableObject {
                 persistBatch()
                 phase = "批量生成暂停：" + errorText
                 AppLog.write("pregen", "batch paused: \(errorText)")
+                // Paused waiting for the user (e.g. model
+                // missing): no keep-alive PiP floating forever.
+                reconcileAutoPiP(reason: "batch-paused")
                 return
             }
             if !generating {
@@ -2949,6 +3297,7 @@ final class PregenManager: ObservableObject {
         persistBatch()
         AppLog.write("pregen", "batch finished total=\(batchTotal) done=\(batchDone) skipped=\(batchSkipped) failed=\(batchFailed)")
         batchTotal = 0; batchDone = 0; batchSkipped = 0; batchFailed = 0
+        reconcileAutoPiP(reason: "batch-finished")
     }
 
     /// One batch item finished/failed: count it and move on.
@@ -3002,7 +3351,6 @@ final class PregenManager: ObservableObject {
         generation += 1
         let gen = generation
         generating = true; progress = 0; phase = "准备生成字幕"
-        if !batchActive { capsuleMinimized = false }
         title = item.title; self.videoID = videoID
         pendingLang = lang; pendingTarget = target
         pendingModel = model; pendingItem = item
@@ -3023,6 +3371,9 @@ final class PregenManager: ObservableObject {
         retainedFailed = false
         persistRetained(error: "")
         beginBackgroundTask()
+        // Build 40: active task -> PiP keep-alive by default,
+        // immediately (not only on backgrounding).
+        reconcileAutoPiP(reason: "job-started")
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
         armTranslationWatchdog(gen: gen)
         #if canImport(Translation)
@@ -3066,6 +3417,10 @@ final class PregenManager: ObservableObject {
                         Task { @MainActor [weak self] in
                             self?.ingestCues(newCues, gen: gen)
                         }
+                    },
+                    waitIfPaused: { [weak self] in
+                        guard let self else { return false }
+                        return await self.waitWhilePausedForLive(gen: gen)
                     })
                 guard gen == generation, !Task.isCancelled else { return }
                 transcribeEndedAt = Date()
@@ -3154,8 +3509,16 @@ final class PregenManager: ObservableObject {
     /// queue has drained (or translation was given up on:
     /// remaining cues keep original text, never hang).
     private func maybeFinishPipeline(gen: Int) {
+        // translationDoneCount must cover every cue: the
+        // consumer removes a batch from the queue before
+        // translating it, so an empty queue alone does not
+        // mean translation finished -- with the realtime
+        // pause (build 40) that batch can sit held for
+        // minutes while transcription completes, and
+        // finishing then would save originals as translations.
         guard gen == generation, generating, transcriptionDone,
-              translationQueue.isEmpty || translationGivenUp,
+              translationGivenUp
+                || translationDoneCount >= pipelineCues.count,
               !pipelineCues.isEmpty else { return }
         var cues = pipelineCues.sorted { $0.start < $1.start }
         for i in cues.indices where cues[i].translated.isEmpty {
@@ -3184,6 +3547,14 @@ final class PregenManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, gen == self.generation,
                       self.generating else { return }
+                // Paused for realtime subtitles (build 40):
+                // translation is intentionally held, not
+                // stalled -- never retrigger or give up.
+                if self.pausedForLive {
+                    lastDone = self.translationDoneCount
+                    stalls = 0
+                    continue
+                }
                 let hasWork = !self.translationQueue.isEmpty
                     || (self.transcriptionDone
                         && self.translationDoneCount
@@ -3339,6 +3710,13 @@ final class PregenManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 continue
             }
+            // Batch boundary pause (build 40): realtime
+            // subtitles hold the translation service; this
+            // batch waits intact (indices already claimed,
+            // fillTranslated stays idempotent) and translates
+            // when realtime turns off / playback exits.
+            let proceed = await waitWhilePausedForLive(gen: gen)
+            guard proceed else { return }
             let t0 = Date()
             var mode = "batch"
             if let results = await translateBatch(
@@ -3398,18 +3776,19 @@ final class PregenManager: ObservableObject {
                         cues: cues.count,
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
-        if !batchActive { capsuleMinimized = false }
         pipelineCues = []; translationQueue = []
         clearRetained()
         #if canImport(Translation)
         translationConfig = nil
         #endif
-        PregenPiPManager.shared.stop()
         endBackgroundTask()
         completedRevision += 1
-        recordTask(title: title, model: pendingModel.displayName, status: "已完成", videoID: videoID)
+        recordTask(title: title, model: pendingModel.displayName, status: "已完成", videoID: videoID, item: pendingItem, lang: pendingLang, target: pendingTarget, modelRaw: pendingModel.rawValue)
         AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
         batchItemEnded(success: true)
+        // Next batch item already generating -> PiP stays up
+        // (title/percent refresh); nothing active -> it closes.
+        reconcileAutoPiP(reason: "job-finished")
     }
 
     private func fail(_ message: String, gen: Int) {
@@ -3418,19 +3797,18 @@ final class PregenManager: ObservableObject {
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
         generating = false; phase = "生成未完成"; errorText = message
-        if !batchActive { capsuleMinimized = false }
         pipelineCues = []; translationQueue = []
         consumerToken += 1
         retainedFailed = true
         persistRetained(error: message)
-        recordTask(title: title, model: pendingModel.displayName, status: "失败")
+        recordTask(title: title, model: pendingModel.displayName, status: "失败", videoID: videoID, item: pendingItem, lang: pendingLang, target: pendingTarget, modelRaw: pendingModel.rawValue)
         AppLog.write("pregen", "task retained after failure: \(message)")
         #if canImport(Translation)
         translationConfig = nil
         #endif
-        PregenPiPManager.shared.stop()
         endBackgroundTask()
         batchItemEnded(success: false)
+        reconcileAutoPiP(reason: "job-failed")
     }
 
     func cancel() {
@@ -3446,40 +3824,147 @@ final class PregenManager: ObservableObject {
         task?.cancel(); task = nil
         pipelineCues = []; translationQueue = []
         generating = false; phase = ""
-        capsuleMinimized = false
         clearRetained()
         #if canImport(Translation)
         translationConfig = nil
         #endif
         PregenPiPManager.shared.stop()
+        pipNotice = ""; pipSuppressedGeneration = nil
+        pipWindowRetry?.cancel(); pipWindowRetry = nil
         endBackgroundTask()
         AppLog.write("pregen", "background generation cancelled by user")
     }
 
-    /// Float the generation PiP (keeps the app alive in other
-    /// apps). Manual tap always floats it. The automatic
-    /// background float (default on, changeable in 设置 ›
-    /// 生成字幕) must never steal a manually started video
-    /// PiP: video PiP is manual-only and wins (build 27).
+    /// Build 40 (user asked): global default -- while the
+    /// task bar has an active generation, the generation PiP
+    /// is on as keep-alive so the job survives in the
+    /// background; when no task is active it closes. Called
+    /// on every activity transition (job start/finish/fail,
+    /// batch drain/pause, cancel, scene phase, video PiP
+    /// ending). Batch items hand over synchronously, so the
+    /// window stays up across the whole batch. The settings
+    /// toggle (default on) only gates the automatic open;
+    /// the manual task-page button always works. Auto-open
+    /// never steals a manually started video PiP (build 27):
+    /// it waits, hints on the task page, and retries when
+    /// the video PiP ends. Failure never cancels generation.
+    func reconcileAutoPiP(reason: String) {
+        if generating {
+            enterPiP(auto: true)
+        } else {
+            pipWindowRetry?.cancel(); pipWindowRetry = nil
+            if PregenPiPManager.shared.isStartingOrActive {
+                AppLog.write("pregen", "pregen pip auto-close (\(reason)): no active task")
+            }
+            PregenPiPManager.shared.stop()
+            if !batchActive { pipNotice = "" }
+        }
+    }
+    /// Leaving the app: retry keep-alive even if the user
+    /// closed the window while in-app (that suppression is
+    /// only for in-app browsing, not for backgrounding).
+    /// Settings toggle flipped mid-job: on -> open now;
+    /// off -> close the auto window (manual button remains).
+    func autoPiPToggleChanged(enabled: Bool) {
+        if enabled {
+            pipSuppressedGeneration = nil
+            reconcileAutoPiP(reason: "toggle-on")
+        } else if generating {
+            PregenPiPManager.shared.stop()
+            pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
+            AppLog.write("pregen", "pregen pip auto-close (toggle-off)")
+        }
+    }
+    func appDidBackground() {
+        // Realtime gate (build 40): backgrounded playback
+        // pauses unless manual video PiP keeps it playing,
+        // so a generation paused for realtime resumes here
+        // (liveGateActive re-checks video PiP while waiting).
+        appInBackground = true
+        guard generating else { return }
+        pipSuppressedGeneration = nil
+        reconcileAutoPiP(reason: "backgrounded")
+    }
+    func appDidBecomeActive() {
+        appInBackground = false
+        reconcileAutoPiP(reason: "scene-active")
+    }
+    /// Build 40: AVKit refuses NEW PiP once backgrounded
+    /// (-1001, log 2026-12-23 9/9), so keep-alive must start
+    /// while still foreground: job start already does, and
+    /// resigning active (home swipe / app switcher) is the
+    /// last foreground chance. Manual-close suppression is
+    /// lifted here for the same reason as backgrounding.
+    func appWillResignActive() {
+        guard generating else { return }
+        pipSuppressedGeneration = nil
+        reconcileAutoPiP(reason: "will-resign-active")
+    }
+    private func pipAutoFailed(_ reason: String) {
+        guard generating else { return }
+        pipSuppressedGeneration = generation
+        pipNotice = "任务小窗自动开启失败，生成继续进行；切到后台前请在任务页点小窗图标手动开启保活。"
+        AppLog.write("pregen", "pregen pip auto failed (\(reason)); generation continues, manual hint shown")
+    }
+    private func pipUserClosed() {
+        guard generating else { return }
+        pipSuppressedGeneration = generation
+        pipNotice = "小窗已关闭，生成继续进行；切到后台时会自动再开，或点小窗图标手动开启。"
+        AppLog.write("pregen", "pregen pip closed by user; auto-reopen suppressed for this job")
+    }
     func enterPiP(auto: Bool = false) {
-        guard generating,
-              UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true
-        else { return }
+        guard generating else { return }
+        if auto {
+            guard UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true else {
+                pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
+                return
+            }
+            guard pipSuppressedGeneration != generation else { return }
+        } else {
+            pipSuppressedGeneration = nil
+        }
         if PregenPiPManager.shared.isStartingOrActive
             && !PregenPiPManager.shared.recoverStuckStart() {
-            AppLog.write("pregen", "pregen pip enter ignored: already starting/active \(PregenPiPManager.shared.stateDescription)")
+            // Already up (e.g. next batch item): refresh the
+            // frame title/percent instead of restarting.
+            PregenPiPManager.shared.start(
+                percent: Int(progress * 100), title: title, in: nil)
+            pipNotice = ""
             return
         }
         beginBackgroundTask()
+        if UIApplication.shared.applicationState == .background {
+            // Starting PiP from the background is refused
+            // (-1001); do not burn attempts or suppress.
+            // Scene-active / will-resign-active reconciles.
+            pipNotice = "任务小窗未能开启（切后台时启动被系统拒绝），生成继续进行；回到 App 后会自动再开，或点小窗图标手动开启保活。"
+            AppLog.write("pregen", "pregen pip deferred: app backgrounded, start would be refused")
+            return
+        }
         if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+            pipNotice = "视频小窗占用中，任务小窗未开启；关闭视频小窗后会自动开启，或在任务页点小窗图标。"
             AppLog.write("pregen", "pregen pip skipped: manual video pip active (priority)")
             return
         }
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else {
+            // Restored batch at launch before the UI exists:
+            // starting with no window can never become
+            // possible. Retry briefly; scene-active also
+            // reconciles. Not a failure, no suppression.
+            AppLog.write("pregen", "pregen pip deferred: no key window yet")
+            pipWindowRetry?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.reconcileAutoPiP(reason: "window-retry")
+            }
+            pipWindowRetry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+            return
+        }
+        pipNotice = ""
         PregenPiPManager.shared.start(
-            percent: Int(progress * 100), title: title,
-            in: UIApplication.shared.connectedScenes
-                .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
-        AppLog.write("pregen", "pregen pip enter (background generation, playback untouched)")
+            percent: Int(progress * 100), title: title, in: window)
+        AppLog.write("pregen", "pregen pip enter auto=\(auto) (keep-alive, playback untouched)")
     }
 }
 
@@ -3591,6 +4076,14 @@ struct LivePlayerView: View {
     /// future-subtitle hold while VLC's clock catches up.
     @State private var seekBaselineAt: Date? = nil
     @State private var waitHint = ""
+    /// Build 40 (user asked): when generation pauses for
+    /// realtime subtitles, say so once in the subtitle bar
+    /// at playback start, briefly, above the subtitle box
+    /// so it never covers a line for long. Shown once per
+    /// pause episode; re-armed when generation resumes.
+    @State private var pregenPauseHint = false
+    @State private var pregenPauseHintShown = false
+    @State private var pregenPauseHintSeq = 0
     @State private var translationReadyLangs: Set<String> = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var manualOff = false
@@ -3692,7 +4185,6 @@ struct LivePlayerView: View {
     }
 
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
-    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
     /// Formats AVPlayer cannot open at all (no tracks, tap attach
     /// fails, clock never advances): VLC must play these alone,
     /// whatever engine the user picked, or they simply don't play
@@ -3783,6 +4275,18 @@ struct LivePlayerView: View {
                     }
                     .padding(.bottom, showControls ? 120 : 40)
                 }
+            }
+            if pregenPauseHint {
+                VStack {
+                    Spacer()
+                    Text("字幕生成已暂停，关闭实时字幕后自动恢复")
+                        .font(.footnote).foregroundColor(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(.bottom, showControls ? 196 : 116)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
             // Generation progress/options live folded inside
             // the 字幕 menu only (user 2026-12-22): no overlay
@@ -3945,7 +4449,21 @@ struct LivePlayerView: View {
                 }
             }
         }
-        .onAppear { start() }
+        .onAppear {
+            start()
+            // Generation already paused when playback opens
+            // (e.g. previous video's pause carried over):
+            // explain once, right at playback start.
+            maybeShowPregenPauseHint()
+        }
+        .onChange(of: pregenManager.pausedForLive) { _, paused in
+            if paused {
+                maybeShowPregenPauseHint()
+            } else {
+                // Episode over: next pause explains again.
+                pregenPauseHintShown = false
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             // Backgrounding pauses playback (user 2026-12-22)
             // unless the user manually entered video PiP.
@@ -4763,12 +5281,10 @@ struct LivePlayerView: View {
                                 .font(.caption).foregroundColor(.secondary)
                                 .lineLimit(1)
                             Spacer()
-                            if pregenPiPEnabled {
-                                Button { enterPregenPiP() } label: {
-                                    Image(systemName: "pip.enter")
-                                }
-                                .accessibilityLabel("字幕生成小窗")
+                            Button { enterPregenPiP() } label: {
+                                Image(systemName: "pip.enter")
                             }
+                            .accessibilityLabel("任务小窗")
                             Button("取消") { cancelPregen(fallbackToLive: true) }
                                 .font(.footnote.weight(.semibold))
                         }
@@ -5053,8 +5569,11 @@ struct LivePlayerView: View {
         return false
     }
     /// Start background pregeneration (build 17): playback is
-    /// NOT paused and realtime subtitles keep running; leaving
-    /// the player or watching another video does not cancel it.
+    /// NOT paused; leaving the player or watching another
+    /// video does not cancel it. Build 40: while realtime
+    /// subtitles run, generation itself pauses at chunk
+    /// boundaries (resource contention) and resumes when
+    /// realtime turns off / playback exits.
     /// When the track lands, completedRevision loads it here if
     /// this video is still open.
     private func startPregen(hold: Bool, force: Bool) {
@@ -5243,6 +5762,25 @@ struct LivePlayerView: View {
         if useVLC { vlcEngine.setUserPlaying(true) }
         else { player?.play(); if speed != 1 { player?.rate = speed } }
         isPlaying = true
+    }
+
+    /// One brief subtitle-bar explanation per pause episode
+    /// (build 40): only while realtime subtitles are the
+    /// reason generation is waiting, auto-hides after 3.5s
+    /// so it never sits over the subtitles.
+    private func maybeShowPregenPauseHint() {
+        guard pregenManager.pausedForLive, pregenManager.generating,
+              controller.enabled, !pregenPauseHintShown else { return }
+        pregenPauseHintShown = true
+        pregenPauseHintSeq += 1
+        let seq = pregenPauseHintSeq
+        withAnimation { pregenPauseHint = true }
+        AppLog.write("pregen", "pause hint shown in subtitle bar")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard seq == pregenPauseHintSeq else { return }
+            withAnimation { pregenPauseHint = false }
+        }
     }
 
     private func start() {

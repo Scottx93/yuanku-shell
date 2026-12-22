@@ -233,6 +233,26 @@ enum PregenSubtitleCache {
         guard let cues = load(key: entry.key), !cues.isEmpty else { return nil }
         return writeSRT(cues: cues, title: entry.meta?.title ?? "字幕")
     }
+    /// Batch export for 字幕管理 multi-select share (build 40):
+    /// one .srt per track, translated text with original
+    /// fallback (same as single export); duplicate titles get
+    /// a (2)/(3) suffix so files never overwrite each other.
+    static func exportSRTs(entries: [Entry]) -> [URL] {
+        var seen: [String: Int] = [:]
+        var urls: [URL] = []
+        for entry in entries {
+            guard let cues = load(key: entry.key), !cues.isEmpty
+            else { continue }
+            let base = entry.meta?.title ?? "字幕"
+            let n = (seen[base] ?? 0) + 1
+            seen[base] = n
+            let title = n > 1 ? "\(base) (\(n))" : base
+            if let url = writeSRT(cues: cues, title: title) {
+                urls.append(url)
+            }
+        }
+        return urls
+    }
     static func exportSRT(videoID: String, title: String) -> URL? {
         guard let entry = listLocal().first(where: { $0.meta?.videoID == videoID })
         else { return nil }
@@ -319,12 +339,92 @@ enum PregenTranscriber {
     /// file. A retry attempt re-emits its cues; the consumer
     /// dedupes by start+text. The full sorted list is still
     /// returned as before.
+    /// Build 40: downloaded source cache. Log 2026-12-23:
+    /// reader died -11847 (Operation Interrupted) after the
+    /// app was suspended mid-batch, the UUID temp download
+    /// was deleted by defer, and the retry re-downloaded the
+    /// whole 480MB file -- repeatedly. The download now lands
+    /// in a deterministic cache file keyed by source URL,
+    /// survives interruption/failure for the next retry or
+    /// redo, and is deleted only on success. Only the latest
+    /// source is kept (pruned on new download) so the cache
+    /// cannot grow unboundedly.
+    private static func sourceCacheURL(for url: URL) -> URL {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("yuanku-pregen-source", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(digest).\(ext)")
+    }
+    private static func cachedSource(for url: URL) -> URL? {
+        let file = sourceCacheURL(for: url)
+        let meta = file.appendingPathExtension("url")
+        guard (try? String(contentsOf: meta, encoding: .utf8)) == url.absoluteString,
+              let bytes = (try? FileManager.default.attributesOfItem(
+                  atPath: file.path)[.size] as? Int) ?? nil, bytes > 0
+        else { return nil }
+        AppLog.write("pregen", "reusing cached source download bytes=\(bytes) (no re-download)")
+        return file
+    }
+    private static func pruneSourceCache(keeping keep: URL) {
+        let dir = keep.deletingLastPathComponent()
+        for item in (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil)) ?? []
+        where item != keep && item != keep.appendingPathExtension("url") {
+            try? FileManager.default.removeItem(at: item)
+        }
+    }
+    private static func clearCachedSource(for url: URL) {
+        let file = sourceCacheURL(for: url)
+        try? FileManager.default.removeItem(at: file)
+        try? FileManager.default.removeItem(at: file.appendingPathExtension("url"))
+    }
+    /// Reader interruption (suspension: -11847 Operation
+    /// Interrupted, -11838 Operation Stopped) retries the
+    /// SAME local file up to 3 times with backoff instead of
+    /// failing the job. Suspension pauses the sleep itself,
+    /// so the retry effectively runs on resume; with PiP
+    /// keep-alive up it also retries in the background.
+    /// Re-emitted cues are deduped by the consumer.
+    private static func transcribeLocalWithRetry(
+        file: URL, attempt: Int, lang: String, model: WhisperModel,
+        isCancelled: @escaping () -> Bool,
+        progress: @escaping (Double) -> Void,
+        onCues: @escaping ([PregenCue]) -> Void,
+        waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
+        var lastError: Error?
+        for retry in 0...3 {
+            do {
+                return try await transcribeOnce(
+                    asset: AVURLAsset(url: file), attempt: attempt,
+                    lang: lang, model: model, isCancelled: isCancelled,
+                    progress: progress, onCues: onCues, waitIfPaused: waitIfPaused)
+            } catch {
+                if isCancelled() { throw PregenError.cancelled }
+                if let e = error as? PregenError,
+                   e == .cancelled || e == .noAudioTrack || e == .modelMissing { throw e }
+                let ns = error as NSError
+                lastError = error
+                let interrupted = ns.code == -11847 || ns.code == -11838
+                    || ns.code == NSURLErrorCancelled
+                guard interrupted, retry < 3 else { throw error }
+                let delay = [2.0, 5.0, 10.0][retry]
+                AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry same local file (\(retry + 1)/3) delaySec=\(delay)")
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+        throw lastError ?? PregenError.readerFailed("未知错误")
+    }
+
     static func transcribe(sourceURL: URL, makeAsset: @escaping () -> AVAsset,
                            lang: String, model: WhisperModel,
                            isCancelled: @escaping () -> Bool,
                            progress: @escaping (Double) -> Void,
                            phase: @escaping (String) -> Void = { _ in },
-                           onCues: @escaping ([PregenCue]) -> Void = { _ in }) async throws -> [PregenCue] {
+                           onCues: @escaping ([PregenCue]) -> Void = { _ in },
+                           waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
         let genT0 = Date()
         AppLog.write("pregen", "whisper generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu")")
         defer {
@@ -335,6 +435,12 @@ enum PregenTranscriber {
             AppLog.write("pregen", "whisper generate failed model missing model=\(model.rawValue)")
             throw PregenError.modelMissing
         }
+        // Realtime-subtitle pause (build 40): model load is
+        // Neural-Engine heavy, so it waits behind realtime
+        // subtitles like chunk inference does. Download /
+        // audio export below are IO and keep running, so the
+        // job is ready to recognise the moment realtime ends.
+        guard await waitIfPaused() else { throw PregenError.cancelled }
         phase(useKit ? "加载 WhisperKit 模型（首次自动下载）" : "加载 Whisper 模型（首次较慢）")
         if useKit {
             _ = try? await WhisperKitPregen.shared.pipeline(model: model)
@@ -359,6 +465,7 @@ enum PregenTranscriber {
                     .appendingPathComponent("yuanku-pregen-vlc-\(UUID().uuidString).wav")
                 defer { try? FileManager.default.removeItem(at: temp) }
                 do {
+                    guard await waitIfPaused() else { throw PregenError.cancelled }
                     phase("VLC 抽取音频到本机")
                     try await vlcExtractAudio(from: sourceURL, to: temp,
                                               isCancelled: isCancelled,
@@ -368,7 +475,7 @@ enum PregenTranscriber {
                         asset: AVURLAsset(url: temp), attempt: 0,
                         lang: lang, model: model, isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                        onCues: onCues)
+                        onCues: onCues, waitIfPaused: waitIfPaused)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .modelMissing { throw e }
@@ -381,11 +488,28 @@ enum PregenTranscriber {
                     throw PregenError.readerFailed("VLC 抽取音频失败（\(ns.code)），此格式系统无法直接读取")
                 }
             }
+            // Cached download from an interrupted earlier run:
+            // read it directly, no export, no re-download.
+            if let cached = cachedSource(for: sourceURL) {
+                phase("Whisper 识别中")
+                let cues = try await transcribeLocalWithRetry(
+                    file: cached, attempt: 2, lang: lang, model: model,
+                    isCancelled: isCancelled,
+                    progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
+                    onCues: onCues, waitIfPaused: waitIfPaused)
+                clearCachedSource(for: sourceURL)
+                return cues
+            }
             var lastError: Error?
             for attempt in 1...2 {
-                let temp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("yuanku-pregen-\(UUID().uuidString).\(attempt == 1 ? "m4a" : (sourceURL.pathExtension.isEmpty ? "mp4" : sourceURL.pathExtension))")
-                defer { try? FileManager.default.removeItem(at: temp) }
+                // Attempt 2 downloads into the deterministic
+                // source cache (kept on failure for redo);
+                // attempt 1 export stays a throwaway temp.
+                let temp = attempt == 1
+                    ? FileManager.default.temporaryDirectory
+                        .appendingPathComponent("yuanku-pregen-\(UUID().uuidString).m4a")
+                    : sourceCacheURL(for: sourceURL)
+                defer { if attempt == 1 { try? FileManager.default.removeItem(at: temp) } }
                 do {
                     if attempt == 1 {
                         phase("抽取音频到本机")
@@ -394,22 +518,36 @@ enum PregenTranscriber {
                                               progress: { progress(0.25 * $0) })
                     } else {
                         phase("下载视频到本机")
+                        pruneSourceCache(keeping: temp)
+                        try? FileManager.default.removeItem(at: temp)
                         try await downloadFile(from: sourceURL, to: temp,
                                                isCancelled: isCancelled,
                                                progress: { progress(0.25 * $0) })
+                        try? sourceURL.absoluteString.write(
+                            to: temp.appendingPathExtension("url"),
+                            atomically: true, encoding: .utf8)
                     }
                     phase("Whisper 识别中")
-                    return try await transcribeOnce(
-                        asset: AVURLAsset(url: temp), attempt: attempt,
-                        lang: lang, model: model, isCancelled: isCancelled,
+                    let cues = try await transcribeLocalWithRetry(
+                        file: temp, attempt: attempt, lang: lang, model: model,
+                        isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                        onCues: onCues)
+                        onCues: onCues, waitIfPaused: waitIfPaused)
+                    if attempt == 2 { clearCachedSource(for: sourceURL) }
+                    return cues
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .noAudioTrack || e == .modelMissing { throw e }
                     let ns = error as NSError
                     AppLog.write("pregen", "attempt=\(attempt) (\(attempt == 1 ? "export" : "download")) failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
                     lastError = error
+                    if attempt == 2 {
+                        let bytes = (try? FileManager.default.attributesOfItem(
+                            atPath: temp.path)[.size] as? Int) ?? 0
+                        if bytes > 0 {
+                            AppLog.write("pregen", "keeping cached source download bytes=\(bytes) for retry/redo (no re-download)")
+                        }
+                    }
                     if attempt == 1 {
                         AppLog.write("pregen", "retrying with full download to local file")
                         phase("抽取失败，改下载到本机")
@@ -421,12 +559,12 @@ enum PregenTranscriber {
         }
         // SMB / local file: direct reader, one fresh-asset retry.
         var lastError: Error?
-        for attempt in 1...2 {
+        for attempt in 1...3 {
             do {
                 return try await transcribeOnce(asset: makeAsset(), attempt: attempt,
                                                 lang: lang, model: model,
                                                 isCancelled: isCancelled, progress: progress,
-                                                onCues: onCues)
+                                                onCues: onCues, waitIfPaused: waitIfPaused)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
                 if let e = error as? PregenError { throw e }
@@ -434,10 +572,11 @@ enum PregenTranscriber {
                 AppLog.write("pregen", "attempt=\(attempt) failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
                 lastError = error
                 let retryable = ns.code == AVError.Code.operationCancelled.rawValue
+                    || ns.code == -11847 || ns.code == -11838
                     || ns.code == NSURLErrorCancelled || error is CancellationError
-                guard retryable, attempt == 1 else { throw error }
-                AppLog.write("pregen", "retrying with fresh asset")
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard retryable, attempt < 3 else { throw error }
+                AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry fresh asset (\(attempt)/2)")
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
             }
         }
         throw lastError ?? PregenError.readerFailed("未知错误")
@@ -629,7 +768,8 @@ enum PregenTranscriber {
                                        model: WhisperModel,
                                        isCancelled: @escaping () -> Bool,
                                        progress: @escaping (Double) -> Void,
-                                       onCues: @escaping ([PregenCue]) -> Void = { _ in }) async throws -> [PregenCue] {
+                                       onCues: @escaping ([PregenCue]) -> Void = { _ in },
+                                       waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
         AppLog.write("pregen", "reader attempt=\(attempt) loading tracks")
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw PregenError.noAudioTrack }
@@ -667,6 +807,16 @@ enum PregenTranscriber {
             guard chunk.count > 1600 else { chunk = []; return }
             if isCancelled() {
                 AppLog.write("pregen", "whisper chunk cancelled index=\(chunkIndex) cues=\(cues.count)")
+                throw PregenError.cancelled
+            }
+            // Chunk-boundary pause (build 40): realtime
+            // subtitles own the Neural Engine; this chunk
+            // waits intact (samples already read, reader
+            // idle) and infers when realtime ends. The
+            // chunk in flight when realtime started always
+            // finishes -- pause never interrupts inference.
+            guard await waitIfPaused() else {
+                reader.cancelReading()
                 throw PregenError.cancelled
             }
             let samples = chunk

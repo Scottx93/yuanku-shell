@@ -11,6 +11,7 @@ enum ShellTab: Hashable {
     case library
     case smb
     case localFolder(UUID)
+    case tasks
     case settings
     case add
 }
@@ -170,6 +171,10 @@ struct ContentView: View {
                     LocalFolderTabView(folder: folder) { url, list in playlist = list; playerURL = url }
                 }
             }
+            Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
+                GenerationTasksView()
+            }
+            .badge(pregenManager.taskBadgeText.map { Text($0) })
             Tab("设置", systemImage: "gearshape.fill", value: ShellTab.settings) {
             SettingsTabView(serverURL: $serverURL, bridge: bridge) {
                 AppLog.write("server", "reload from settings url=\(serverURL)")
@@ -217,23 +222,23 @@ struct ContentView: View {
         }
         .preferredColorScheme(preferredScheme)
         .onChange(of: scenePhase) { _, phase in
-            // Leaving the app mid-generation: by default float
-            // the generation PiP so iOS does not suspend the
-            // job (changeable in 设置 › 生成字幕). Auto float
-            // never steals a manually started video PiP.
-            if phase == .background && pregenManager.generating {
-                pregenManager.enterPiP(auto: true)
-            }
-        }
-        // Browsing progress capsule above the tab bar (build
-        // 27, restored): generation progress / retained failed
-        // task while browsing; the player cover hides it, so it
-        // never overlays playback.
-        .overlay(alignment: .bottom) {
-            if pregenManager.generating || pregenManager.retainedFailed || pregenManager.batchActive {
-                PregenCapsuleView()
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 86)
+            // Build 40: an active task keeps the generation
+            // PiP up by default (keep-alive); backgrounding
+            // retries even after an in-app manual close, and
+            // becoming active reconciles launch-restored jobs.
+            // Auto float never steals a manual video PiP.
+            if phase == .inactive {
+                // Last foreground chance to float keep-alive
+                // PiP; starting it after backgrounding is
+                // refused by AVKit (-1001).
+                pregenManager.appWillResignActive()
+            } else if phase == .background {
+                pregenManager.appDidBackground()
+            } else if phase == .active {
+                // Launch-restored batch / returning to the app:
+                // ensure keep-alive PiP matches task activity;
+                // also re-arms the realtime-subtitle pause gate.
+                pregenManager.appDidBecomeActive()
             }
         }
         #if canImport(Translation)
@@ -247,117 +252,198 @@ struct ContentView: View {
 }
 
 
-/// Browsing capsule: generation progress, or a retained
-/// failed task with 继续 / 重新生成 / 取消 (build 27).
-/// The progress card can shrink to a small capsule showing
-/// only the percent + PiP / expand entries (build 37, user
-/// asked); tapping the capsule expands it back. The shrunk
-/// state is remembered for this generation only.
-struct PregenCapsuleView: View {
+/// Generation tasks page (build 40, user approved mockup):
+/// the task list lives in its own bottom-nav tab with a
+/// progress badge (e.g. 4/13); the floating progress
+/// capsule/card is gone, so browsing is never covered.
+/// PiP entry stays here; Settings no longer shows tasks.
+struct GenerationTasksView: View {
     @ObservedObject private var pregenManager = PregenManager.shared
-    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
+
     var body: some View {
-        if pregenManager.generating && pregenManager.capsuleMinimized {
-            minimizedCapsule
-        } else {
-            fullCard
-        }
-    }
-
-    /// Shrunk: percent + PiP / expand, tucked to the trailing
-    /// side so it covers as little content as possible.
-    private var minimizedCapsule: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "captions.bubble.fill")
-                .foregroundColor(.accentColor)
-            if pregenManager.batchActive {
-                Text("\(pregenManager.batchPosition)/\(pregenManager.batchTotal)")
-                    .font(.footnote.weight(.semibold))
-                    .monospacedDigit()
-            }
-            Text("\(Int(pregenManager.progress * 100))%")
-                .font(.footnote.weight(.semibold))
-                .monospacedDigit()
-            if pregenPiPEnabled {
-                Button { pregenManager.enterPiP() } label: {
-                    Image(systemName: "pip.enter")
-                }
-                .accessibilityLabel("字幕生成小窗")
-            }
-            Image(systemName: "chevron.up")
-                .font(.footnote.weight(.semibold))
-                .foregroundColor(.secondary)
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-        .contentShape(Capsule())
-        .onTapGesture {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                pregenManager.capsuleMinimized = false
-            }
-        }
-        .accessibilityLabel("展开生成进度")
-        .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    private var fullCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: pregenManager.retainedFailed
-                      ? "exclamationmark.triangle.fill" : "captions.bubble.fill")
-                    .foregroundColor(pregenManager.retainedFailed ? .orange : .accentColor)
-                Text(pregenManager.retainedFailed ? "字幕生成未完成" : (pregenManager.batchActive ? pregenManager.batchLabel : "生成字幕中"))
-                    .font(.footnote.weight(.semibold))
-                Text("\(Int(pregenManager.progress * 100))%")
-                    .font(.caption).foregroundColor(.secondary)
-                Spacer()
-                if pregenManager.generating && pregenPiPEnabled {
-                    Button { pregenManager.enterPiP() } label: {
-                        Image(systemName: "pip.enter")
-                    }
-                    .accessibilityLabel("字幕生成小窗")
-                }
+        NavigationStack {
+            List {
                 if pregenManager.generating {
-                    Button {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                            pregenManager.capsuleMinimized = true
+                    Section("正在生成") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .foregroundColor(.accentColor)
+                                Text(pregenManager.batchActive
+                                     ? pregenManager.batchLabel : "生成字幕中")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("\(Int(pregenManager.progress * 100))%")
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .monospacedDigit()
+                                Spacer()
+                                Button { pregenManager.enterPiP() } label: {
+                                    Image(systemName: "pip.enter")
+                                }
+                                .accessibilityLabel("任务小窗")
+                            }
+                            Text(pregenManager.title)
+                                .font(.caption).lineLimit(2)
+                            ProgressView(value: pregenManager.progress)
+                            if pregenManager.pausedForLive {
+                                // Build 40: realtime subtitles
+                                // hold the Neural Engine /
+                                // translation service, so
+                                // generation waits at the next
+                                // chunk boundary; progress and
+                                // the keep-alive PiP stay.
+                                Label("已暂停：实时字幕使用中，关闭实时字幕后自动恢复",
+                                      systemImage: "pause.circle.fill")
+                                    .font(.caption).foregroundColor(.orange)
+                            }
+                            if !pregenManager.pipNotice.isEmpty {
+                                Text(pregenManager.pipNotice)
+                                    .font(.caption).foregroundColor(.orange)
+                            }
+                            HStack {
+                                Text(pregenManager.phase.isEmpty
+                                     ? "生成中…" : pregenManager.phase)
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button(pregenManager.batchActive
+                                       ? "取消整批" : "取消") {
+                                    pregenManager.cancel()
+                                }
+                                .font(.footnote.weight(.semibold))
+                            }
                         }
-                    } label: {
-                        Image(systemName: "chevron.down")
+                        .padding(.vertical, 4)
                     }
-                    .accessibilityLabel("缩小生成进度")
+                }
+                if pregenManager.retainedFailed {
+                    Section("未完成") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("字幕生成未完成（任务已保留）",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.orange)
+                            Text(pregenManager.title)
+                                .font(.caption).lineLimit(2)
+                            if !pregenManager.errorText.isEmpty {
+                                Text(pregenManager.errorText)
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .lineLimit(3)
+                            }
+                            HStack(spacing: 16) {
+                                Button("继续生成") {
+                                    pregenManager.continueRetained()
+                                }
+                                .font(.footnote.weight(.semibold))
+                                Button("重新生成") {
+                                    pregenManager.regenerateRetained()
+                                }
+                                .font(.footnote.weight(.semibold))
+                                Spacer()
+                                Button("取消任务") {
+                                    pregenManager.dismissRetained()
+                                }
+                                .font(.footnote).foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                if !pregenManager.batchQueue.isEmpty {
+                    Section("排队中") {
+                        ForEach(Array(pregenManager.batchQueue.enumerated()),
+                                id: \.offset) { idx, item in
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock")
+                                    .foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title).font(.caption).lineLimit(2)
+                                    Text("排队中 · 第 \(idx + 1) 个")
+                                        .font(.caption2).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button("取消") {
+                                    pregenManager.cancelQueued(at: idx)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.red)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    if pregenManager.recentTasks.isEmpty
+                        && !pregenManager.generating
+                        && !pregenManager.batchActive
+                        && pregenManager.batchQueue.isEmpty
+                        && !pregenManager.retainedFailed {
+                        Text("暂无生成任务。在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    ForEach(pregenManager.recentTasks) { rec in
+                        HStack(spacing: 10) {
+                            Image(systemName: rec.status == "已完成"
+                                  ? "checkmark.circle.fill"
+                                  : "exclamationmark.circle")
+                                .foregroundColor(rec.status == "已完成"
+                                                 ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rec.title).font(.caption).lineLimit(2)
+                                Text("\(rec.status) · \(rec.model)")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if rec.status == "失败" {
+                                Button("重做") { pregenManager.redoFailed(rec) }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.orange)
+                            }
+                            if rec.status == "已完成", let vid = rec.videoID,
+                               let srt = PregenSubtitleCache.exportSRT(
+                                   videoID: vid, title: rec.title) {
+                                ShareLink(item: srt) {
+                                    Image(systemName: "square.and.arrow.up")
+                                }
+                                .accessibilityLabel("分享字幕 SRT")
+                            }
+                        }
+                    }
+                    if !pregenManager.taskListMessage.isEmpty {
+                        Text(pregenManager.taskListMessage)
+                            .font(.caption).foregroundColor(.orange)
+                    }
+                } header: {
+                    HStack {
+                        Text("生成记录")
+                        Spacer()
+                        // Clear completed records (build 40):
+                        // trash icon only when there is
+                        // something to clear; failed rows
+                        // (redo) are never removed.
+                        if pregenManager.completedTaskCount > 0 {
+                            Button {
+                                confirmClearCompletedTasks = true
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .accessibilityLabel("清除已完成任务记录")
+                        }
+                    }
                 }
             }
-            Text(pregenManager.title).font(.caption).lineLimit(1)
-            if pregenManager.retainedFailed {
-                if !pregenManager.errorText.isEmpty {
-                    Text(pregenManager.errorText)
-                        .font(.caption).foregroundColor(.secondary).lineLimit(2)
+            .navigationTitle("任务")
+            .confirmationDialog(
+                "清除已完成任务记录？",
+                isPresented: $confirmClearCompletedTasks,
+                titleVisibility: .visible) {
+                Button("清除 \(pregenManager.completedTaskCount) 条已完成记录",
+                       role: .destructive) {
+                    pregenManager.clearCompletedTasks()
                 }
-                HStack(spacing: 16) {
-                    Button("继续生成") { pregenManager.continueRetained() }
-                        .font(.footnote.weight(.semibold))
-                    Button("重新生成") { pregenManager.regenerateRetained() }
-                        .font(.footnote.weight(.semibold))
-                    Spacer()
-                    Button("取消任务") { pregenManager.dismissRetained() }
-                        .font(.footnote).foregroundColor(.secondary)
-                }
-            } else {
-                ProgressView(value: pregenManager.progress)
-                HStack {
-                    Text(pregenManager.phase.isEmpty ? "生成中…" : pregenManager.phase)
-                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                    Spacer()
-                    Button(pregenManager.batchActive ? "取消整批" : "取消") { pregenManager.cancel() }
-                        .font(.footnote.weight(.semibold))
-                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只清除已完成记录；失败记录保留，可继续点重做。已生成的字幕文件不受影响。")
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
     }
 }
 
@@ -434,6 +520,7 @@ struct SettingsTabView: View {
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
+    @State private var confirmClearCompletedTasks = false
     @State private var showAppLog = false
     @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
@@ -507,121 +594,12 @@ struct SettingsTabView: View {
                         Label("AI 字幕翻译", systemImage: "sparkles").font(.headline)
                         Text("播放时在本机识别原声并翻译为简体或繁体中文字幕。")
                             .font(.footnote).foregroundColor(.secondary)
-                        if pregenManager.generating {
-                            // Generation progress lives here only
-                            // (user 2026-12-22), never over playback.
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(pregenManager.batchActive ? pregenManager.batchLabel + " · " + (pregenManager.phase.isEmpty ? "生成中…" : pregenManager.phase) : (pregenManager.phase.isEmpty ? "生成字幕中…" : pregenManager.phase))
-                                    .font(.footnote.weight(.semibold))
-                                ProgressView(value: pregenManager.progress)
-                                HStack {
-                                    Text("\(Int(pregenManager.progress * 100))%")
-                                        .font(.caption).foregroundColor(.secondary)
-                                    Text(pregenManager.title)
-                                        .font(.caption).foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if pregenPiPEnabled {
-                                        Button { pregenManager.enterPiP() } label: {
-                                            Image(systemName: "pip.enter")
-                                        }
-                                        .accessibilityLabel("字幕生成小窗")
-                                    }
-                                    Button(pregenManager.batchActive ? "取消整批" : "取消") { pregenManager.cancel() }
-                                        .font(.footnote.weight(.semibold))
-                                }
-                            }
-                        }
-                        if pregenManager.retainedFailed {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("字幕生成未完成（任务已保留）")
-                                    .font(.footnote.weight(.semibold))
-                                Text(pregenManager.title)
-                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                if !pregenManager.errorText.isEmpty {
-                                    Text(pregenManager.errorText)
-                                        .font(.caption).foregroundColor(.secondary).lineLimit(2)
-                                }
-                                HStack(spacing: 16) {
-                                    Button("继续生成") { pregenManager.continueRetained() }
-                                        .font(.footnote.weight(.semibold))
-                                    Button("重新生成") { pregenManager.regenerateRetained() }
-                                        .font(.footnote.weight(.semibold))
-                                    Spacer()
-                                    Button("取消任务") { pregenManager.dismissRetained() }
-                                        .font(.footnote).foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        // Generation task list (build 38):
-                        // current + queued (cancellable) +
-                        // recent finished/failed. Always
-                        // shown (build 39): hiding it when
-                        // idle made the entry undiscoverable.
-                        Divider()
-                        Text("生成任务").font(.subheadline.weight(.semibold))
-                        if !pregenManager.generating && !pregenManager.batchActive
-                            && pregenManager.batchQueue.isEmpty
-                            && pregenManager.recentTasks.isEmpty {
-                            Text("暂无生成任务。在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
-                                .font(.caption).foregroundColor(.secondary)
-                        }
-                            if pregenManager.generating {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "gearshape.2")
-                                        .foregroundColor(.accentColor)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pregenManager.title)
-                                            .font(.caption).lineLimit(1)
-                                        Text("生成中 · \(pregenManager.currentModelName) · \(Int(pregenManager.progress * 100))%")
-                                            .font(.caption2).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                            }
-                            ForEach(Array(pregenManager.batchQueue.enumerated()), id: \.offset) { idx, item in
-                                HStack(spacing: 8) {
-                                    Image(systemName: "clock")
-                                        .foregroundColor(.secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.caption).lineLimit(1)
-                                        Text("排队中 · 第 \(idx + 1) 个")
-                                            .font(.caption2).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("取消") { pregenManager.cancelQueued(at: idx) }
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(.red)
-                                }
-                            }
-                            ForEach(pregenManager.recentTasks.prefix(8)) { rec in
-                                HStack(spacing: 8) {
-                                    Image(systemName: rec.status == "已完成"
-                                          ? "checkmark.circle.fill" : "exclamationmark.circle")
-                                        .foregroundColor(rec.status == "已完成" ? .green : .orange)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(rec.title)
-                                            .font(.caption).lineLimit(1)
-                                        Text("\(rec.status) · \(rec.model)")
-                                            .font(.caption2).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    if rec.status == "已完成", let vid = rec.videoID,
-                                       let srt = PregenSubtitleCache.exportSRT(videoID: vid, title: rec.title) {
-                                        ShareLink(item: srt) {
-                                            Image(systemName: "square.and.arrow.up")
-                                        }
-                                        .accessibilityLabel("分享字幕 SRT")
-                                    }
-                                }
-                            }
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
                             HStack(spacing: 12) {
-                                Text("预生成字幕").foregroundColor(.primary)
+                                Text("字幕管理").foregroundColor(.primary)
                                 Spacer()
                                 Text("管理")
                                     .font(.footnote).foregroundColor(.secondary)
@@ -635,7 +613,7 @@ struct SettingsTabView: View {
                             .font(.footnote).foregroundColor(.secondary)
                         Button { showAISubtitles = true } label: {
                             HStack(spacing: 12) {
-                                Text("管理端侧翻译选项").foregroundColor(.primary)
+                                Text("端侧翻译模型").foregroundColor(.primary)
                                 Spacer()
                                 Image(systemName: "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
@@ -650,8 +628,11 @@ struct SettingsTabView: View {
 
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
-                        Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
-                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：默认生成时切到后台自动浮出（上方开关可改），也可手动点小窗图标；显示标题和生成百分比，不会抢占手动开启的视频小窗。生成进度在浏览页胶囊、设置和播放页字幕菜单里都能看，浏览页进度卡可点缩小成小胶囊、点胶囊展开；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
+                        Toggle("任务小窗", isOn: $pregenPiPEnabled)
+                        .onChange(of: pregenPiPEnabled) { _, on in
+                            PregenManager.shared.autoPiPToggleChanged(enabled: on)
+                        }
+                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。任务小窗：默认只要任务栏有活动任务就自动开启保活（上方开关可关），任务全部结束/取消后自动关闭；如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。手动关闭小窗后切到后台会自动再开。显示标题和生成百分比，不会抢占手动开启的视频小窗（视频小窗关闭后任务小窗自动接上）；任务小窗开启失败不影响生成，任务页会提示手动开启。生成进度在底部导航「任务」页看（导航角标显示如 4/13），播放页字幕菜单里也能看；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
@@ -754,10 +735,6 @@ struct SettingsTabView: View {
                     }
 
                     card {
-                        Label("本机来源", systemImage: "externaldrive").font(.headline)
-                    }
-
-                    card {
                         Button { showAppLog = true } label: {
                             HStack(spacing: 12) {
                                 Label("App 日志", systemImage: "doc.text.magnifyingglass").font(.headline)
@@ -769,20 +746,6 @@ struct SettingsTabView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        Text("字幕管线诊断日志（不含字幕内容），可复制或分享给 Edison 排查。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-
-                    card {
-                        Button { showLicenses = true } label: {
-                            HStack(spacing: 12) {
-                                Label("开源许可", systemImage: "doc.text").font(.headline)
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
                     }
 
                     categoryHeader("媒体服务器", "点源库查看源库媒体服务器的设置，与网页设置同步。")
@@ -848,7 +811,7 @@ struct SettingsTabView: View {
                     }
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
-                    // 来源文件夹与重新扫描在服务端；SMB 等本机来源在客户端大类。
+                    // 来源文件夹与重新扫描在服务端。
                     card {
                         Label("媒体来源", systemImage: "folder").font(.headline)
                         if meRole != "user" {
@@ -928,10 +891,15 @@ struct SettingsTabView: View {
 
                     }
 
-                    Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 4)
+                    HStack(spacing: 6) {
+                        Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        Text("·")
+                        Button("开源许可") { showLicenses = true }
+                            .buttonStyle(.plain)
+                    }
+                    .font(.footnote).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)

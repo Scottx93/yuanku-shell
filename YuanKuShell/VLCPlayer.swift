@@ -308,7 +308,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 self.isPiPActive = started
                 self.pipStartConfirmed = started
                 if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
-                if !started { self.pipDrawable.attachPendingVideoView() }
+                if !started {
+                    self.pipDrawable.attachPendingVideoView()
+                    // Slot released: generation keep-alive PiP
+                    // (build 40) takes over if a task is active.
+                    PregenManager.shared.reconcileAutoPiP(reason: "vlc-pip-stopped")
+                }
                 AppLog.write("player", "vlc pip \(started ? "will start" : "did stop")")
                 self.pipController?.invalidatePlaybackState()
             }
@@ -356,6 +361,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     AppLog.write("player", "vlc pip start timeout: no state change in 4s, resetting isPiPActive")
                     self.isPiPActive = false
                     self.pipDrawable.attachPendingVideoView()
+                    PregenManager.shared.reconcileAutoPiP(reason: "vlc-pip-timeout")
                 }
             }
             self.pipStartWatchdog = work
