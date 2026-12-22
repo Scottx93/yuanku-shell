@@ -2424,8 +2424,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 layer?.frame = host.bounds
                 win.addSubview(host)
             }
-            pendingStart = autoStart; startRequested = false; startAttempts = 0
-        prepared = !autoStart
+            pendingStart = true; startRequested = false; startAttempts = 0
             enqueueFrame()
             AppLog.write("pregen", "pregen pip start from prepared controller percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
             tryStart()
@@ -3888,15 +3887,6 @@ final class PregenManager: ObservableObject {
                             self?.ingestCues(newCues, gen: gen)
                         }
                     },
-                    onRecognized: { throughSec in
-                        Task { @MainActor [weak self] in
-                            guard let self, gen == self.generation else { return }
-                            if throughSec > self.checkpointThroughSec {
-                                self.checkpointThroughSec = throughSec
-                                self.saveCheckpoint(gen: gen)
-                            }
-                        }
-                    },
                     waitIfPaused: { [weak self] in
                         guard let self else { return false }
                         return await self.waitWhilePausedForLive(gen: gen)
@@ -3908,7 +3898,16 @@ final class PregenManager: ObservableObject {
                     // waitIfPaused gate above also covers the
                     // transcriber's own IO pause points.
                     serverRel: item.rel,
-                    resumeFromSec: resumeFromSec)
+                    resumeFromSec: resumeFromSec,
+                    onRecognized: { throughSec in
+                        Task { @MainActor [weak self] in
+                            guard let self, gen == self.generation else { return }
+                            if throughSec > self.checkpointThroughSec {
+                                self.checkpointThroughSec = throughSec
+                                self.saveCheckpoint(gen: gen)
+                            }
+                        }
+                    })
                 guard gen == generation, !Task.isCancelled else { return }
                 transcribeEndedAt = Date()
                 transcriptionDone = true
