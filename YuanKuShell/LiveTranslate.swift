@@ -2438,6 +2438,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     }
     func start(percent: Int, title: String = "", in window: UIWindow?, auto: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        // Build 48 manual priority: a manual tap claims
+        // the window and cancels any pending automatic
+        // failure retry, so the retry cannot restart /
+        // re-mark the window as auto afterwards.
+        if !auto { failRetryWork?.cancel(); failRetryWork = nil; failRetries = 0 }
         startIsAuto = auto
         self.percent = percent
         if !title.isEmpty { self.title = title }
@@ -3007,6 +3012,12 @@ final class PregenManager: ObservableObject {
     /// next backgrounding (appWillResignActive clears it)
     /// retries.
     private var pipSuppressedGeneration: Int?
+    /// Build 48 manual priority: job the user manually
+    /// closed the task PiP for. Unlike a failure
+    /// suppression, resign-active must NOT lift this --
+    /// auto-open never fights an explicit manual close
+    /// for the same job; only a manual tap reopens it.
+    private var pipManualClosedGeneration: Int?
     private var pipWindowRetry: DispatchWorkItem?
     /// Build 45: resign-active starts the keep-alive
     /// PiP IMMEDIATELY (build 43's 1.2s leave
@@ -4617,6 +4628,8 @@ final class PregenManager: ObservableObject {
     /// reopens it. Video PiP stays manual-only.
     func appWillResignActive() {
         guard generating else { return }
+        // Build 48: lift failure suppression only; a
+        // manual close stays honoured (manual priority).
         pipSuppressedGeneration = nil
         pipLeaveConfirmed = true
         beginBackgroundTask()
@@ -4633,8 +4646,9 @@ final class PregenManager: ObservableObject {
         guard generating else { return }
         pipOpenedAutomatically = false
         pipSuppressedGeneration = generation
-        pipNotice = "小窗已关闭，生成继续进行；切到后台时会自动再开，或点小窗图标手动开启。"
-        AppLog.write("pregen", "pregen pip closed by user; auto-reopen suppressed for this job")
+        pipManualClosedGeneration = generation
+        pipNotice = "小窗已关闭，生成继续进行；手动关闭后不会自动再开，点小窗图标可手动开启。"
+        AppLog.write("pregen", "pregen pip closed by user; manual priority, auto-reopen suppressed for this job")
     }
     func enterPiP(auto: Bool = false) {
         guard generating else { return }
@@ -4643,9 +4657,14 @@ final class PregenManager: ObservableObject {
                 pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
                 return
             }
-            guard pipSuppressedGeneration != generation else { return }
+            guard pipSuppressedGeneration != generation,
+                  pipManualClosedGeneration != generation else {
+                AppLog.write("pregen", "pregen pip auto-open skipped: manual close honoured for this job")
+                return
+            }
         } else {
             pipSuppressedGeneration = nil
+            pipManualClosedGeneration = nil
             // Build 43: a manual tap claims the window
             // (even if it is already floating from an
             // auto-open): foreground return must not

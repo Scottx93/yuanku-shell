@@ -363,6 +363,10 @@ struct LocalFoldersMergedView: View {
 /// progress badge (e.g. 4/13); the floating progress
 /// capsule/card is gone, so browsing is never covered.
 /// PiP entry stays here; Settings no longer shows tasks.
+/// Build 48: every button inside this List is
+/// .borderless -- with the default style a List row
+/// holding several buttons fires neighbouring actions
+/// too (tapping 重新生成 also popped 取消任务).
 struct GenerationTasksView: View {
     var onBrowseLibrary: () -> Void = {}
     @ObservedObject private var pregenManager = PregenManager.shared
@@ -451,6 +455,7 @@ struct GenerationTasksView: View {
                                     Image(systemName: "pip.enter")
                                         .higIconTapTarget()
                                 }
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("任务小窗")
                             }
                             Text(pregenManager.title)
@@ -488,6 +493,7 @@ struct GenerationTasksView: View {
                                 }
                                 .font(.footnote.weight(.semibold))
                                 .higTextTapTarget()
+                                .buttonStyle(.borderless)
                             }
                         }
                         .padding(.vertical, 4)
@@ -517,17 +523,20 @@ struct GenerationTasksView: View {
                                 }
                                 .font(.footnote.weight(.semibold))
                                 .higTextTapTarget()
+                                .buttonStyle(.borderless)
                                 Button("重新生成") {
                                     pregenManager.regenerateRetained()
                                 }
                                 .font(.footnote.weight(.semibold))
                                 .higTextTapTarget()
+                                .buttonStyle(.borderless)
                                 Spacer()
                                 Button("取消任务", role: .destructive) {
                                     confirmDismissRetained = true
                                 }
                                 .font(.footnote)
                                 .higTextTapTarget()
+                                .buttonStyle(.borderless)
                             }
                         }
                         .padding(.vertical, 4)
@@ -552,6 +561,7 @@ struct GenerationTasksView: View {
                                 }
                                 .font(.footnote.weight(.semibold))
                                 .higTextTapTarget()
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("取消排队任务，\(item.title)")
                             }
                         }
@@ -579,6 +589,7 @@ struct GenerationTasksView: View {
                                     .font(.footnote.weight(.semibold))
                                     .foregroundColor(.accentColor)
                                     .higTextTapTarget()
+                                .buttonStyle(.borderless)
                                     .accessibilityLabel("重做，\(rec.title)")
                             }
                             if rec.status == "已完成", let vid = rec.videoID,
@@ -588,6 +599,7 @@ struct GenerationTasksView: View {
                                     Image(systemName: "square.and.arrow.up")
                                         .higIconTapTarget()
                                 }
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("分享字幕 SRT，\(rec.title)")
                             }
                         }
@@ -624,6 +636,7 @@ struct GenerationTasksView: View {
                             }
                             .font(.footnote.weight(.semibold))
                             .higTextTapTarget()
+                                .buttonStyle(.borderless)
                             .accessibilityLabel("清除失败任务记录，共 \(failedTaskCount) 条")
                         }
                         if pregenManager.completedTaskCount > 0 {
