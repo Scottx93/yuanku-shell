@@ -1760,8 +1760,15 @@ final class TapBox {
     /// kept: PCM arriving after a recognizer restart is still at
     /// its cumulative content position, not at the picture clock.
     func clearPending() {
+        // Keep the pacing queue (build 39, log 2026-12-23):
+        // it holds already-decoded future audio of the current
+        // position that FFmpeg will never resend. Dropping it
+        // on language switch / auto-recover starved the new
+        // analyzer for ~8-10s (queue head sat ahead of
+        // clock+lead), startup-no-result then recovered into
+        // the same starvation. Position/video changes still
+        // clear it via resetPacing (load/seek/stop).
         pacingLock.lock()
-        pacingQueue = []
         sawBuffer = false
         pacingTimer?.cancel(); pacingTimer = nil
         pacingLock.unlock()
@@ -1813,6 +1820,19 @@ final class TapBox {
             let stamp = i < stamps.count ? stamps[i] : -1
             handler(buffer, stamp)
             tee?(buffer, stamp)
+        }
+        // Restart pacing release for audio held across a
+        // recognizer restart (build 39): without this, kept
+        // queue only moves on the next PCM emit.
+        pacingLock.lock()
+        let releasable = collectReleasableLocked()
+        ensurePacingTimerLocked()
+        pacingLock.unlock()
+        // Inline delivery: setOnBuffer already holds
+        // deliveryLock, deliver() would deadlock on it.
+        for item in releasable {
+            handler(item.buffer, item.start)
+            tee?(item.buffer, item.start)
         }
     }
     /// Swap the main consumer without replay (build 34 probe
@@ -1892,8 +1912,11 @@ final class TapBox {
     /// up, even when no new PCM is arriving (pause -> play).
     private func releasePaced() {
         guard hasConsumer() else {
+            // No consumer yet (recognizer restarting): keep
+            // held audio, just stop the timer; setOnBuffer /
+            // next emit restarts release. Dropping it here
+            // starved the next analyzer (build 39).
             pacingLock.lock()
-            pacingQueue = []
             pacingTimer?.cancel(); pacingTimer = nil
             pacingLock.unlock()
             return
@@ -2777,6 +2800,7 @@ final class PregenManager: ObservableObject {
         var id: String { "\(date)-\(title)" }
         var title: String; var model: String
         var status: String; var date: Double
+        var videoID: String? = nil
     }
     @Published private(set) var recentTasks: [TaskRecord] = []
     private static let recentKey = "pregenRecentTasks"
@@ -2786,10 +2810,10 @@ final class PregenManager: ObservableObject {
         else { return }
         recentTasks = list
     }
-    private func recordTask(title: String, model: String, status: String) {
+    private func recordTask(title: String, model: String, status: String, videoID: String? = nil) {
         recentTasks.insert(TaskRecord(
             title: title, model: model, status: status,
-            date: Date().timeIntervalSince1970), at: 0)
+            date: Date().timeIntervalSince1970, videoID: videoID), at: 0)
         recentTasks = Array(recentTasks.prefix(20))
         if let data = try? JSONEncoder().encode(recentTasks) {
             UserDefaults.standard.set(data, forKey: Self.recentKey)
@@ -3383,7 +3407,7 @@ final class PregenManager: ObservableObject {
         PregenPiPManager.shared.stop()
         endBackgroundTask()
         completedRevision += 1
-        recordTask(title: title, model: pendingModel.displayName, status: "已完成")
+        recordTask(title: title, model: pendingModel.displayName, status: "已完成", videoID: videoID)
         AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
         batchItemEnded(success: true)
     }
@@ -3780,11 +3804,16 @@ struct LivePlayerView: View {
                 VStack {
                     Spacer()
                     VStack(spacing: 4) {
-                        if !cue.translated.isEmpty {
-                            Text(cue.translated).font(.title3.weight(.semibold)).foregroundColor(.white)
+                        // Translated empty (translation gave up /
+                        // legacy track): fall back to original so
+                        // the overlay is never blank while a cue
+                        // is active, even with source display off.
+                        let primary = cue.translated.isEmpty ? cue.original : cue.translated
+                        if !primary.isEmpty {
+                            Text(primary).font(.title3.weight(.semibold)).foregroundColor(.white)
                                 .multilineTextAlignment(.center).lineLimit(2)
                         }
-                        if showOriginalSubtitle && !cue.original.isEmpty && cue.original != cue.translated {
+                        if showOriginalSubtitle && !cue.original.isEmpty && cue.original != primary {
                             Text(cue.original).font(.footnote).foregroundColor(.white.opacity(0.85))
                                 .multilineTextAlignment(.center).lineLimit(1)
                         }
@@ -4980,7 +5009,7 @@ struct LivePlayerView: View {
         }
         pregenTrackRevision += 1
         let cue = currentPregenCue
-        AppLog.write("pregen", "track ready cues=\(pregenCues.count) t=\(String(format: "%.1f", current)) cueNow=\(cue != nil)")
+        AppLog.write("pregen", "track ready cues=\(pregenCues.count) translatedEmpty=\(pregenCues.filter { $0.translated.isEmpty }.count) t=\(String(format: "%.1f", current)) cueNow=\(cue != nil)")
     }
     private var pregenVideoID: String {
         if let rel = item.rel { return "rel:" + rel }

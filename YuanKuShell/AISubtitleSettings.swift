@@ -605,11 +605,20 @@ struct PregenSubtitleManageView: View {
                         Text("暂无本机字幕").foregroundColor(.secondary)
                     }
                     ForEach(localTracks) { entry in
+                      HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.meta?.title ?? "（旧缓存）").font(.body).lineLimit(2)
                             Text("\(entry.meta.map { $0.model.capitalized + " 模型" } ?? "模型未知") · \(entry.cues) 句 · \(String(format: "%.1f", Double(entry.bytes) / 1_000_000)) MB")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
+                        Spacer()
+                        if let srt = PregenSubtitleCache.exportSRT(entry: entry) {
+                            ShareLink(item: srt) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .accessibilityLabel("分享字幕 SRT")
+                        }
+                      }
                         .swipeActions {
                             Button("删除", role: .destructive) {
                                 PregenSubtitleCache.delete(key: entry.key)

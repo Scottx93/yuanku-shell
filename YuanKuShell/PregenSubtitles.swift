@@ -226,6 +226,45 @@ enum PregenSubtitleCache {
         }
         return entries.sorted { $0.modified > $1.modified }
     }
+    /// Export a local track as an .srt file for the system
+    /// share sheet (build 39, user asked). Filename = video
+    /// title; translated text, original as fallback.
+    static func exportSRT(entry: Entry) -> URL? {
+        guard let cues = load(key: entry.key), !cues.isEmpty else { return nil }
+        return writeSRT(cues: cues, title: entry.meta?.title ?? "字幕")
+    }
+    static func exportSRT(videoID: String, title: String) -> URL? {
+        guard let entry = listLocal().first(where: { $0.meta?.videoID == videoID })
+        else { return nil }
+        return exportSRT(entry: entry)
+    }
+    private static func writeSRT(cues: [PregenCue], title: String) -> URL? {
+        func ts(_ t: Double) -> String {
+            let ms = Int((max(t, 0) * 1000).rounded())
+            return String(format: "%02d:%02d:%02d,%03d",
+                          ms / 3600000, (ms / 60000) % 60,
+                          (ms / 1000) % 60, ms % 1000)
+        }
+        var out = ""
+        for (i, cue) in cues.enumerated() {
+            let text = cue.translated.isEmpty ? cue.original : cue.translated
+            guard !text.isEmpty else { continue }
+            out += "\(i + 1)\n\(ts(cue.start)) --> \(ts(max(cue.end, cue.start + 0.1)))\n\(text)\n\n"
+        }
+        guard !out.isEmpty else { return nil }
+        var name = title
+        for ext in [".mp4", ".mkv", ".mov", ".m4v", ".avi", ".wmv", ".ts"] {
+            if name.lowercased().hasSuffix(ext) { name = String(name.dropLast(ext.count)) }
+        }
+        name = name.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|"))
+            .joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { name = "字幕" }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name + ".srt")
+        do { try out.write(to: url, atomically: true, encoding: .utf8) }
+        catch { return nil }
+        return url
+    }
     static func clearAll() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SubtitleCache", isDirectory: true)

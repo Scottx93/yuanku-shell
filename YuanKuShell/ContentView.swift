@@ -555,11 +555,17 @@ struct SettingsTabView: View {
                         }
                         // Generation task list (build 38):
                         // current + queued (cancellable) +
-                        // recent finished/failed.
-                        if pregenManager.generating || pregenManager.batchActive
-                            || !pregenManager.recentTasks.isEmpty {
-                            Divider()
-                            Text("生成任务").font(.subheadline.weight(.semibold))
+                        // recent finished/failed. Always
+                        // shown (build 39): hiding it when
+                        // idle made the entry undiscoverable.
+                        Divider()
+                        Text("生成任务").font(.subheadline.weight(.semibold))
+                        if !pregenManager.generating && !pregenManager.batchActive
+                            && pregenManager.batchQueue.isEmpty
+                            && pregenManager.recentTasks.isEmpty {
+                            Text("暂无生成任务。在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
                             if pregenManager.generating {
                                 HStack(spacing: 8) {
                                     Image(systemName: "gearshape.2")
@@ -601,9 +607,15 @@ struct SettingsTabView: View {
                                             .font(.caption2).foregroundColor(.secondary)
                                     }
                                     Spacer()
+                                    if rec.status == "已完成", let vid = rec.videoID,
+                                       let srt = PregenSubtitleCache.exportSRT(videoID: vid, title: rec.title) {
+                                        ShareLink(item: srt) {
+                                            Image(systemName: "square.and.arrow.up")
+                                        }
+                                        .accessibilityLabel("分享字幕 SRT")
+                                    }
                                 }
                             }
-                        }
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
