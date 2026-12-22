@@ -306,6 +306,104 @@ enum PregenSubtitleCache {
     }
 }
 
+/// Build 43: resume checkpoint for pre-generation. While a job
+/// recognizes/translates, PregenManager periodically saves the
+/// cues so far plus how far recognition reached; after an app
+/// kill / failure / cancel the next run loads it and resumes
+/// recognition at `recognizedThroughSec` instead of starting
+/// over. One JSON per video+lang+target+model under
+/// Application Support/yuanku-pregen-checkpoints, filename is a
+/// SHA256 hash of the key fields. Deliberately NOT in
+/// SubtitleCache: checkpoints are work-in-progress, so they
+/// never appear in cache management / badges / usage, and
+/// clearing the subtitle cache does not delete resume state
+/// (and vice versa). Writes are atomic; a torn write can only
+/// lose the newest checkpoint, never corrupt the previous one.
+enum PregenCheckpointStore {
+    struct Checkpoint: Codable {
+        var videoID: String
+        var lang: String
+        var target: String
+        var modelRaw: String
+        var title: String
+        var cues: [PregenCue]
+        var recognizedThroughSec: Double
+        /// Epoch seconds (build 43 interface alignment: Double,
+        /// not Date, so the manager side stays trivially Codable).
+        var updatedAt: Double
+    }
+    private static let lock = NSLock()
+    private static func directory() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory,
+                                 in: .userDomainMask)[0]
+            .appendingPathComponent("yuanku-pregen-checkpoints",
+                                    isDirectory: true)
+    }
+    private static func fileURL(videoID: String, lang: String,
+                                target: String, modelRaw: String) -> URL {
+        let raw = "\(videoID)|\(lang)|\(target)|\(modelRaw)"
+        let hash = SHA256.hash(data: Data(raw.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return directory().appendingPathComponent(hash + ".json")
+    }
+    static func save(_ checkpoint: Checkpoint) {
+        lock.lock(); defer { lock.unlock() }
+        var cp = checkpoint
+        cp.cues = checkpoint.cues.map(\.cleaned)
+            .filter { !$0.original.isEmpty || !$0.translated.isEmpty }
+        let url = fileURL(videoID: cp.videoID, lang: cp.lang,
+                          target: cp.target, modelRaw: cp.modelRaw)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(cp) else { return }
+        try? data.write(to: url, options: .atomic)
+        AppLog.write("pregen", "checkpoint saved cues=\(cp.cues.count) recognizedThroughSec=\(String(format: "%.1f", cp.recognizedThroughSec)) lang=\(cp.lang) target=\(cp.target) model=\(cp.modelRaw)")
+    }
+    static func load(videoID: String, lang: String,
+                     target: String, modelRaw: String) -> Checkpoint? {
+        lock.lock(); defer { lock.unlock() }
+        let url = fileURL(videoID: videoID, lang: lang,
+                          target: target, modelRaw: modelRaw)
+        guard let data = try? Data(contentsOf: url),
+              var cp = try? JSONDecoder().decode(Checkpoint.self, from: data),
+              cp.videoID == videoID, cp.lang == lang,
+              cp.target == target, cp.modelRaw == modelRaw
+        else { return nil }
+        cp.cues = cp.cues.map(\.cleaned)
+            .filter { !$0.original.isEmpty || !$0.translated.isEmpty }
+        AppLog.write("pregen", "checkpoint loaded cues=\(cp.cues.count) recognizedThroughSec=\(String(format: "%.1f", cp.recognizedThroughSec))")
+        return cp
+    }
+    static func delete(videoID: String, lang: String,
+                       target: String, modelRaw: String) {
+        lock.lock(); defer { lock.unlock() }
+        try? FileManager.default.removeItem(
+            at: fileURL(videoID: videoID, lang: lang,
+                        target: target, modelRaw: modelRaw))
+    }
+    /// Delete every checkpoint for this video (all
+    /// lang/target/model combos). Filenames are opaque hashes,
+    /// so this scans the (small) directory and matches the
+    /// stored videoID; undecodable files are left alone.
+    static func deleteAll(videoID: String) {
+        lock.lock(); defer { lock.unlock() }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory(), includingPropertiesForKeys: nil)) ?? []
+        var removed = 0
+        for url in files where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let cp = try? JSONDecoder().decode(Checkpoint.self, from: data),
+                  cp.videoID == videoID else { continue }
+            try? FileManager.default.removeItem(at: url)
+            removed += 1
+        }
+        if removed > 0 {
+            AppLog.write("pregen", "checkpoint deleteAll removed=\(removed)")
+        }
+    }
+}
+
 enum PregenError: LocalizedError, Equatable {
     case noAudioTrack, modelMissing, cancelled, readerFailed(String)
     var errorDescription: String? {
@@ -391,20 +489,171 @@ enum PregenTranscriber {
     /// resume; with PiP keep-alive up it also retries in
     /// the background. Re-emitted cues are deduped by the
     /// consumer. Only after the retries are exhausted does
-    /// the error surface and the task get retained.
+    /// the error surface and the task get retained. (That
+    /// retry logic lives in transcribeLocalWithRetry below,
+    /// after the build-43 helpers it now uses.)
+    ///
+    /// Build 43 resume cue transforms. A reader seeked to the
+    /// checkpoint (or a server ADTS stream starting there)
+    /// produces 0-based cue times that must be shifted back to
+    /// absolute video time; a full-file re-read produces
+    /// absolute times where already-checkpointed cues
+    /// (end <= resume point) must be dropped instead. Both
+    /// onCues and the returned list go through the same
+    /// transform at every call site.
+    private static func shifted(_ cues: [PregenCue], by offset: Double) -> [PregenCue] {
+        guard offset != 0 else { return cues }
+        return cues.map {
+            PregenCue(start: $0.start + offset, end: $0.end + offset,
+                      original: $0.original, translated: $0.translated)
+        }
+    }
+    private static func resumedFilter(_ cues: [PregenCue],
+                                      resumeSec: Double) -> [PregenCue] {
+        guard resumeSec > 0 else { return cues }
+        return cues.filter { $0.end > resumeSec }
+    }
+
+    /// Build 43 IO pause gate probe. waitIfPaused() blocks
+    /// while realtime subtitles / playback own the device and
+    /// returns false when the job was cancelled. IO stages
+    /// (download / extract) must not hold bandwidth during
+    /// that pause, but they also must not suspend on every
+    /// probe: race the gate against a short grace period.
+    /// Returns nil when the gate is open (proceed); otherwise
+    /// returns the waiter task -- caller suspends its IO,
+    /// awaits the waiter, and cancels for real on false.
+    private static func checkPauseGate(
+        _ waitIfPaused: @escaping () async -> Bool) async -> Task<Bool, Never>? {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored: Bool?
+            func set(_ v: Bool) { lock.lock(); stored = v; lock.unlock() }
+            var value: Bool? { lock.lock(); defer { lock.unlock() }; return stored }
+        }
+        let box = Box()
+        let waiter = Task { () -> Bool in
+            let ok = await waitIfPaused()
+            box.set(ok)
+            return ok
+        }
+        for _ in 0..<6 {
+            if let v = box.value { return v ? nil : waiter }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return box.value == true ? nil : waiter
+    }
+
+    /// Build 43: pause/cancel monitor for a URLSession task
+    /// doing generation IO. Every ~2s probes the pause gate;
+    /// while paused the task is suspended (no bandwidth),
+    /// then resumed. Cancellation (job cancel, or gate
+    /// returning false) cancels the task immediately instead
+    /// of waiting for the next data callback. Caller cancels
+    /// the returned monitor when the download finishes.
+    private static func ioPauseMonitor(
+        taskProvider: @escaping () -> URLSessionTask?,
+        isCancelled: @escaping () -> Bool,
+        waitIfPaused: @escaping () async -> Bool,
+        onCancel: @escaping () -> Void = {}) -> Task<Void, Never> {
+        Task {
+            var lastGateCheck = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+                guard let task = taskProvider(),
+                      task.state == .running || task.state == .suspended
+                else { continue }
+                if isCancelled() {
+                    onCancel(); task.cancel(); return
+                }
+                guard Date().timeIntervalSince(lastGateCheck) >= 2
+                else { continue }
+                lastGateCheck = Date()
+                guard let waiter = await checkPauseGate(waitIfPaused)
+                else { continue }
+                if task.state == .running {
+                    task.suspend()
+                    AppLog.write("pregen", "io download suspended (realtime/playback pause)")
+                }
+                let ok = await waiter.value
+                if !ok || isCancelled() {
+                    onCancel(); task.cancel(); return
+                }
+                if task.state == .suspended {
+                    task.resume()
+                    AppLog.write("pregen", "io download resumed after pause")
+                }
+                lastGateCheck = Date()
+            }
+        }
+    }
+
+    /// Login cookie header for the source server (build 43,
+    /// protocol 0.3): merge HTTPCookieStorage.shared with the
+    /// WKWebView store (session cookie may live only there),
+    /// web-store winning -- same approach as
+    /// PersistentImageCache.cookieHeader and vlcExtractAudio,
+    /// duplicated here because those are not callable.
+    private static func cookieHeader(for url: URL) async -> String? {
+        guard let host = url.host else { return nil }
+        var byName: [String: HTTPCookie] = [:]
+        for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
+            byName[cookie.name] = cookie
+        }
+        let webCookies = await WKWebsiteDataStore.default()
+            .httpCookieStore.allCookies()
+        for cookie in webCookies
+        where cookie.domain == host
+            || host.hasSuffix(cookie.domain.hasPrefix(".")
+                              ? cookie.domain : "." + cookie.domain) {
+            byName[cookie.name] = cookie
+        }
+        guard !byName.isEmpty else { return nil }
+        return HTTPCookie.requestHeaderFields(with: Array(byName.values))["Cookie"]
+    }
+
     private static func transcribeLocalWithRetry(
         file: URL, attempt: Int, lang: String, model: WhisperModel,
         isCancelled: @escaping () -> Bool,
         progress: @escaping (Double) -> Void,
         onCues: @escaping ([PregenCue]) -> Void,
-        waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
+        waitIfPaused: @escaping () async -> Bool = { true },
+        resumeSec: Double = 0,
+        cueOffsetSec: Double? = nil) async throws -> [PregenCue] {
+        // Build 43 resume: seek the local reader to the
+        // checkpoint so recognition cost is actually skipped;
+        // cue times come back 0-based and are shifted by
+        // cueOffsetSec (== resumeSec for a full local file;
+        // the server-reported offset for a protocol-0.3 ADTS
+        // stream, where resumeSec stays 0). If the seeked read
+        // fails outright (e.g. -11829) before emitting any
+        // cue, fall back ONCE to a full read and filter out
+        // already-checkpointed cues -- slower, still correct,
+        // and never a same-path retry loop.
+        let offset = cueOffsetSec ?? resumeSec
+        var seekSec = resumeSec
+        var emitted = false
         var lastError: Error?
         for retry in 0...3 {
+            let currentSeek = seekSec
+            let useOffset = currentSeek > 0 || cueOffsetSec != nil
+            let transform: ([PregenCue]) -> [PregenCue] = { cues in
+                useOffset ? shifted(cues, by: offset)
+                          : resumedFilter(cues, resumeSec: resumeSec)
+            }
             do {
-                return try await transcribeOnce(
+                let cues = try await transcribeOnce(
                     asset: AVURLAsset(url: file), attempt: attempt,
                     lang: lang, model: model, isCancelled: isCancelled,
-                    progress: progress, onCues: onCues, waitIfPaused: waitIfPaused)
+                    progress: progress,
+                    onCues: { newCues in
+                        let out = transform(newCues)
+                        if !out.isEmpty { emitted = true }
+                        onCues(out)
+                    },
+                    waitIfPaused: waitIfPaused, startSec: currentSeek)
+                return transform(cues)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
                 if let e = error as? PregenError,
@@ -414,10 +663,18 @@ enum PregenTranscriber {
                 let interrupted = ns.code == -11847 || ns.code == -11838
                     || ns.code == NSURLErrorCancelled
                     || ns.code == NSURLErrorTimedOut
-                guard interrupted, retry < 3 else { throw error }
-                let delay = [2.0, 5.0, 10.0][retry]
-                AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry same local file (\(retry + 1)/3) delaySec=\(delay)")
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                if interrupted, retry < 3 {
+                    let delay = [2.0, 5.0, 10.0][retry]
+                    AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry same local file (\(retry + 1)/3) delaySec=\(delay)")
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    continue
+                }
+                if seekSec > 0, !emitted, retry < 3 {
+                    AppLog.write("pregen", "seeked reader failed code=\(ns.code) resumeSec=\(String(format: "%.1f", resumeSec)); one full-read fallback with cue filter (no same-path retry)")
+                    seekSec = 0
+                    continue
+                }
+                throw error
             }
         }
         throw lastError ?? PregenError.readerFailed("未知错误")
@@ -429,9 +686,21 @@ enum PregenTranscriber {
                            progress: @escaping (Double) -> Void,
                            phase: @escaping (String) -> Void = { _ in },
                            onCues: @escaping ([PregenCue]) -> Void = { _ in },
-                           waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
+                           waitIfPaused: @escaping () async -> Bool = { true },
+                           serverRel: String? = nil,
+                           resumeFromSec: Double = 0) async throws -> [PregenCue] {
+        // Build 43: serverRel (web video rel path) enables the
+        // protocol-0.3 server audio track for http sources;
+        // resumeFromSec is the checkpoint recognition point.
+        // Both default off so build-42 call sites are unchanged.
+        // Returned / streamed cues are ALWAYS absolute video
+        // time and never repeat cues ending at/before the
+        // resume point, whichever path produced them.
+        let resume = (resumeFromSec.isFinite && resumeFromSec > 0)
+            ? resumeFromSec : 0
+        let rel = serverRel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let genT0 = Date()
-        AppLog.write("pregen", "whisper generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu")")
+        AppLog.write("pregen", "whisper generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu") resumeSec=\(String(format: "%.1f", resume)) serverRel=\((rel?.isEmpty == false) ? "yes" : "no")")
         defer {
             AppLog.write("pregen", "whisper generate end elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(genT0))) cancelled=\(isCancelled())")
         }
@@ -457,6 +726,23 @@ enum PregenTranscriber {
         if isCancelled() { throw PregenError.cancelled }
         let scheme = sourceURL.scheme?.lowercased() ?? ""
         if scheme == "http" || scheme == "https" {
+            // Build 43 protocol 0.3: when the server offers an
+            // audio track endpoint, stream just the audio
+            // (ADTS) starting at the checkpoint instead of
+            // exporting/downloading the whole video. Any
+            // capability / sync / download failure returns nil
+            // here and the build-42 paths below run unchanged
+            // (with resume seek/filter applied).
+            if let rel, !rel.isEmpty {
+                if let cues = try await serverAudioTranscribe(
+                    sourceURL: sourceURL, serverRel: rel,
+                    resumeSec: resume, lang: lang, model: model,
+                    isCancelled: isCancelled, progress: progress,
+                    phase: phase, onCues: onCues,
+                    waitIfPaused: waitIfPaused) {
+                    return cues
+                }
+            }
             // AVPlayer cannot open these containers at all
             // (WMV/TS/MKV/...): AVAssetExport/Reader get no audio
             // track, so pregeneration always failed and VLC-only
@@ -474,7 +760,8 @@ enum PregenTranscriber {
                     phase("VLC 抽取音频到本机")
                     try await vlcExtractAudio(from: sourceURL, to: temp,
                                               isCancelled: isCancelled,
-                                              progress: { progress(0.25 * $0) })
+                                              progress: { progress(0.25 * $0) },
+                                              waitIfPaused: waitIfPaused)
                     phase("Whisper 识别中")
                     // Build 42: same reader retry as the other
                     // local-file paths (-11847/-11838/-1001
@@ -484,7 +771,8 @@ enum PregenTranscriber {
                         file: temp, attempt: 0,
                         lang: lang, model: model, isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                        onCues: onCues, waitIfPaused: waitIfPaused)
+                        onCues: onCues, waitIfPaused: waitIfPaused,
+                        resumeSec: resume)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .modelMissing { throw e }
@@ -500,12 +788,14 @@ enum PregenTranscriber {
             // Cached download from an interrupted earlier run:
             // read it directly, no export, no re-download.
             if let cached = cachedSource(for: sourceURL) {
+                guard await waitIfPaused() else { throw PregenError.cancelled }
                 phase("Whisper 识别中")
                 let cues = try await transcribeLocalWithRetry(
                     file: cached, attempt: 2, lang: lang, model: model,
                     isCancelled: isCancelled,
                     progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                    onCues: onCues, waitIfPaused: waitIfPaused)
+                    onCues: onCues, waitIfPaused: waitIfPaused,
+                    resumeSec: resume)
                 clearCachedSource(for: sourceURL)
                 return cues
             }
@@ -519,19 +809,25 @@ enum PregenTranscriber {
                         .appendingPathComponent("yuanku-pregen-\(UUID().uuidString).m4a")
                     : sourceCacheURL(for: sourceURL)
                 defer { if attempt == 1 { try? FileManager.default.removeItem(at: temp) } }
+                // Build 43: generation IO waits behind realtime
+                // subtitles / playback before it starts, not
+                // only at recognition chunk boundaries.
+                guard await waitIfPaused() else { throw PregenError.cancelled }
                 do {
                     if attempt == 1 {
                         phase("抽取音频到本机")
                         try await exportAudio(from: sourceURL, to: temp,
                                               isCancelled: isCancelled,
-                                              progress: { progress(0.25 * $0) })
+                                              progress: { progress(0.25 * $0) },
+                                              waitIfPaused: waitIfPaused)
                     } else {
                         phase("下载视频到本机")
                         pruneSourceCache(keeping: temp)
                         try? FileManager.default.removeItem(at: temp)
                         try await downloadFile(from: sourceURL, to: temp,
                                                isCancelled: isCancelled,
-                                               progress: { progress(0.25 * $0) })
+                                               progress: { progress(0.25 * $0) },
+                                               waitIfPaused: waitIfPaused)
                         try? sourceURL.absoluteString.write(
                             to: temp.appendingPathExtension("url"),
                             atomically: true, encoding: .utf8)
@@ -541,7 +837,8 @@ enum PregenTranscriber {
                         file: temp, attempt: attempt, lang: lang, model: model,
                         isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
-                        onCues: onCues, waitIfPaused: waitIfPaused)
+                        onCues: onCues, waitIfPaused: waitIfPaused,
+                        resumeSec: resume)
                     if attempt == 2 { clearCachedSource(for: sourceURL) }
                     return cues
                 } catch {
@@ -566,14 +863,109 @@ enum PregenTranscriber {
             }
             throw lastError ?? PregenError.readerFailed("未知错误")
         }
-        // SMB / local file: direct reader, one fresh-asset retry.
-        var lastError: Error?
-        for attempt in 1...3 {
+        // Build 43 SMB: the makeAsset() resource-loader reader
+        // is the -11829 (file format not recognized) source --
+        // AVFoundation cannot parse many SMB containers through
+        // byte-range loading, and retrying the same reader
+        // looped the same failure. SMB therefore extracts
+        // audio with libVLC first (real smb:// URL rebuilt
+        // from the yuanku-smb:// placeholder via
+        // SMBStreaming.vlcURL, credentials in memory only,
+        // never logged) into a local WAV, then recognizes that
+        // local file with the usual retry/resume handling.
+        // Only if VLC extraction/recognition fails before any
+        // cue is emitted does ONE resource-loader reader
+        // attempt run as last resort; -11829 there throws
+        // immediately -- no same-path loop. Local file sources
+        // keep the build-42 direct reader below, unchanged
+        // apart from resume seek/filter.
+        if scheme == "yuanku-smb" || scheme == "smb" {
+            guard await waitIfPaused() else { throw PregenError.cancelled }
+            let smbVLCURL: URL? = scheme == "smb" ? sourceURL
+                : SMBStreaming.vlcURL(for: PlaylistItem(
+                    url: sourceURL,
+                    title: sourceURL.lastPathComponent
+                        .removingPercentEncoding
+                        ?? sourceURL.lastPathComponent))
+            var emitted = false
+            var vlcError: Error?
+            if let smbVLCURL {
+                let temp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("yuanku-pregen-smb-\(UUID().uuidString).wav")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                do {
+                    phase("VLC 抽取音频到本机")
+                    try await vlcExtractAudio(from: smbVLCURL, to: temp,
+                                              isCancelled: isCancelled,
+                                              progress: { progress(0.25 * $0) },
+                                              waitIfPaused: waitIfPaused)
+                    phase("Whisper 识别中")
+                    return try await transcribeLocalWithRetry(
+                        file: temp, attempt: 0,
+                        lang: lang, model: model, isCancelled: isCancelled,
+                        progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
+                        onCues: { newCues in
+                            if !newCues.isEmpty { emitted = true }
+                            onCues(newCues)
+                        },
+                        waitIfPaused: waitIfPaused, resumeSec: resume)
+                } catch {
+                    if isCancelled() { throw PregenError.cancelled }
+                    if let e = error as? PregenError,
+                       e == .cancelled || e == .modelMissing { throw e }
+                    let ns = error as NSError
+                    AppLog.write("pregen", "smb vlc extract/recognize failed domain=\(ns.domain) code=\(ns.code) emitted=\(emitted) \(error.localizedDescription)")
+                    vlcError = error
+                    if emitted { throw error }
+                }
+            } else {
+                AppLog.write("pregen", "smb vlc url unavailable (descriptor/config missing); single resource-loader reader attempt")
+            }
+            // Last resort: one fresh resource-loader reader
+            // attempt. Resume seeks the reader; cues shift
+            // back to absolute time. Any failure (incl.
+            // -11829) throws -- this path is never retried.
+            phase("Whisper 识别中")
             do {
-                return try await transcribeOnce(asset: makeAsset(), attempt: attempt,
-                                                lang: lang, model: model,
-                                                isCancelled: isCancelled, progress: progress,
-                                                onCues: onCues, waitIfPaused: waitIfPaused)
+                let cues = try await transcribeOnce(
+                    asset: makeAsset(), attempt: 1,
+                    lang: lang, model: model, isCancelled: isCancelled,
+                    progress: progress,
+                    onCues: { onCues(shifted($0, by: resume)) },
+                    waitIfPaused: waitIfPaused, startSec: resume)
+                return shifted(cues, by: resume)
+            } catch {
+                if isCancelled() { throw PregenError.cancelled }
+                let ns = error as NSError
+                AppLog.write("pregen", "smb reader last-resort failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription); no retry")
+                throw vlcError ?? error
+            }
+        }
+        // Local file: direct reader, fresh-asset retry on
+        // interruption/timeout (build 42), resume seek with
+        // one full-read filter fallback (build 43).
+        guard await waitIfPaused() else { throw PregenError.cancelled }
+        var lastError: Error?
+        var seekSec = resume
+        var emitted = false
+        for attempt in 1...3 {
+            let currentSeek = seekSec
+            let transform: ([PregenCue]) -> [PregenCue] = { cues in
+                currentSeek > 0 ? shifted(cues, by: resume)
+                                : resumedFilter(cues, resumeSec: resume)
+            }
+            do {
+                let cues = try await transcribeOnce(
+                    asset: makeAsset(), attempt: attempt,
+                    lang: lang, model: model,
+                    isCancelled: isCancelled, progress: progress,
+                    onCues: { newCues in
+                        let out = transform(newCues)
+                        if !out.isEmpty { emitted = true }
+                        onCues(out)
+                    },
+                    waitIfPaused: waitIfPaused, startSec: currentSeek)
+                return transform(cues)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
                 if let e = error as? PregenError { throw e }
@@ -589,12 +981,231 @@ enum PregenTranscriber {
                     || ns.code == NSURLErrorCancelled
                     || ns.code == NSURLErrorTimedOut
                     || error is CancellationError
-                guard retryable, attempt < 3 else { throw error }
-                AppLog.write("pregen", "reader interrupted/timeout code=\(ns.code); auto-retry fresh asset (\(attempt)/2)")
-                try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+                if retryable, attempt < 3 {
+                    AppLog.write("pregen", "reader interrupted/timeout code=\(ns.code); auto-retry fresh asset (\(attempt)/2)")
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+                    continue
+                }
+                // Build 43: a seeked read that fails outright
+                // (e.g. -11829) switches route once to a full
+                // read with cue filtering, if nothing was
+                // emitted yet. -11829 itself is never retried
+                // on the same path.
+                if seekSec > 0, !emitted, attempt < 3 {
+                    AppLog.write("pregen", "seeked reader failed code=\(ns.code) resumeSec=\(String(format: "%.1f", resume)); one full-read fallback with cue filter")
+                    seekSec = 0
+                    continue
+                }
+                throw error
             }
         }
         throw lastError ?? PregenError.readerFailed("未知错误")
+    }
+
+    /// Build 43 protocol 0.3 capability probe: tolerant of
+    /// schema shape ({"audioTrack":true},
+    /// {"capabilities":{"audioTrack":true}},
+    /// {"features":["audioTrack"]}, {"audioTrack":{...}})
+    /// because a false positive only costs one /api/audio
+    /// request that then 404s into the fallback, while a
+    /// false negative would silently disable the feature.
+    private static func capabilitiesAllowAudioTrack(_ obj: Any) -> Bool {
+        if let dict = obj as? [String: Any] {
+            for (key, value) in dict {
+                let normalized = key.lowercased()
+                    .replacingOccurrences(of: "_", with: "")
+                    .replacingOccurrences(of: "-", with: "")
+                if normalized == "audiotrack" || normalized == "audio" {
+                    if let flag = value as? Bool, flag { return true }
+                    if let text = value as? String,
+                       ["true", "1", "yes"].contains(text.lowercased()) {
+                        return true
+                    }
+                    if value is [String: Any] { return true }
+                }
+                if capabilitiesAllowAudioTrack(value) { return true }
+            }
+        } else if let array = obj as? [Any] {
+            for value in array {
+                if let text = value as? String {
+                    let normalized = text.lowercased()
+                        .replacingOccurrences(of: "_", with: "")
+                        .replacingOccurrences(of: "-", with: "")
+                    if normalized == "audiotrack" { return true }
+                }
+                if capabilitiesAllowAudioTrack(value) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Build 43 protocol 0.3 server audio track. Returns nil
+    /// for ANY capability/sync/download/recognition failure
+    /// that happens before cues are emitted, so the caller
+    /// falls back to the build-42 export/download/VLC paths;
+    /// throws only cancellation / missing model, or a
+    /// recognition failure after cues already streamed (the
+    /// checkpoint then holds progress and the next resume
+    /// continues from there instead of duplicating work).
+    ///
+    /// Flow: GET same-origin /api/capabilities (login cookie
+    /// header merged from HTTPCookieStorage + WKWebView, see
+    /// cookieHeader) and confirm audioTrack, then stream
+    /// GET /api/audio?rel=&startSec=resumeSec (ADTS) to a
+    /// temp file under the IO pause gate, verifying the
+    /// X-Yuanku-Audio-Sync-Trusted response header before
+    /// accepting the body. Cue times are shifted by
+    /// X-Yuanku-Audio-Offset-Sec (falling back to the
+    /// requested resume point). A partial download is NOT
+    /// retained: ADTS segments are independent and the next
+    /// run simply re-requests from the checkpoint's
+    /// recognizedThroughSec, which is the real resume point.
+    private static func serverAudioTranscribe(
+        sourceURL: URL, serverRel: String, resumeSec: Double,
+        lang: String, model: WhisperModel,
+        isCancelled: @escaping () -> Bool,
+        progress: @escaping (Double) -> Void,
+        phase: @escaping (String) -> Void,
+        onCues: @escaping ([PregenCue]) -> Void,
+        waitIfPaused: @escaping () async -> Bool) async throws -> [PregenCue]? {
+        guard var comps = URLComponents(url: sourceURL,
+                                        resolvingAgainstBaseURL: false),
+              comps.host != nil else { return nil }
+        comps.user = nil; comps.password = nil
+        comps.query = nil; comps.fragment = nil
+        comps.path = "/api/capabilities"
+        guard let capURL = comps.url else { return nil }
+        guard await waitIfPaused() else { throw PregenError.cancelled }
+        let cookie = await cookieHeader(for: sourceURL)
+        var capRequest = URLRequest(url: capURL)
+        capRequest.timeoutInterval = 15
+        capRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let cookie { capRequest.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        let capConfig = URLSessionConfiguration.default
+        capConfig.httpCookieStorage = nil
+        capConfig.timeoutIntervalForRequest = 15
+        capConfig.timeoutIntervalForResource = 30
+        do {
+            let (data, response) = try await URLSession(configuration: capConfig)
+                .data(for: capRequest)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard status == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data)
+            else {
+                AppLog.write("pregen", "protocol0.3 capabilities unavailable status=\(status); fallback to local extraction")
+                return nil
+            }
+            guard capabilitiesAllowAudioTrack(obj) else {
+                let keys = (obj as? [String: Any])?.keys.sorted()
+                    .joined(separator: ",") ?? "?"
+                AppLog.write("pregen", "protocol0.3 audioTrack not advertised keys=\(keys); fallback to local extraction")
+                return nil
+            }
+        } catch {
+            if isCancelled() { throw PregenError.cancelled }
+            let ns = error as NSError
+            AppLog.write("pregen", "protocol0.3 capabilities failed domain=\(ns.domain) code=\(ns.code); fallback to local extraction")
+            return nil
+        }
+        // Audio stream from the checkpoint.
+        let startText = resumeSec == resumeSec.rounded()
+            ? String(Int(min(resumeSec, 1_000_000_000)))
+            : String(format: "%.3f", resumeSec)
+        comps.path = "/api/audio"
+        comps.queryItems = [URLQueryItem(name: "rel", value: serverRel),
+                            URLQueryItem(name: "startSec", value: startText)]
+        guard let audioURL = comps.url else { return nil }
+        guard await waitIfPaused() else { throw PregenError.cancelled }
+        phase("服务器抽取音频")
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yuanku-pregen-audio-\(UUID().uuidString).aac")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        AppLog.write("pregen", "protocol0.3 audio download start startSec=\(startText) cookie=\(cookie != nil)")
+        let delegate = PregenServerAudioDelegate(
+            destination: temp, isCancelled: isCancelled,
+            progress: { bytes, expected, durationSec in
+                if expected > 0 {
+                    progress(0.25 * min(1, Double(bytes) / Double(expected)))
+                } else if let durationSec, durationSec > 0 {
+                    // Chunked response: rough estimate at
+                    // ~128kbps AAC (16KB/s) so the bar moves;
+                    // cosmetic only.
+                    progress(min(0.24, 0.25 * Double(bytes)
+                                 / (durationSec * 16000)))
+                }
+            })
+        var audioRequest = URLRequest(url: audioURL)
+        audioRequest.setValue("audio/*", forHTTPHeaderField: "Accept")
+        if let cookie { audioRequest.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = nil
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 3600
+        let session = URLSession(configuration: config, delegate: delegate,
+                                 delegateQueue: nil)
+        let monitor = ioPauseMonitor(
+            taskProvider: { delegate.task }, isCancelled: isCancelled,
+            waitIfPaused: waitIfPaused,
+            onCancel: { delegate.markGateCancelled() })
+        let outcome: PregenServerAudioOutcome
+        do {
+            outcome = try await withCheckedThrowingContinuation {
+                (cont: CheckedContinuation<PregenServerAudioOutcome, Error>) in
+                delegate.continuation = cont
+                delegate.task = session.dataTask(with: audioRequest)
+                delegate.task?.resume()
+            }
+        } catch {
+            monitor.cancel()
+            session.finishTasksAndInvalidate()
+            throw error
+        }
+        monitor.cancel()
+        session.finishTasksAndInvalidate()
+        switch outcome {
+        case .fallback(let reason):
+            AppLog.write("pregen", "protocol0.3 audio fallback reason=\(reason); local extraction next")
+            return nil
+        case .downloaded(let rawOffsetSec, let durationSec, let bytes):
+            // Protocol 0.3: stream 0 == video 0 (or the
+            // startSec point); the server already pads/trims
+            // the audio offset, so cues shift by resumeSec
+            // only. X-Yuanku-Audio-Offset-Sec is the raw
+            // track offset, logged for diagnosis, never added.
+            let offsetSec = resumeSec
+            _ = rawOffsetSec
+            guard bytes > 0 else {
+                AppLog.write("pregen", "protocol0.3 audio empty; fallback to local extraction")
+                return nil
+            }
+            AppLog.write("pregen", "protocol0.3 audio downloaded bytes=\(bytes) offsetSec=\(String(format: "%.2f", offsetSec)) durationSec=\(durationSec.map { String(format: "%.1f", $0) } ?? "-") resumeSec=\(String(format: "%.1f", resumeSec))")
+            phase("Whisper 识别中")
+            var emitted = false
+            do {
+                return try await transcribeLocalWithRetry(
+                    file: temp, attempt: 0,
+                    lang: lang, model: model, isCancelled: isCancelled,
+                    progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
+                    onCues: { newCues in
+                        if !newCues.isEmpty { emitted = true }
+                        onCues(newCues)
+                    },
+                    waitIfPaused: waitIfPaused,
+                    resumeSec: 0, cueOffsetSec: offsetSec)
+            } catch {
+                if isCancelled() { throw PregenError.cancelled }
+                if let e = error as? PregenError,
+                   e == .cancelled || e == .modelMissing { throw e }
+                let ns = error as NSError
+                AppLog.write("pregen", "protocol0.3 recognize failed domain=\(ns.domain) code=\(ns.code) emitted=\(emitted) \(error.localizedDescription)")
+                // Cues already streamed: keep checkpoint
+                // progress and surface the error; re-running
+                // the whole local path would duplicate them.
+                if emitted { throw error }
+                return nil
+            }
+        }
     }
 
     /// Audio extraction via libVLC sout transcode (second player
@@ -606,7 +1217,8 @@ enum PregenTranscriber {
     @MainActor
     private static func vlcExtractAudio(from url: URL, to temp: URL,
                                         isCancelled: @escaping () -> Bool,
-                                        progress: @escaping (Double) -> Void) async throws {
+                                        progress: @escaping (Double) -> Void,
+                                        waitIfPaused: @escaping () async -> Bool = { true }) async throws {
         AppLog.write("pregen", "vlc extract start ext=\(url.pathExtension.lowercased())")
         var byName: [String: HTTPCookie] = [:]
         for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
@@ -636,6 +1248,10 @@ enum PregenTranscriber {
         media.addOption(":no-video")
         media.addOption(":sout=#transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=wav,dst=\(temp.path)}")
         media.addOption(":sout-keep")
+        // Build 43: extraction IO waits behind realtime
+        // subtitles / playback before it starts, and pauses
+        // the extractor mid-run (see poll loop).
+        guard await waitIfPaused() else { throw PregenError.cancelled }
         let extractor = VLCMediaPlayer()
         extractor.media = media
         extractor.play()
@@ -643,11 +1259,42 @@ enum PregenTranscriber {
         var lastBytes = 0
         var lastGrowthAt = Date()
         var lastLogAt = Date()
-        let startedAt = Date()
+        var startedAt = Date()
+        var lastGateCheck = Date()
         while true {
             if isCancelled() {
                 extractor.stop()
                 throw PregenError.cancelled
+            }
+            // Build 43 IO pause gate, probed every ~2s: while
+            // realtime subtitles / playback own the device the
+            // extractor is paused (no SMB/network bandwidth),
+            // then resumed. Stall/start clocks are shifted by
+            // the paused duration so a long pause is not read
+            // as a hung extraction. Gate false = job cancelled.
+            if Date().timeIntervalSince(lastGateCheck) >= 2 {
+                lastGateCheck = Date()
+                if let waiter = await checkPauseGate(waitIfPaused) {
+                    // Explicit set-pause (not toggle): harmless
+                    // if already stopped, covers buffering too.
+                    extractor.pause()
+                    AppLog.write("pregen", "vlc extract paused (realtime/playback pause)")
+                    let pauseStart = Date()
+                    let ok = await waiter.value
+                    let pausedFor = Date().timeIntervalSince(pauseStart)
+                    if !ok || isCancelled() {
+                        extractor.stop()
+                        throw PregenError.cancelled
+                    }
+                    startedAt = startedAt.addingTimeInterval(pausedFor)
+                    lastGrowthAt = lastGrowthAt.addingTimeInterval(pausedFor)
+                    lastLogAt = Date()
+                    lastGateCheck = Date()
+                    // Only resume a paused extractor; play() on a
+                    // stopped one would restart the extraction.
+                    if extractor.state == .paused { extractor.play() }
+                    AppLog.write("pregen", "vlc extract resumed after pause pausedSec=\(Int(pausedFor))")
+                }
             }
             let state = extractor.state
             if state == .playing || state == .opening {
@@ -697,31 +1344,61 @@ enum PregenTranscriber {
     }
 
     /// Audio-only export to a local .m4a. Polls progress/cancel.
+    /// Build 43 IO pause gate: AVAssetExportSession cannot be
+    /// suspended, so a mid-export pause cancels the export,
+    /// waits for the gate, and restarts it -- generation IO
+    /// must not compete with realtime subtitles / playback
+    /// bandwidth. Restarts are capped; past the cap the export
+    /// runs ungated so the job always makes progress.
     private static func exportAudio(from url: URL, to temp: URL,
                                     isCancelled: @escaping () -> Bool,
-                                    progress: @escaping (Double) -> Void) async throws {
-        let asset = AVURLAsset(url: url)
-        AppLog.write("pregen", "export audio start")
-        guard let session = AVAssetExportSession(asset: asset,
-                                                 presetName: AVAssetExportPresetAppleM4A) else {
-            throw PregenError.readerFailed("无法创建音频导出")
-        }
-        session.outputURL = temp
-        session.outputFileType = .m4a
-        session.shouldOptimizeForNetworkUse = false
-        let task = Task { await session.export() }
-        while session.status == .waiting || session.status == .exporting {
-            if isCancelled() { session.cancelExport(); throw PregenError.cancelled }
-            progress(Double(session.progress))
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-        _ = await task.value
-        progress(1)
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? Int) ?? 0
-        AppLog.write("pregen", "export audio done status=\(session.status.rawValue) bytes=\(bytes)")
-        if session.status == .cancelled { throw AVError(.operationCancelled) }
-        guard session.status == .completed, bytes > 0 else {
-            throw session.error ?? PregenError.readerFailed("音频导出失败")
+                                    progress: @escaping (Double) -> Void,
+                                    waitIfPaused: @escaping () async -> Bool = { true }) async throws {
+        var exportAttempt = 0
+        while true {
+            exportAttempt += 1
+            guard await waitIfPaused() else { throw PregenError.cancelled }
+            try? FileManager.default.removeItem(at: temp)
+            let asset = AVURLAsset(url: url)
+            AppLog.write("pregen", "export audio start attempt=\(exportAttempt)")
+            guard let session = AVAssetExportSession(asset: asset,
+                                                     presetName: AVAssetExportPresetAppleM4A) else {
+                throw PregenError.readerFailed("无法创建音频导出")
+            }
+            session.outputURL = temp
+            session.outputFileType = .m4a
+            session.shouldOptimizeForNetworkUse = false
+            let task = Task { await session.export() }
+            var pausedMidExport = false
+            var lastGateCheck = Date()
+            while session.status == .waiting || session.status == .exporting {
+                if isCancelled() { session.cancelExport(); throw PregenError.cancelled }
+                progress(Double(session.progress))
+                if exportAttempt <= 20,
+                   Date().timeIntervalSince(lastGateCheck) >= 2 {
+                    lastGateCheck = Date()
+                    if let waiter = await checkPauseGate(waitIfPaused) {
+                        AppLog.write("pregen", "export audio paused mid-export; cancelling export to yield bandwidth, will restart after pause")
+                        session.cancelExport()
+                        _ = await task.value
+                        let ok = await waiter.value
+                        if !ok || isCancelled() { throw PregenError.cancelled }
+                        pausedMidExport = true
+                        break
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if pausedMidExport { continue }
+            _ = await task.value
+            progress(1)
+            let bytes = (try? FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? Int) ?? 0
+            AppLog.write("pregen", "export audio done status=\(session.status.rawValue) bytes=\(bytes)")
+            if session.status == .cancelled { throw AVError(.operationCancelled) }
+            guard session.status == .completed, bytes > 0 else {
+                throw session.error ?? PregenError.readerFailed("音频导出失败")
+            }
+            return
         }
     }
 
@@ -731,7 +1408,8 @@ enum PregenTranscriber {
     /// 保存失败 bug).
     private static func downloadFile(from url: URL, to temp: URL,
                                      isCancelled: @escaping () -> Bool,
-                                     progress: @escaping (Double) -> Void) async throws {
+                                     progress: @escaping (Double) -> Void,
+                                     waitIfPaused: @escaping () async -> Bool = { true }) async throws {
         // Build 28: a dropped connection (-1005, e.g. PiP flash /
         // app suspended mid-download) retries automatically,
         // resuming from NSURLSessionDownloadTaskResumeData when
@@ -740,6 +1418,11 @@ enum PregenTranscriber {
         var lastError: Error?
         for attempt in 1...5 {
             if isCancelled() { throw PregenError.cancelled }
+            // Build 43: download IO waits behind realtime
+            // subtitles / playback before each attempt, and
+            // the monitor below suspends the task mid-download
+            // while paused (resume data path unchanged).
+            guard await waitIfPaused() else { throw PregenError.cancelled }
             AppLog.write("pregen", "download start attempt=\(attempt) resume=\(resumeData != nil)")
             let delegate = PregenDownloadDelegate(destination: temp, isCancelled: isCancelled,
                                                  progress: progress)
@@ -748,6 +1431,10 @@ enum PregenTranscriber {
             config.timeoutIntervalForRequest = 60
             config.timeoutIntervalForResource = 3600
             let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            let monitor = ioPauseMonitor(
+                taskProvider: { delegate.task }, isCancelled: isCancelled,
+                waitIfPaused: waitIfPaused,
+                onCancel: { delegate.markGateCancelled() })
             do {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                     delegate.continuation = cont
@@ -758,14 +1445,16 @@ enum PregenTranscriber {
                     }
                     delegate.task?.resume()
                 }
+                monitor.cancel()
                 session.finishTasksAndInvalidate()
                 let bytes = (try? FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? Int) ?? 0
                 AppLog.write("pregen", "download done bytes=\(bytes) attempts=\(attempt)")
                 guard bytes > 0 else { throw PregenError.readerFailed("下载文件为空") }
                 return
             } catch {
+                monitor.cancel()
                 session.finishTasksAndInvalidate()
-                if isCancelled() { throw PregenError.cancelled }
+                if isCancelled() || delegate.isGateCancelled { throw PregenError.cancelled }
                 if let e = error as? PregenError, e == .cancelled { throw e }
                 lastError = error
                 resumeData = delegate.resumeData
@@ -784,12 +1473,28 @@ enum PregenTranscriber {
                                        isCancelled: @escaping () -> Bool,
                                        progress: @escaping (Double) -> Void,
                                        onCues: @escaping ([PregenCue]) -> Void = { _ in },
-                                       waitIfPaused: @escaping () async -> Bool = { true }) async throws -> [PregenCue] {
-        AppLog.write("pregen", "reader attempt=\(attempt) loading tracks")
+                                       waitIfPaused: @escaping () async -> Bool = { true },
+                                       startSec: Double = 0) async throws -> [PregenCue] {
+        AppLog.write("pregen", "reader attempt=\(attempt) loading tracks startSec=\(String(format: "%.1f", startSec))")
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw PregenError.noAudioTrack }
         let duration = try await asset.load(.duration).seconds
         AppLog.write("pregen", "reader attempt=\(attempt) tracks=\(tracks.count) durationSec=\(duration.isFinite ? Int(duration) : -1)")
+        // Build 43 resume seek: startSec > 0 reads only from
+        // the checkpoint; chunk sample counting still starts
+        // at 0, so cue times are relative to startSec and the
+        // caller shifts them back to absolute time. Resume at
+        // or past the end means recognition already finished:
+        // return no cues rather than re-reading shifted-wrong.
+        // startSec == 0 is the exact build-42 path.
+        if startSec > 0, duration.isFinite, startSec >= duration {
+            AppLog.write("pregen", "reader resume startSec=\(String(format: "%.1f", startSec)) >= durationSec=\(Int(duration)); nothing left to recognize")
+            progress(0.85)
+            return []
+        }
+        let seekSec = (startSec.isFinite && startSec > 0
+                       && duration.isFinite && startSec < duration)
+            ? startSec : 0
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -802,6 +1507,12 @@ enum PregenTranscriber {
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw PregenError.readerFailed("无法读取音轨") }
         reader.add(output)
+        if seekSec > 0 {
+            reader.timeRange = CMTimeRange(
+                start: CMTime(seconds: seekSec, preferredTimescale: 600),
+                end: CMTime(seconds: duration, preferredTimescale: 600))
+            AppLog.write("pregen", "reader seeked to startSec=\(String(format: "%.1f", seekSec)) (cue times relative, caller shifts)")
+        }
         guard reader.startReading() else {
             // Throw the underlying error unwrapped so retry logic
             // sees -11838 instead of a PregenError it rethrows.
@@ -850,7 +1561,9 @@ enum PregenTranscriber {
             }
             let inferSec = Date().timeIntervalSince(chunkT0)
             let audioSec = Double(samples.count) / 16000.0
-            let doneSec = Double(totalSamples) / 16000.0
+            // Absolute position for progress/log; cue offsets
+            // stay relative to the seek point (build 43).
+            let doneSec = seekSec + Double(totalSamples) / 16000.0
             let pct = (duration.isFinite && duration > 0)
                 ? Int(min(100, doneSec / duration * 100)) : -1
             var newCues: [PregenCue] = []
@@ -868,7 +1581,7 @@ enum PregenTranscriber {
             // chunk's cues while the next chunk recognizes.
             if !newCues.isEmpty { onCues(newCues) }
             if duration.isFinite, duration > 0 {
-                progress(min(0.85, 0.85 * Double(totalSamples) / 16000.0 / duration))
+                progress(min(0.85, 0.85 * (seekSec + Double(totalSamples) / 16000.0) / duration))
             }
         }
 
@@ -961,6 +1674,156 @@ enum PregenTranscriber {
 }
 
 
+/// Build 43 protocol 0.3 audio download outcome: either a
+/// complete ADTS file with its sync offset, or a fallback
+/// reason (404 / sync untrusted / network) for the caller to
+/// run the build-42 local extraction instead.
+enum PregenServerAudioOutcome {
+    case downloaded(offsetSec: Double, durationSec: Double?, bytes: Int)
+    case fallback(String)
+}
+
+/// Streaming delegate for GET /api/audio (build 43): verifies
+/// status + X-Yuanku-Audio-Sync-Trusted in the response
+/// headers BEFORE accepting the body (untrusted sync aborts
+/// immediately, no wasted bandwidth), then appends ADTS data
+/// to the temp file as it arrives. Header name variants are
+/// accepted for offset/duration, but sync-trusted must be
+/// present and true -- missing counts as untrusted, because
+/// silently mis-synced subtitles are worse than the slower
+/// local path.
+final class PregenServerAudioDelegate: NSObject, URLSessionDataDelegate {
+    let destination: URL
+    let isCancelled: () -> Bool
+    let progress: (Int, Int64, Double?) -> Void
+    var continuation: CheckedContinuation<PregenServerAudioOutcome, Error>?
+    var task: URLSessionDataTask?
+    private var handle: FileHandle?
+    private var bytes = 0
+    private var offsetSec: Double?
+    private var durationSec: Double?
+    private var fallbackReason: String?
+    private var gateCancelled = false
+    private var finished = false
+    private let lock = NSLock()
+
+    init(destination: URL, isCancelled: @escaping () -> Bool,
+         progress: @escaping (Int, Int64, Double?) -> Void) {
+        self.destination = destination
+        self.isCancelled = isCancelled
+        self.progress = progress
+    }
+
+    func markGateCancelled() {
+        lock.lock(); gateCancelled = true; lock.unlock()
+    }
+    private var isGateCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }; return gateCancelled
+    }
+
+    private func finish(_ result: Result<PregenServerAudioOutcome, Error>) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        try? handle?.close()
+        handle = nil
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            fallbackReason = "non-http response"
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 200 else {
+            fallbackReason = "http \(http.statusCode)"
+            completionHandler(.cancel)
+            return
+        }
+        func header(_ names: [String]) -> String? {
+            for name in names {
+                if let value = http.value(forHTTPHeaderField: name) {
+                    return value.trimmingCharacters(in: .whitespaces)
+                }
+            }
+            return nil
+        }
+        let trustedText = header(["X-Yuanku-Audio-Sync-Trusted",
+                                  "X-Yuanku-Sync-Trusted",
+                                  "Sync-Trusted"])?.lowercased()
+        guard trustedText == "true" || trustedText == "1"
+                || trustedText == "yes" else {
+            fallbackReason = "sync-trusted=\(trustedText ?? "missing")"
+            completionHandler(.cancel)
+            return
+        }
+        offsetSec = header(["X-Yuanku-Audio-Offset-Sec",
+                            "X-Yuanku-Offset-Sec",
+                            "X-Yuanku-Audio-Offset"]).flatMap(Double.init)
+        durationSec = header(["X-Yuanku-Audio-Duration-Sec",
+                              "X-Yuanku-Audio-Duration",
+                              "X-Yuanku-Duration-Sec",
+                              "X-Yuanku-Duration"]).flatMap(Double.init)
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        handle = try? FileHandle(forWritingTo: destination)
+        guard handle != nil else {
+            fallbackReason = "cannot create temp file"
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        if isCancelled() || isGateCancelled {
+            dataTask.cancel()
+            return
+        }
+        do {
+            try handle?.write(contentsOf: data)
+        } catch {
+            fallbackReason = "temp write failed"
+            dataTask.cancel()
+            return
+        }
+        bytes += data.count
+        progress(bytes, dataTask.response?.expectedContentLength ?? -1,
+                 durationSec)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if isCancelled() || isGateCancelled {
+            finish(.failure(PregenError.cancelled))
+            return
+        }
+        if let fallbackReason {
+            finish(.success(.fallback(fallbackReason)))
+            return
+        }
+        if let error {
+            let ns = error as NSError
+            finish(.success(.fallback(
+                "download domain=\(ns.domain) code=\(ns.code)")))
+            return
+        }
+        // Offset header absent: the stream is trusted to start
+        // at the requested resume point; caller substitutes it
+        // via offsetSec == nil -> handled below with -1 marker
+        // replaced by resumeSec in serverAudioTranscribe.
+        finish(.success(.downloaded(offsetSec: offsetSec ?? -1,
+                                     durationSec: durationSec,
+                                     bytes: bytes)))
+    }
+}
+
 /// URLSession download delegate for the pregen full-download
 /// fallback: progress + cancellation + synchronous temp move.
 final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
@@ -972,7 +1835,17 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private var moveError: Error?
     private(set) var resumeData: Data?
     private var finished = false
+    private var gateCancelled = false
     private let lock = NSLock()
+
+    /// Build 43: IO pause gate cancelled the job; distinct
+    /// from a network drop so downloadFile does not retry.
+    func markGateCancelled() {
+        lock.lock(); gateCancelled = true; lock.unlock()
+    }
+    var isGateCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }; return gateCancelled
+    }
 
     init(destination: URL, isCancelled: @escaping () -> Bool,
          progress: @escaping (Double) -> Void) {
@@ -1023,7 +1896,9 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
             resumeData = (error as NSError)
                 .userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         }
-        if isCancelled() { finish(.failure(PregenError.cancelled)); return }
+        if isCancelled() || isGateCancelled {
+            finish(.failure(PregenError.cancelled)); return
+        }
         if let moveError { finish(.failure(moveError)); return }
         if let error { finish(.failure(error)); return }
         finish(.success(()))

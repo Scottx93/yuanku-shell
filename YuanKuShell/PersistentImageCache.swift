@@ -5,7 +5,9 @@ import CryptoKit
 import Network
 import WebKit
 
-/// Persistent image cache (protocol 0.2, build 42).
+/// Persistent image cache (protocol 0.2, build 42;
+/// build 43 wires it into the 资源库 web list, see
+/// PersistentImageCacheSchemeHandler below).
 ///
 /// Long-lived on-device cache for exactly two image kinds declared by
 /// the server handshake (`GET /api/capabilities` ->
@@ -57,6 +59,16 @@ final class PersistentImageCache: ObservableObject {
     /// Monotonic token so a clearAll / server switch invalidates any
     /// in-flight run before it can write files back.
     private var runToken = 0
+    /// Build 43 web-list ensure gate: at most 4 on-demand
+    /// fetches at once, deduped by kind|key, so a list page
+    /// full of cache misses cannot flood the server (the
+    /// background prefetch is already fetching the same set;
+    /// by the time a queued ensure runs the file usually
+    /// exists and fetch() skips it as recently validated).
+    private var ensureInFlight: [String: (token: UUID,
+                                          task: Task<URL?, Never>)] = [:]
+    private var ensureActive = 0
+    private var ensureWaiters: [CheckedContinuation<Void, Never>] = []
     /// Hash of the most recently started server, for the synchronous
     /// cached-file lookups below (persisted so lookups work before
     /// the first `start` of a launch).
@@ -183,13 +195,86 @@ final class PersistentImageCache: ObservableObject {
     }
 
     private func cachedFileURL(key: String) -> URL? {
-        guard let hash = currentServerHash else { return nil }
+        guard let hash = currentServerHash,
+              let url = Self.cachedFileURL(key: key, serverHash: hash)
+        else { return nil }
+        Task { [engine] in await engine.touch(key: key, serverHash: hash) }
+        return url
+    }
+
+    /// Build 43: synchronous, nonisolated cache-file lookup for
+    /// the yuanku-cache:// scheme handler, whose callbacks are
+    /// not on this actor. Reads the persisted server hash
+    /// (written by `start` via currentServerHash's didSet);
+    /// the key is only ever hashed into a file name, so a
+    /// hostile rel/file cannot escape the cache directory.
+    nonisolated static func cachedFileURL(key: String,
+                                          serverHash hash: String) -> URL? {
         let url = PersistentImageCacheEngine.rootDirectory()
             .appendingPathComponent(hash, isDirectory: true)
             .appendingPathComponent(PersistentImageCacheEngine.fileName(forKey: key))
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        Task { [engine] in await engine.touch(key: key, serverHash: hash) }
         return url
+    }
+
+    nonisolated static func cachedCoverFileURL(rel: String) -> URL? {
+        guard let hash = UserDefaults.standard
+            .string(forKey: "persistentImageCacheServerHash") else { return nil }
+        return cachedFileURL(key: "cover|" + rel, serverHash: hash)
+    }
+
+    nonisolated static func cachedPhotoFileURL(file: String) -> URL? {
+        guard let hash = UserDefaults.standard
+            .string(forKey: "persistentImageCacheServerHash"),
+              let normalized = normalizePhotoFile(file) else { return nil }
+        return cachedFileURL(key: "photo|" + normalized, serverHash: hash)
+    }
+
+    /// Build 43: on-demand ensure for one web-list image the
+    /// page just showed and the cache missed. Deduped and
+    /// concurrency-capped (see ensureInFlight); nil when the
+    /// handshake has not run yet, the fetch fails, or the
+    /// server has no such image (404) -- the page simply
+    /// keeps its original URL in every nil case.
+    func ensureForWeb(kind: String, key: String) async -> URL? {
+        let id = kind + "|" + key
+        if let existing = ensureInFlight[id] {
+            return await existing.task.value
+        }
+        let token = UUID()
+        let task = Task<URL?, Never> { [weak self] in
+            guard let self else { return nil }
+            await self.acquireEnsureSlot()
+            let url = kind == "cover"
+                ? await self.ensureCoverCached(rel: key)
+                : await self.ensurePhotoCached(file: key)
+            self.releaseEnsureSlot()
+            return url
+        }
+        ensureInFlight[id] = (token, task)
+        let url = await task.value
+        if ensureInFlight[id]?.token == token {
+            ensureInFlight.removeValue(forKey: id)
+        }
+        return url
+    }
+
+    private func acquireEnsureSlot() async {
+        if ensureActive < 4 {
+            ensureActive += 1
+            return
+        }
+        await withCheckedContinuation { ensureWaiters.append($0) }
+    }
+
+    private func releaseEnsureSlot() {
+        // Hand the slot straight to the next waiter (the
+        // active count is unchanged); only shrink when idle.
+        if ensureWaiters.isEmpty {
+            ensureActive = max(0, ensureActive - 1)
+        } else {
+            ensureWaiters.removeFirst().resume()
+        }
     }
 
     // MARK: - Helpers

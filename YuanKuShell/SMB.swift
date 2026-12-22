@@ -1002,6 +1002,14 @@ struct SMBBrowseView: View {
     @State private var renameText = ""
     @State private var deleteEntry: SMBEntry?
     @State private var opError = ""
+    // Build 43 batch subtitle generation: multi-select mode
+    // over this folder's videos. Selection is by entry name
+    // (unique within a folder); generatedNames marks videos
+    // that already have a local track (badge + 全选跳过).
+    @State private var selecting = false
+    @State private var selectedNames: Set<String> = []
+    @State private var generatedNames: Set<String> = []
+    @State private var batchQueuedCount: Int?
     @AppStorage("smbFolderSort") private var sortRaw = SMBFolderSort.name.rawValue
     @AppStorage("smbFolderDescending") private var descending = false
 
@@ -1165,13 +1173,29 @@ struct SMBBrowseView: View {
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
+                        .disabled(selecting)
+                        .opacity(selecting ? 0.5 : 1)
                         .accessibilityLabel("文件夹，\(entry.name)")
-                        .accessibilityHint("打开这个文件夹")
+                        .accessibilityHint(selecting ? "多选模式下不能打开文件夹" : "打开这个文件夹")
                         .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
                     } else if entry.isVideo {
-                        Button { play(entry) } label: {
+                        Button {
+                            if selecting { toggleSelection(entry) }
+                            else { play(entry) }
+                        } label: {
                             HStack(spacing: 12) {
+                                if selecting {
+                                    Image(systemName: generatedNames.contains(entry.name)
+                                          ? "captions.bubble.fill"
+                                          : (selectedNames.contains(entry.name)
+                                             ? "checkmark.circle.fill" : "circle"))
+                                        .font(.title3)
+                                        .foregroundStyle(selectedNames.contains(entry.name)
+                                                         ? Color.accentColor : Color.secondary)
+                                        .frame(width: 28)
+                                        .accessibilityHidden(true)
+                                }
                                 if let share {
                                     SMBThumbnailView(config: config, share: share,
                                                      path: SMBClient.join(path, entry.name),
@@ -1179,16 +1203,27 @@ struct SMBBrowseView: View {
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.name).foregroundStyle(.primary).lineLimit(2)
-                                    Text(metaText(entry))
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    HStack(spacing: 6) {
+                                        Text(metaText(entry))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        if generatedNames.contains(entry.name) {
+                                            Text("已有字幕")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
                                 Spacer(minLength: 0)
                             }
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
+                            .opacity(selecting && generatedNames.contains(entry.name) ? 0.55 : 1)
                         }
-                        .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))")
-                        .accessibilityHint("播放这个视频")
+                        .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))\(generatedNames.contains(entry.name) ? "，已有字幕" : "")\(selecting ? (selectedNames.contains(entry.name) ? "，已选" : "，未选") : "")")
+                        .accessibilityHint(selecting
+                            ? (generatedNames.contains(entry.name)
+                               ? "已有字幕，全选时会跳过" : "点按勾选或取消")
+                            : "播放这个视频")
                         .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
                     } else {
@@ -1204,6 +1239,7 @@ struct SMBBrowseView: View {
                             Spacer(minLength: 0)
                         }
                         .frame(minHeight: 44)
+                        .opacity(selecting ? 0.5 : 1)
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("文件，\(entry.name)，\(metaText(entry))，不支持播放")
                         .accessibilityActions { fileAccessibilityActions(entry) }
@@ -1246,10 +1282,45 @@ struct SMBBrowseView: View {
         } message: {
             Text(opError)
         }
+        .alert("已加入生成队列", isPresented: Binding(
+            get: { batchQueuedCount != nil },
+            set: { if !$0 { batchQueuedCount = nil } })) {
+            Button("好", role: .cancel) { batchQueuedCount = nil }
+        } message: {
+            Text("\(batchQueuedCount ?? 0) 个视频将依次生成字幕，可在「任务」页查看进度。已有字幕的已跳过。")
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .yuankuLocalSubtitlesChanged)) { _ in
+            refreshGenerated()
+        }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索当前文件夹")
         .toolbar {
+            if selecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") {
+                        selecting = false
+                        selectedNames = []
+                    }
+                    .frame(minHeight: 44)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("全选本页") { selectAllDisplayed() }
+                        .frame(minHeight: 44)
+                        .disabled(selectableVideos.isEmpty)
+                }
+            } else {
+            if share != nil && !videos.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("选择") {
+                        selecting = true
+                        refreshGenerated()
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityHint("多选视频批量生成字幕")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Section {
@@ -1287,6 +1358,27 @@ struct SMBBrowseView: View {
                 }
                 .accessibilityLabel("排序与刷新")
             }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                HStack(spacing: 16) {
+                    Text("已选 \(selectedNames.count)")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityLabel("已选 \(selectedNames.count) 个视频")
+                    Spacer()
+                    Button("全选本页") { selectAllDisplayed() }
+                        .frame(minHeight: 44)
+                        .disabled(selectableVideos.isEmpty)
+                    Button("开始生成") { startBatchGeneration() }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                        .disabled(selectedNames.isEmpty)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
         }
         .refreshable { await load() }
         .task { await load() }
@@ -1297,6 +1389,17 @@ struct SMBBrowseView: View {
 
     @ViewBuilder
     private func fileMenu(_ entry: SMBEntry) -> some View {
+        if entry.isVideo && share != nil && !selecting {
+            Button {
+                selecting = true
+                refreshGenerated()
+                if !generatedNames.contains(entry.name) {
+                    selectedNames = [entry.name]
+                }
+            } label: {
+                Label("多选生成字幕", systemImage: "checklist")
+            }
+        }
         Button {
             renameText = entry.name
             renameEntry = entry
@@ -1313,6 +1416,15 @@ struct SMBBrowseView: View {
     /// VoiceOver equivalent of the long-press file menu.
     @ViewBuilder
     private func fileAccessibilityActions(_ entry: SMBEntry) -> some View {
+        if entry.isVideo && share != nil && !selecting {
+            Button("多选生成字幕") {
+                selecting = true
+                refreshGenerated()
+                if !generatedNames.contains(entry.name) {
+                    selectedNames = [entry.name]
+                }
+            }
+        }
         Button("重命名") {
             renameText = entry.name
             renameEntry = entry
@@ -1385,6 +1497,128 @@ struct SMBBrowseView: View {
             errorText = SMBClient.friendlyError(error)
         }
         loading = false
+        selectedNames.formIntersection(Set(entries.map(\.name)))
+        refreshGenerated()
+    }
+
+    // MARK: Build 43 batch subtitle generation
+
+    /// Videos on this page （当前排序/搜索结果） that can still
+    /// be queued: already-generated ones are marked and
+    /// 全选本页 skips them.
+    private var selectableVideos: [SMBEntry] {
+        videos.filter { !generatedNames.contains($0.name) }
+    }
+
+    private func toggleSelection(_ entry: SMBEntry) {
+        guard !generatedNames.contains(entry.name) else { return }
+        if selectedNames.contains(entry.name) {
+            selectedNames.remove(entry.name)
+        } else {
+            selectedNames.insert(entry.name)
+        }
+    }
+
+    private func selectAllDisplayed() {
+        selectedNames.formUnion(selectableVideos.map(\.name))
+    }
+
+    /// Same PlaylistItem construction play() uses, so batch
+    /// items carry identical url/region/SMB fields.
+    private func playlistItem(for entry: SMBEntry,
+                              share: String) -> PlaylistItem {
+        let videoPath = SMBClient.join(path, entry.name)
+        var comps = URLComponents()
+        comps.scheme = "yuanku-smb"
+        comps.host = config.id.uuidString
+        comps.path = "/" + share + "/" + videoPath
+        let url = comps.url ?? URL(string: "yuanku-smb://\(config.id.uuidString)")!
+        return PlaylistItem(
+            url: url, title: entry.name,
+            region: SMBClient.region(config: config, share: share,
+                                     path: path, name: entry.name),
+            smbServerID: config.id, smbShare: share,
+            smbPath: videoPath, smbSize: entry.size)
+    }
+
+    /// Mark videos that already have a local subtitle track.
+    /// Two identities are checked: the player's
+    /// "smb:<server>|<share>|<path>" (single-video generation)
+    /// and the yuanku-smb:// placeholder URL that
+    /// PregenManager.advanceBatch currently keys batch tracks
+    /// by (next.rel ?? next.url). Checking both keeps the
+    /// badge / 全选跳过 correct whichever path generated the
+    /// track; aligning advanceBatch to the smb: identity is
+    /// a LiveTranslate change outside this file (build 43).
+    private func refreshGenerated() {
+        guard let share else {
+            generatedNames = []
+            return
+        }
+        let candidates = entries
+            .filter { !$0.isDirectory && $0.isVideo }
+            .map { entry in
+                (name: entry.name,
+                 playerID: "smb:\(config.id.uuidString)|\(share)|\(SMBClient.join(path, entry.name))",
+                 batchID: playlistItem(for: entry, share: share)
+                    .url.absoluteString)
+            }
+        guard !candidates.isEmpty else {
+            generatedNames = []
+            return
+        }
+        Task.detached(priority: .utility) {
+            let index = PregenSubtitleCache.localIndex()
+            let hit = Set(candidates.filter {
+                PregenSubtitleCache.hasLocalTrack(videoID: $0.playerID,
+                                                 index: index)
+                    || PregenSubtitleCache.hasLocalTrack(
+                        videoID: $0.batchID, index: index)
+            }.map(\.name))
+            await MainActor.run { generatedNames = hit }
+        }
+    }
+
+    /// Queue the selection through the same batch pipeline as
+    /// the 资源库 list multi-select (PregenManager.startBatch;
+    /// BatchItem mirrors the web bridge's construction plus
+    /// the SMB fields). Order follows the page; selections
+    /// hidden by the current search are appended. Capped at
+    /// 500 like the web bridge. Already-generated videos are
+    /// filtered here and again inside startBatch.
+    private func startBatchGeneration() {
+        guard let share else { return }
+        let onPage = displayed.filter {
+            $0.isVideo && selectedNames.contains($0.name)
+                && !generatedNames.contains($0.name)
+        }
+        let onPageNames = Set(onPage.map(\.name))
+        let offPage = entries.filter {
+            $0.isVideo && selectedNames.contains($0.name)
+                && !generatedNames.contains($0.name)
+                && !onPageNames.contains($0.name)
+        }
+        let chosen = Array((onPage + offPage).prefix(500))
+        guard !chosen.isEmpty else { return }
+        let items = chosen.map { entry in
+            PregenManager.BatchItem(
+                url: playlistItem(for: entry, share: share)
+                    .url.absoluteString,
+                title: entry.name,
+                region: SMBClient.region(config: config, share: share,
+                                         path: path, name: entry.name),
+                rel: nil,
+                smbServerID: config.id.uuidString,
+                smbShare: share,
+                smbPath: SMBClient.join(path, entry.name),
+                smbSize: entry.size)
+        }
+        AppLog.write("pregen",
+                     "smb batch queued from browse count=\(items.count) share=\(share)")
+        PregenManager.shared.startBatch(items)
+        batchQueuedCount = items.count
+        selecting = false
+        selectedNames = []
     }
 
     private func play(_ entry: SMBEntry) {
@@ -1392,18 +1626,7 @@ struct SMBBrowseView: View {
         SMBThumbnails.cancelAll()
         SMBStreaming.cancelLoaders()
         AppLog.write("player", "smb play name=\(entry.name) size=\(entry.size)")
-        playlist = videos.map { video in
-            let videoPath = SMBClient.join(path, video.name)
-            var comps = URLComponents()
-            comps.scheme = "yuanku-smb"
-            comps.host = config.id.uuidString
-            comps.path = "/" + share + "/" + videoPath
-            let url = comps.url ?? URL(string: "yuanku-smb://\(config.id.uuidString)")!
-            return PlaylistItem(
-                url: url, title: video.name,
-                region: SMBClient.region(config: config, share: share, path: path, name: video.name),
-                smbServerID: config.id, smbShare: share, smbPath: videoPath, smbSize: video.size)
-        }
+        playlist = videos.map { playlistItem(for: $0, share: share) }
         let chosen = playlist.first { $0.title == entry.name }
         // Wait for the SMB connection to answer before
         // presenting, and let the playlist state land first:

@@ -17,64 +17,20 @@ private extension View {
     }
 }
 
-/// Build 42 settings group icons: 38×38 black rounded square,
-/// white line/fill glyph (same tile as the 源库 card).
-private struct SettingsIconTile<Content: View>: View {
-    @ViewBuilder var content: () -> Content
+/// Build 43 settings glyphs: plain monochrome SF Symbols, no
+/// black tile/background (build 42's 38x38 black squares are
+/// gone). `.primary` is pure white on the dark grouped rows
+/// and pure black on light ones, so the glyph stays visible
+/// in both appearances; one style for 字幕 / 播放 / 源库 /
+/// 外观 / App 日志.
+private struct SettingsGlyph: View {
+    var systemName: String
     var body: some View {
-        ZStack { content() }
-            .frame(width: 38, height: 38)
-            .background(Color.black, in: RoundedRectangle(cornerRadius: 9))
+        Image(systemName: systemName)
+            .font(.system(size: 20, weight: .regular))
+            .foregroundStyle(.primary)
+            .frame(width: 30, height: 30)
             .accessibilityHidden(true)
-    }
-}
-
-/// 源库 C 版图标：黑底白线 Y（两斜线汇合 + 竖线），自绘 Path。
-private struct YuanKuYIcon: View {
-    var body: some View {
-        SettingsIconTile {
-            Path { p in
-                p.move(to: CGPoint(x: 11, y: 10))
-                p.addLine(to: CGPoint(x: 19, y: 19))
-                p.addLine(to: CGPoint(x: 27, y: 10))
-                p.move(to: CGPoint(x: 19, y: 19))
-                p.addLine(to: CGPoint(x: 19, y: 29))
-            }
-            .stroke(Color.white,
-                    style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
-            .frame(width: 38, height: 38)
-        }
-    }
-}
-
-/// 字幕图标：黑底白线字幕框（圆角矩形 + 两条横线）。
-private struct SubtitleGroupIcon: View {
-    var body: some View {
-        SettingsIconTile {
-            ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(Color.white, lineWidth: 2.2)
-                    .frame(width: 24, height: 17)
-                VStack(alignment: .leading, spacing: 3.5) {
-                    Capsule().fill(Color.white).frame(width: 14, height: 2.2)
-                    Capsule().fill(Color.white).frame(width: 9, height: 2.2)
-                }
-                .frame(width: 24, alignment: .leading)
-                .padding(.leading, 4)
-            }
-        }
-    }
-}
-
-/// 播放图标：黑底白三角。
-private struct PlaybackGroupIcon: View {
-    var body: some View {
-        SettingsIconTile {
-            Image(systemName: "play.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.white)
-                .offset(x: 1)
-        }
     }
 }
 
@@ -810,7 +766,6 @@ struct SettingsTabView: View {
     @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var pregenManager = PregenManager.shared
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmClearPersistentImages = false
     @State private var sourceToRemove: String = ""
@@ -852,92 +807,93 @@ struct SettingsTabView: View {
 
     var body: some View {
         NavigationStack {
-        ZStack {
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color(red: 0.05, green: 0.07, blue: 0.11),
-                       Color(red: 0.08, green: 0.08, blue: 0.12),
-                       Color(red: 0.11, green: 0.07, blue: 0.10)]
-                    : [Color(red: 0.86, green: 0.93, blue: 0.98),
-                       Color(red: 0.96, green: 0.95, blue: 0.98),
-                       Color(red: 0.99, green: 0.92, blue: 0.94)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            ).ignoresSafeArea()
+        // Build 43: native inset-grouped List (system row
+        // height / separators / materials, Liquid Glass on
+        // iOS 27) instead of the build 42 gradient + custom
+        // cards with big black blocks. 客户端 / 媒体服务器
+        // are native section headers, so the large 设置 title
+        // is no longer clipped by the navigation bar (the
+        // toolbar background is left to the system). Every
+        // entry from build 42 is kept exactly once: 字幕管理
+        // only in the 字幕 group, 任务小窗 only in the 播放
+        // group, 原文对照 name unchanged; 字幕 / 播放 / 源库
+        // stay folded groups.
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        SettingsGlyph(systemName: "circle.lefthalf.filled")
+                        Text("外观").font(.headline)
+                    }
+                    Picker("外观模式", selection: $appearanceMode) {
+                        Text("跟随系统").tag("system")
+                        Text("浅色").tag("light")
+                        Text("夜间").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(minHeight: 44)
+                    Text("同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    categoryHeader("客户端", "")
+                collapsibleHeader(title: "字幕",
+                                  subtitle: "翻译、原文对照与模型",
+                                  expanded: showSubtitleSettings,
+                                  systemName: "captions.bubble.fill") {
+                    withAnimation(reduceMotion ? nil : .default) {
+                        showSubtitleSettings.toggle()
+                    }
+                }
 
-                    card {
-                        Label("外观", systemImage: "circle.lefthalf.filled").font(.headline)
-                        Picker("外观模式", selection: $appearanceMode) {
-                            Text("跟随系统").tag("system")
-                            Text("浅色").tag("light")
-                            Text("夜间").tag("dark")
+                if showSubtitleSettings {
+                    Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
+                    Toggle("原文对照", isOn: $showOriginalSubtitle)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
+                    Button { showPregenManage = true } label: {
+                        HStack(spacing: 12) {
+                            Text("字幕管理").foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                                .accessibilityHidden(true)
                         }
-                        .pickerStyle(.segmented)
                         .frame(minHeight: 44)
-                                                Text("同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
+                        .contentShape(Rectangle())
                     }
-
-                    collapsibleHeader(title: "字幕",
-                                      subtitle: "翻译、原文对照与模型",
-                                      expanded: showSubtitleSettings,
-                                      icon: { SubtitleGroupIcon() }) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showSubtitleSettings.toggle()
+                    .buttonStyle(.plain)
+                    .accessibilityHint("管理本机已生成的字幕")
+                    Button { showAISubtitles = true } label: {
+                        HStack(spacing: 12) {
+                            Text("端侧翻译模型").foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                                .accessibilityHidden(true)
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("管理识别与翻译模型")
+                }
 
-                    if showSubtitleSettings {
-                    card {
-                        Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                            .font(.body).higTextTapTarget()
-                            .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
-                        Toggle("原文对照", isOn: $showOriginalSubtitle)
-                            .font(.body).higTextTapTarget()
-                            .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
-                        Button { showPregenManage = true } label: {
-                            HStack(spacing: 12) {
-                                Text("字幕管理").foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("管理本机已生成的字幕")
-                        Button { showAISubtitles = true } label: {
-                            HStack(spacing: 12) {
-                                Text("端侧翻译模型").foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint("管理识别与翻译模型")
+                collapsibleHeader(title: "播放",
+                                  subtitle: "视频小窗与任务小窗",
+                                  expanded: showPlaybackSettings,
+                                  systemName: "play.fill") {
+                    withAnimation(reduceMotion ? nil : .default) {
+                        showPlaybackSettings.toggle()
                     }
-                    }
+                }
 
-                    collapsibleHeader(title: "播放",
-                                      subtitle: "视频小窗与任务小窗",
-                                      expanded: showPlaybackSettings,
-                                      icon: { PlaybackGroupIcon() }) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showPlaybackSettings.toggle()
-                        }
-                    }
-
-                    if showPlaybackSettings {
-                    card {
-                        Toggle("视频小窗", isOn: $videoPiPEnabled)
-                            .font(.body).higTextTapTarget()
-                            .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+                if showPlaybackSettings {
+                    Toggle("视频小窗", isOn: $videoPiPEnabled)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+                    VStack(alignment: .leading, spacing: 4) {
                         Toggle("任务小窗", isOn: $pregenPiPEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
@@ -946,65 +902,65 @@ struct SettingsTabView: View {
                             }
                         Text("关闭任务小窗后，切后台无法保持生成持续。")
                             .font(.footnote).foregroundColor(.secondary)
-
-                        Divider()
-
-                        Text("缓存管理").font(.subheadline.weight(.semibold))
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("持久图片").foregroundColor(.primary)
-                                if !persistentImages.detailText.isEmpty {
-                                    Text(persistentImages.detailText)
-                                        .font(.footnote).foregroundColor(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Text(persistentImages.usageText)
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                        .frame(minHeight: 44)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
-                        Button("清理持久图片", role: .destructive) {
-                            confirmClearPersistentImages = true
-                        }
-                        .higTextTapTarget()
                     }
+                    .padding(.vertical, 4)
+                    Text("缓存管理").font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("持久图片").foregroundColor(.primary)
+                            if !persistentImages.detailText.isEmpty {
+                                Text(persistentImages.detailText)
+                                    .font(.footnote).foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Text(persistentImages.usageText)
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
                     .onAppear {
                         persistentImages.start(serverURL: serverURL)
                         persistentImages.refreshUsage()
                     }
+                    Button("清理持久图片", role: .destructive) {
+                        confirmClearPersistentImages = true
                     }
+                    .higTextTapTarget()
+                }
 
-                    card {
-                        Button { showAppLog = true } label: {
-                            HStack(spacing: 12) {
-                                Label("App 日志", systemImage: "doc.text.magnifyingglass").font(.headline)
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                Button { showAppLog = true } label: {
+                    HStack(spacing: 12) {
+                        SettingsGlyph(systemName: "doc.text.magnifyingglass")
+                        Text("App 日志").font(.headline).foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                            .accessibilityHidden(true)
                     }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("客户端")
+            }
 
-                    categoryHeader("媒体服务器", "与网页设置同步。")
-
-                    collapsibleHeader(title: "源库",
-                                      subtitle: serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL,
-                                      expanded: showYuanKuSettings,
-                                      icon: { YuanKuYIcon() }) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showYuanKuSettings.toggle()
-                        }
+            Section {
+                collapsibleHeader(title: "源库",
+                                  subtitle: serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL,
+                                  expanded: showYuanKuSettings,
+                                  systemName: "archivebox.fill") {
+                    withAnimation(reduceMotion ? nil : .default) {
+                        showYuanKuSettings.toggle()
                     }
+                }
 
-                    if showYuanKuSettings {
-                    card {
-                        Label("源库服务器地址", systemImage: "externaldrive.fill").font(.headline)
+                if showYuanKuSettings {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("源库服务器地址").font(.headline)
                         TextField("如 192.168.1.10:8765", text: $draft)
                             .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
                             .textContentType(.URL)
@@ -1022,10 +978,10 @@ struct SettingsTabView: View {
                                 .higTextTapTarget()
                         }
                     }
+                    .padding(.vertical, 4)
 
-
-                    card {
-                        Label(meRole == "admin" ? "用户管理" : "账号", systemImage: "person.2").font(.headline)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(meRole == "admin" ? "用户管理" : "账号").font(.headline)
                         if meName.isEmpty {
                             Text("电脑开机并在资源库登录后显示账号。").font(.footnote).foregroundColor(.secondary)
                         } else {
@@ -1036,9 +992,10 @@ struct SettingsTabView: View {
                                 .higTextTapTarget()
                         }
                     }
+                    .padding(.vertical, 4)
 
-                    card {
-                        Label("语言 / Language", systemImage: "globe").font(.headline)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("语言 / Language").font(.headline)
                         Picker("语言", selection: $language) {
                             Text("中文").tag("zh")
                             Text("English").tag("en")
@@ -1048,11 +1005,12 @@ struct SettingsTabView: View {
                         .onChange(of: language) { newValue in Task { await setLanguage(newValue) } }
                         Text("与网页设置同步，保存在服务端。").font(.footnote).foregroundColor(.secondary)
                     }
+                    .padding(.vertical, 4)
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
                     // 来源文件夹与重新扫描在服务端。
-                    card {
-                        Label("媒体来源", systemImage: "folder").font(.headline)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("媒体来源").font(.headline)
                         if meRole != "user" {
                         Text("来源文件夹").font(.subheadline.weight(.semibold))
                         if sources.isEmpty {
@@ -1093,9 +1051,11 @@ struct SettingsTabView: View {
                             Text("来源文件夹由管理员在服务端管理。").font(.footnote).foregroundColor(.secondary)
                         }
                     }
+                    .padding(.vertical, 4)
 
-                    if meRole != "user" { card {
-                        Label("数据备份", systemImage: "clock.arrow.circlepath").font(.headline)
+                    if meRole != "user" {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("数据备份").font(.headline)
                         if !backupInfo.isEmpty {
                             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
                         }
@@ -1123,10 +1083,12 @@ struct SettingsTabView: View {
                         }
                         Text("含图片、评价、标签和封面。")
                             .font(.footnote).foregroundColor(.secondary)
-                    } }
+                    }
+                    .padding(.vertical, 4)
+                    }
 
-                    card {
-                        Label("如何用 Muse 操作", systemImage: "doc.on.doc.fill").font(.headline)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("如何用 Muse 操作").font(.headline)
                         Text("复制给你的 Muse 即可；尖括号换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
@@ -1144,31 +1106,35 @@ struct SettingsTabView: View {
                         }
                         .font(.body).frame(minHeight: 44)
                     }
-
-                    }
-
-                    HStack(spacing: 6) {
-                        Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
-                        Text("·")
-                        Button("开源许可") { showLicenses = true }
-                            .buttonStyle(.plain)
-                            .higTextTapTarget()
-                    }
-                    .font(.footnote).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 4)
+                    .padding(.vertical, 4)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 24)
+            } header: {
+                Text("媒体服务器")
+            } footer: {
+                Text("与网页设置同步。")
             }
-            // Pull-to-refresh (user 2026-12-21): both 资源库 and
-            // 设置 refresh by pulling down at the top, instead of
-            // force-refreshing on every tab switch.
-            .refreshable { await forceRefresh() }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbarBackground(.hidden, for: .navigationBar)
+
+            Section {
+                HStack(spacing: 6) {
+                    Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                    Text("·")
+                    Button("开源许可") { showLicenses = true }
+                        .buttonStyle(.plain)
+                        .higTextTapTarget()
+                }
+                .font(.footnote).foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            }
         }
+        .listStyle(.insetGrouped)
+        // Pull-to-refresh (user 2026-12-21): both 资源库 and
+        // 设置 refresh by pulling down at the top, instead of
+        // force-refreshing on every tab switch.
+        .refreshable { await forceRefresh() }
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
         .confirmationDialog(
             "清理持久图片？",
             isPresented: $confirmClearPersistentImages,
@@ -1519,61 +1485,36 @@ struct SettingsTabView: View {
         }
     }
 
-    // 设置大类标题 (user 2026-12-21): 客户端在上、服务端在下。
-    private func categoryHeader(_ title: String, _ note: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.title2.weight(.bold))
-            if !note.isEmpty {
-                Text(note).font(.footnote).foregroundColor(.secondary)
-            }
-        }
-        .padding(.top, 10)
-    }
-
-    /// Build 42 folded group card （字幕 / 播放 / 源库）: 38×38
-    /// black icon tile + title + subtitle + chevron; tapping
-    /// expands the group's settings card below, tapping again
-    /// collapses. Starts collapsed; callers animate with
-    /// reduceMotion respected.
-    private func collapsibleHeader<Icon: View>(
+    /// Build 43 folded group row （字幕 / 播放 / 源库）: plain
+    /// SF glyph + title + subtitle + chevron as one native
+    /// List row; tapping expands the group's rows below it in
+    /// the same section, tapping again collapses. Starts
+    /// collapsed; callers animate with reduceMotion respected.
+    private func collapsibleHeader(
         title: String, subtitle: String, expanded: Bool,
-        @ViewBuilder icon: () -> Icon,
+        systemName: String,
         action: @escaping () -> Void
     ) -> some View {
-        card {
-            Button(action: action) {
-                HStack(spacing: 12) {
-                    icon()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title).font(.headline).foregroundColor(.primary)
-                        Text(subtitle)
-                            .font(.footnote).foregroundColor(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                        .accessibilityHidden(true)
+        Button(action: action) {
+            HStack(spacing: 12) {
+                SettingsGlyph(systemName: systemName)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).foregroundColor(.primary)
+                    Text(subtitle)
+                        .font(.footnote).foregroundColor(.secondary).lineLimit(1)
                 }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                Spacer()
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title)
-            .accessibilityValue(expanded ? "已展开" : "已收起")
-            .accessibilityHint(expanded ? "点按收起" : "点按展开")
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-    }
-
-    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14) { content() }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(18)
-            .foregroundColor(.primary)
-            .background(Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 24))
-            .overlay(RoundedRectangle(cornerRadius: 24)
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.08), lineWidth: 1))
-            .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(expanded ? "已展开" : "已收起")
+        .accessibilityHint(expanded ? "点按收起" : "点按展开")
     }
 
     // MARK: JS bridge actions (same APIs as the web page)
@@ -2399,6 +2340,215 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.add(
             WeakScriptMessageHandler(context.coordinator),
             name: "yuankuBatchPregen")
+        // Build 43 persistent image cache in the web list:
+        // list thumbnail <img>s pointing at /api/thumb,
+        // /api/cover or photos/<name> are swapped to the
+        // on-device cache (yuanku-cache://, served by
+        // PersistentImageCacheSchemeHandler) when native
+        // confirms a hit; a miss keeps the original URL and
+        // triggers ensureForWeb so the next render hits.
+        // Only list thumbnails: lightbox/viewer/modal images
+        // and wide (>420pt) images are never rewritten, so
+        // the original-image lightbox and login cookies are
+        // untouched. The server page itself is unchanged;
+        // this exists only inside the App web view.
+        let imageCacheJS = #"""
+        (function(){
+          if (window.__yuankuImageCacheInstalled) return;
+          window.__yuankuImageCacheInstalled = true;
+          var hits = {};    // kind\nkey -> yuanku-cache:// url
+          var pending = {}; // kind\nkey -> [img] awaiting native
+          var asked = {};   // kind\nkey -> true (message sent)
+          var dead = {};    // ensure failed / cache load failed
+          var timer = null;
+          function parse(raw){
+            if (!raw) return null;
+            var u;
+            try { u = new URL(raw, location.href); } catch (e) { return null; }
+            if (u.protocol === 'yuanku-cache:' || u.protocol === 'data:'
+                || u.protocol === 'blob:') return null;
+            var w = parseInt(u.searchParams.get('w') || '', 10);
+            var p = u.pathname;
+            if (p.indexOf('/api/thumb') >= 0) {
+              var type = u.searchParams.get('type');
+              if (type === 'cover') {
+                var rel = u.searchParams.get('rel');
+                if (rel && !(w > 480)) return {kind:'cover', key:rel};
+              }
+              if (type === 'photo' || type === 'actorPhoto') {
+                var f = u.searchParams.get('file');
+                if (f && !(w > 240)) return {kind:'photo', key:f};
+              }
+              // No/unknown type: infer from the parameter.
+              var rel0 = u.searchParams.get('rel');
+              if (rel0 && !(w > 480)) return {kind:'cover', key:rel0};
+              var f0 = u.searchParams.get('file');
+              if (f0 && !(w > 240)) return {kind:'photo', key:f0};
+              return null;
+            }
+            if (p.indexOf('/api/cover') >= 0) {
+              var rel2 = u.searchParams.get('rel');
+              if (rel2 && !(w > 480)) return {kind:'cover', key:rel2};
+              // Path form /api/cover/<rel>: a wrong guess only
+              // costs one ensure 404, the original stays.
+              var rest = p.slice(p.indexOf('/api/cover') + 10)
+                .replace(/^\/+/, '');
+              if (rest && !(w > 480)) {
+                try { rest = decodeURIComponent(rest); } catch (e) {}
+                return {kind:'cover', key:rest};
+              }
+              return null;
+            }
+            if (p.indexOf('/api/photo') >= 0) {
+              var f2 = u.searchParams.get('file');
+              if (f2 && !(w > 240)) return {kind:'photo', key:f2};
+              return null;
+            }
+            var m = p.match(/\/photos\/([^\/]+\.(?:jpg|jpeg|png|webp))$/i);
+            if (m && !(w > 240)) {
+              var name = m[1];
+              try { name = decodeURIComponent(name); } catch (e) {}
+              return {kind:'photo', key:'photos/' + name};
+            }
+            return null;
+          }
+          function isLargeView(img){
+            if (/(lightbox|viewer|fullscreen|full-image|original|zoom)/i
+                .test((img.id || '') + ' ' + (img.className || ''))) return true;
+            if (img.closest && img.closest(
+                '#lightbox,.lightbox,[id*="lightbox" i],[class*="lightbox" i],'
+                + '[class*="viewer" i],[id*="viewer" i],[class*="modal" i],'
+                + '[class*="fullscreen" i]')) return true;
+            var r = img.getBoundingClientRect
+              ? img.getBoundingClientRect() : null;
+            return !!(r && r.width > 420);
+          }
+          function swap(img, url){
+            if (!img.dataset.ykErr) {
+              img.dataset.ykErr = '1';
+              img.addEventListener('error', function(){
+                // Cache file evicted between check and load:
+                // fall back to the original URL once, and do
+                // not swap this image again on this page.
+                if (img.src.indexOf('yuanku-cache:') === 0
+                    && img.dataset.ykOrig) {
+                  var id = img.dataset.ykId;
+                  if (id) { dead[id] = true; delete hits[id]; }
+                  img.src = img.dataset.ykOrig;
+                }
+              });
+            }
+            if (img.hasAttribute('srcset')) img.removeAttribute('srcset');
+            if (img.hasAttribute('sizes')) img.removeAttribute('sizes');
+            delete img.dataset.ykFor;
+            img.src = url;
+          }
+          function candidate(img){
+            var raw = img.currentSrc || img.src || '';
+            var c = parse(raw);
+            if (c) return {info:c, raw:raw};
+            var lazy = img.getAttribute('data-src')
+              || img.getAttribute('data-original') || '';
+            c = parse(lazy);
+            if (c) return {info:c, raw:new URL(lazy, location.href).href};
+            var ss = img.getAttribute('srcset') || '';
+            if (ss) {
+              var first = ss.split(',')[0].trim().split(/\s+/)[0];
+              c = parse(first);
+              if (c) return {info:c, raw:new URL(first, location.href).href};
+            }
+            return null;
+          }
+          function scan(){
+            var imgs = document.querySelectorAll('img');
+            var ask = [], askSeen = {};
+            for (var i = 0; i < imgs.length; i++) {
+              var img = imgs[i];
+              if (img.src && img.src.indexOf('yuanku-cache:') === 0) continue;
+              if (isLargeView(img)) continue;
+              var cand = candidate(img);
+              if (!cand) continue;
+              var id = cand.info.kind + '\n' + cand.info.key;
+              if (img.dataset.ykFor === id + '|' + cand.raw) continue;
+              img.dataset.ykFor = id + '|' + cand.raw;
+              img.dataset.ykId = id;
+              img.dataset.ykOrig = cand.raw;
+              if (hits[id]) { swap(img, hits[id]); continue; }
+              if (dead[id]) continue;
+              (pending[id] = pending[id] || []).push(img);
+              if (!asked[id] && !askSeen[id]) {
+                askSeen[id] = true;
+                ask.push({kind:cand.info.kind, key:cand.info.key});
+              }
+            }
+            if (!ask.length) return;
+            var send = ask.slice(0, 300);
+            var sent = {};
+            send.forEach(function(a){
+              var id = a.kind + '\n' + a.key;
+              sent[id] = true;
+              asked[id] = true;
+            });
+            // Over the per-message cap: release the rest so a
+            // later mutation re-asks instead of stranding them.
+            ask.slice(300).forEach(function(a){
+              var id = a.kind + '\n' + a.key;
+              (pending[id] || []).forEach(function(img){
+                delete img.dataset.ykFor;
+              });
+              delete pending[id];
+            });
+            if (window.webkit && window.webkit.messageHandlers
+                && window.webkit.messageHandlers.yuankuImageCache) {
+              window.webkit.messageHandlers.yuankuImageCache
+                .postMessage(send);
+            }
+          }
+          window.__yuankuImageCacheResult = function(list){
+            (list || []).forEach(function(e){
+              var id = e.kind + '\n' + e.key;
+              delete asked[id];
+              var imgs = pending[id] || [];
+              delete pending[id];
+              if (!e.url) { dead[id] = true; return; }
+              hits[id] = e.url;
+              imgs.forEach(function(img){
+                if (img.dataset.ykId !== id) return;
+                if (img.src && img.src.indexOf('yuanku-cache:') === 0) return;
+                // Late ensure result: the original already
+                // loaded fine, swapping would only flicker.
+                // Future renders hit via `hits` immediately.
+                if (e.late && img.complete && img.naturalWidth > 0) return;
+                if (isLargeView(img)) return;
+                swap(img, e.url);
+              });
+            });
+          };
+          function schedule(){
+            if (timer) return;
+            timer = setTimeout(function(){ timer = null; scan(); }, 120);
+          }
+          document.addEventListener('DOMContentLoaded', schedule);
+          new MutationObserver(schedule).observe(
+            document.documentElement,
+            {childList:true, subtree:true, attributes:true,
+             attributeFilter:['src', 'data-src', 'srcset']});
+          schedule();
+        })();
+        """#
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: imageCacheJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+        cfg.userContentController.add(
+            WeakScriptMessageHandler(context.coordinator),
+            name: "yuankuImageCache")
+        // Build 43: serve persistent-cache list thumbnails
+        // from the sandbox (WKWebView cannot read file://
+        // from an http page). Registered before the web view
+        // is created; the kept-alive web view keeps it across
+        // tab switches and server changes.
+        cfg.setURLSchemeHandler(PersistentImageCacheSchemeHandler.shared,
+                                forURLScheme: PersistentImageCacheSchemeHandler.scheme)
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -2465,6 +2615,69 @@ struct WebView: UIViewRepresentable {
         /// the device.
         func userContentController(_ userContentController: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
+            if message.name == "yuankuImageCache" {
+                // Build 43: page asks which list thumbnails are
+                // in the persistent cache. Hits are answered
+                // at once with a yuanku-cache:// URL to swap
+                // in; misses keep their original URL and are
+                // ensured in the background (deduped/capped in
+                // PersistentImageCache.ensureForWeb), answered
+                // late only so a broken original can still be
+                // replaced. Nothing is sent to the server here
+                // beyond the cache's own thumb fetch.
+                guard let raw = message.body as? [[String: Any]],
+                      let webView = message.webView else { return }
+                var seen = Set<String>()
+                let asks: [(kind: String, key: String)] =
+                    raw.prefix(300).compactMap { d in
+                        guard let kind = d["kind"] as? String,
+                              kind == "cover" || kind == "photo",
+                              let key = d["key"] as? String,
+                              !key.isEmpty, key.count < 1024,
+                              seen.insert(kind + "|" + key).inserted
+                        else { return nil }
+                        return (kind, key)
+                    }
+                guard !asks.isEmpty else { return }
+                Task { @MainActor in
+                    var hits: [[String: Any]] = []
+                    var misses: [(kind: String, key: String)] = []
+                    for ask in asks {
+                        let cached = ask.kind == "cover"
+                            ? PersistentImageCache.shared
+                                .cachedCoverURL(rel: ask.key)
+                            : PersistentImageCache.shared
+                                .cachedPhotoURL(file: ask.key)
+                        if cached != nil {
+                            hits.append([
+                                "kind": ask.kind, "key": ask.key,
+                                "url": Self.imageCacheURL(
+                                    kind: ask.kind, key: ask.key),
+                                "late": false,
+                            ])
+                        } else {
+                            misses.append(ask)
+                        }
+                    }
+                    Self.sendImageCacheResult(hits, to: webView)
+                    for miss in misses {
+                        Task { @MainActor in
+                            let url = await PersistentImageCache.shared
+                                .ensureForWeb(kind: miss.kind,
+                                              key: miss.key)
+                            Self.sendImageCacheResult([[
+                                "kind": miss.kind, "key": miss.key,
+                                "url": url == nil
+                                    ? NSNull()
+                                    : Self.imageCacheURL(
+                                        kind: miss.kind, key: miss.key),
+                                "late": true,
+                            ]], to: webView)
+                        }
+                    }
+                }
+                return
+            }
             if message.name == "yuankuBatchPregen" {
                 guard let raw = message.body as? [[String: Any]] else { return }
                 let items: [PregenManager.BatchItem] = raw.prefix(500).compactMap { d in
@@ -2535,6 +2748,31 @@ struct WebView: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak sender] in
                 sender?.endRefreshing()
             }
+        }
+        /// yuanku-cache://cover?rel=... / photo?file=...
+        /// (build 43; served by PersistentImageCacheSchemeHandler).
+        private static func imageCacheURL(kind: String,
+                                          key: String) -> String {
+            var comps = URLComponents()
+            comps.scheme = PersistentImageCacheSchemeHandler.scheme
+            comps.host = kind
+            comps.queryItems = [URLQueryItem(
+                name: kind == "cover" ? "rel" : "file", value: key)]
+            return comps.url?.absoluteString
+                ?? "\(PersistentImageCacheSchemeHandler.scheme)://\(kind)"
+        }
+        @MainActor
+        private static func sendImageCacheResult(
+            _ entries: [[String: Any]], to webView: WKWebView) {
+            guard !entries.isEmpty,
+                  let data = try? JSONSerialization.data(
+                    withJSONObject: entries),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            webView.evaluateJavaScript(
+                "window.__yuankuImageCacheResult && "
+                + "window.__yuankuImageCacheResult(\(json))",
+                completionHandler: nil)
         }
         init(_ p: WebView) { parent = p; appliedTheme = p.webTheme }
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -2672,6 +2910,17 @@ struct WebView: UIViewRepresentable {
             }
             parent.loadError = nil
             parent.webLoaded = true
+            // Build 43: handshake + prefetch the persistent
+            // image cache once the page (and its login
+            // cookie) is up, not only from 设置. Idempotent;
+            // silent when logged out / offline / old server.
+            let cacheServerURL = parent.serverURL
+            if !cacheServerURL.isEmpty {
+                Task { @MainActor in
+                    PersistentImageCache.shared.start(
+                        serverURL: cacheServerURL)
+                }
+            }
             // The document-start script carries the theme from when the
             // web view was created; re-apply the current one after each
             // navigation (e.g. login redirect) in case it changed since.

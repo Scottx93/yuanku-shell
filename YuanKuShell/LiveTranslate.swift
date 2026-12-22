@@ -2862,6 +2862,31 @@ final class PregenManager: ObservableObject {
     /// retries.
     private var pipSuppressedGeneration: Int?
     private var pipWindowRetry: DispatchWorkItem?
+    /// Build 43: pending auto-open confirmation. Going
+    /// inactive alone no longer pops the task PiP --
+    /// pulling down Control Centre / a Face ID prompt /
+    /// the app switcher all resign active without
+    /// leaving the app. The open is confirmed only if
+    /// the app is still non-active 1.2s later, or the
+    /// moment it actually reaches the background
+    /// (definitive leave; firing then instead of
+    /// waiting out the delay keeps the start as early
+    /// as possible, AVKit refuses late starts).
+    /// Returning to active inside the window cancels it.
+    private var pipAutoConfirm: DispatchWorkItem?
+    /// True once a leave has been confirmed (background
+    /// reached or the 1.2s still-inactive check passed)
+    /// until the app is active again; lets the deferred
+    /// no-key-window retry run while backgrounded in
+    /// that confirmed leave, never on a mere inactive.
+    private var pipLeaveConfirmed = false
+    /// Build 43 source mark: the floating task PiP was
+    /// opened automatically (background keep-alive) vs
+    /// by the user's manual tap. Returning to the
+    /// foreground auto-closes only the automatic one;
+    /// a manually opened window stays until the user
+    /// closes it (or the task ends).
+    private var pipOpenedAutomatically = false
     var hasActiveTask: Bool { generating || batchActive }
     /// Build 40 (user asked): generation paused because
     /// realtime subtitles are using the Neural Engine /
@@ -2995,6 +3020,13 @@ final class PregenManager: ObservableObject {
     // re-emitted by a transcription retry attempt.
     private var pipelineCues: [PregenCue] = []
     private var pipelineSeen: Set<String> = []
+    /// Build 43 checkpoint resume: furthest recognised
+    /// second of the running job (restored checkpoint's
+    /// recognisedThroughSec, then max cue end as chunks
+    /// land). Monotonic within a job; saved with every
+    /// chunk / translation batch so a kill or failure
+    /// resumes instead of restarting recognition.
+    private var checkpointThroughSec: Double = 0
     private var translationQueue: [Int] = []
     private var transcriptionDone = false
     private var translationGivenUp = false
@@ -3080,7 +3112,18 @@ final class PregenManager: ObservableObject {
         videoID = saved.videoID; title = saved.title
         progress = saved.progress
         errorText = saved.error.isEmpty ? "生成意外结束，任务已保留" : saved.error
-        phase = "生成未完成"
+        // Build 43: a checkpoint on disk means 继续生成
+        // resumes recognition where it stopped instead
+        // of restarting from zero; say so on the task page.
+        if let cp = PregenCheckpointStore.load(
+            videoID: saved.videoID, lang: saved.lang,
+            target: saved.target, modelRaw: saved.model) {
+            checkpointThroughSec = cp.recognizedThroughSec
+            phase = "生成未完成（可断点续，已识别至 \(Int(cp.recognizedThroughSec)) 秒）"
+            AppLog.write("pregen", "retained task checkpoint found cues=\(cp.cues.count) throughSec=\(String(format: "%.1f", cp.recognizedThroughSec)) title=\(saved.title)")
+        } else {
+            phase = "生成未完成"
+        }
         retainedFailed = true
         AppLog.write("pregen", "retained task restored title=\(saved.title)")
         restoreBatch()
@@ -3118,6 +3161,13 @@ final class PregenManager: ObservableObject {
     }
     func dismissRetained() {
         guard retainedFailed, !generating else { return }
+        // Build 43: user cancelling the retained task
+        // drops its checkpoint too (failure keeps it,
+        // explicit cancel does not).
+        PregenCheckpointStore.delete(
+            videoID: videoID, lang: pendingLang,
+            target: pendingTarget, modelRaw: pendingModel.rawValue)
+        checkpointThroughSec = 0
         clearRetained(); errorText = ""; phase = ""; progress = 0
         AppLog.write("pregen", "retained task cancelled by user")
         advanceBatch()
@@ -3319,8 +3369,30 @@ final class PregenManager: ObservableObject {
     var completedTaskCount: Int {
         recentTasks.filter { $0.status == "已完成" }.count
     }
+    /// Build 43: deleting a task record also drops its
+    /// generation checkpoint (exact key when the record
+    /// carries videoID+lang+target+modelRaw, else every
+    /// checkpoint for the video). Subtitle files stay.
+    private func deleteCheckpoint(for rec: TaskRecord) {
+        if let vid = rec.videoID, !vid.isEmpty,
+           let lang = rec.lang, !lang.isEmpty,
+           let target = rec.target, !target.isEmpty,
+           let modelRaw = rec.modelRaw, !modelRaw.isEmpty {
+            PregenCheckpointStore.delete(
+                videoID: vid, lang: lang, target: target,
+                modelRaw: modelRaw)
+        } else if let vid = rec.videoID, !vid.isEmpty {
+            PregenCheckpointStore.deleteAll(videoID: vid)
+        } else if let rel = rec.rel, !rel.isEmpty {
+            PregenCheckpointStore.deleteAll(videoID: "rel:" + rel)
+        }
+    }
     func clearCompletedTasks() {
         let before = recentTasks.count
+        // Build 43: completed rows' checkpoints go too
+        // (normally already deleted at finish).
+        recentTasks.filter { $0.status == "已完成" }
+            .forEach { deleteCheckpoint(for: $0) }
         recentTasks.removeAll { $0.status == "已完成" }
         let removed = before - recentTasks.count
         guard removed > 0 else { return }
@@ -3340,6 +3412,9 @@ final class PregenManager: ObservableObject {
     /// files and any retained 未完成 task are untouched.
     func deleteRecord(id: String) {
         let before = recentTasks.count
+        // Build 43: the record's checkpoint goes with it.
+        recentTasks.filter { $0.id == id }
+            .forEach { deleteCheckpoint(for: $0) }
         recentTasks.removeAll { $0.id == id }
         let removed = before - recentTasks.count
         guard removed > 0 else { return }
@@ -3351,6 +3426,10 @@ final class PregenManager: ObservableObject {
     /// a retained 未完成 task is separate and untouched.
     func clearFailedRecords() {
         let before = recentTasks.count
+        // Build 43: failed rows' checkpoints go with them
+        // (clearing the row gives up the resume point).
+        recentTasks.filter { $0.status == "失败" }
+            .forEach { deleteCheckpoint(for: $0) }
         recentTasks.removeAll { $0.status == "失败" }
         let removed = before - recentTasks.count
         guard removed > 0 else { return }
@@ -3464,13 +3543,26 @@ final class PregenManager: ObservableObject {
         return "en"
     }
 
+    /// Build 43: batch identity must match the player's
+    /// pregenVideoID -- SMB items key on smb:<id>|<share>|<path>,
+    /// not the yuanku-smb:// placeholder URL, or batch-generated
+    /// tracks are invisible at playback.
+    private func batchVideoID(_ item: BatchItem) -> String {
+        if let rel = item.rel { return "rel:" + rel }
+        if let id = item.smbServerID, let share = item.smbShare,
+           let path = item.smbPath {
+            return "smb:\(id)|\(share)|\(path)"
+        }
+        return item.url
+    }
+
     /// Start the next queued item when nothing else is running.
     /// Skips (counted) items that already have a local track.
     private func advanceBatch() {
         guard batchActive, !generating, !retainedFailed else { return }
         while let next = batchQueue.first {
             batchQueue.removeFirst()
-            let videoID = next.rel.map { "rel:" + $0 } ?? next.url
+            let videoID = batchVideoID(next)
             let itemModel = next.model.flatMap(WhisperModel.init(rawValue:))
                 ?? WhisperModel.selected
             if PregenSubtitleCache.hasLocalTrack(videoID: videoID) {
@@ -3573,6 +3665,11 @@ final class PregenManager: ObservableObject {
         let cacheKey = PregenSubtitleCache.key(
             videoID: videoID, lang: lang, target: target, model: model)
         if !force, PregenSubtitleCache.load(key: cacheKey) != nil {
+            // Build 43: track already complete; any stale
+            // checkpoint for this exact key is obsolete.
+            PregenCheckpointStore.delete(
+                videoID: videoID, lang: lang, target: target,
+                modelRaw: model.rawValue)
             clearRetained()
             self.videoID = videoID; title = item.title
             completedRevision += 1
@@ -3602,6 +3699,47 @@ final class PregenManager: ObservableObject {
         #if !canImport(Translation)
         needsTranslation = false
         #endif
+        // Build 43 checkpoint resume: a stored checkpoint
+        // for this exact video+lang+target+model prefills
+        // the pipeline (translated cues count as done,
+        // empty translations rejoin the queue) and
+        // recognition resumes at recognizedThroughSec.
+        // force (重新生成) discards the checkpoint and
+        // starts from zero, as the user asked.
+        checkpointThroughSec = 0
+        var resumeFromSec: Double = 0
+        if force {
+            PregenCheckpointStore.delete(
+                videoID: videoID, lang: lang, target: target,
+                modelRaw: model.rawValue)
+        } else if let cp = PregenCheckpointStore.load(
+            videoID: videoID, lang: lang, target: target,
+            modelRaw: model.rawValue) {
+            resumeFromSec = max(cp.recognizedThroughSec, 0)
+            checkpointThroughSec = resumeFromSec
+            for cue in cp.cues {
+                // Same dedupe key as ingestCues, so cues
+                // re-emitted around the resume point (or
+                // by the final safety-net ingest) are
+                // no-ops, never duplicates.
+                let key = "\(Int((cue.start * 10).rounded()))|\(cue.original)"
+                guard pipelineSeen.insert(key).inserted else { continue }
+                var c = cue
+                if !c.translated.isEmpty {
+                    translationDoneCount += 1
+                } else if !needsTranslation {
+                    c.translated = c.original
+                    translationDoneCount += 1
+                } else {
+                    translationQueue.append(pipelineCues.count)
+                }
+                pipelineCues.append(c)
+            }
+            if resumeFromSec > 0 || !pipelineCues.isEmpty {
+                phase = "断点续生成（已识别至 \(Int(resumeFromSec)) 秒）"
+            }
+            AppLog.write("pregen", "checkpoint resume cues=\(pipelineCues.count) translated=\(translationDoneCount) queued=\(translationQueue.count) throughSec=\(String(format: "%.1f", resumeFromSec)) title=\(item.title)")
+        }
         // Persist from the start: if the app dies mid-generation
         // the task is retained for continue/regenerate/cancel.
         retainedFailed = false
@@ -3659,7 +3797,15 @@ final class PregenManager: ObservableObject {
                     waitIfPaused: { [weak self] in
                         guard let self else { return false }
                         return await self.waitWhilePausedForLive(gen: gen)
-                    })
+                    },
+                    // Build 43: serverRel lets the transcriber
+                    // ask the server for the track / resume
+                    // point; resumeFromSec skips audio the
+                    // checkpoint already recognised. The
+                    // waitIfPaused gate above also covers the
+                    // transcriber's own IO pause points.
+                    serverRel: item.rel,
+                    resumeFromSec: resumeFromSec)
                 guard gen == generation, !Task.isCancelled else { return }
                 transcribeEndedAt = Date()
                 transcriptionDone = true
@@ -3679,6 +3825,28 @@ final class PregenManager: ObservableObject {
             }
         }
         return true
+    }
+
+    /// Build 43: persist the running job's checkpoint
+    /// (full cue list + furthest recognised second).
+    /// Called after every recognition chunk lands and
+    /// after every translation batch fills, so a kill /
+    /// failure loses at most the in-flight chunk/batch.
+    /// Completion and user cancel delete it; failure
+    /// keeps it for 继续生成.
+    private func saveCheckpoint(gen: Int) {
+        guard gen == generation, generating,
+              !pipelineCues.isEmpty else { return }
+        checkpointThroughSec = max(
+            checkpointThroughSec,
+            pipelineCues.map(\.end).max() ?? 0)
+        PregenCheckpointStore.save(.init(
+            videoID: videoID, lang: pendingLang,
+            target: pendingTarget,
+            modelRaw: pendingModel.rawValue, title: title,
+            cues: pipelineCues,
+            recognizedThroughSec: checkpointThroughSec,
+            updatedAt: Date().timeIntervalSince1970))
     }
 
     /// Ingest cues streamed from recognition (build 33).
@@ -3702,6 +3870,9 @@ final class PregenManager: ObservableObject {
             added += 1
         }
         guard added > 0 else { return }
+        // Build 43: chunk landed -> checkpoint it before
+        // anything else can end the job.
+        saveCheckpoint(gen: gen)
         updatePipelineProgress()
         maybeFinishPipeline(gen: gen)
     }
@@ -3992,6 +4163,9 @@ final class PregenManager: ObservableObject {
                 guard gen == generation else { return }
                 batchCount += 1
                 batchSeconds += elapsed
+                // Build 43: batch translations landed ->
+                // checkpoint them with the cue list.
+                saveCheckpoint(gen: gen)
                 updatePipelineProgress()
                 AppLog.write("pregen", "translation batch mode=\(mode) cues=\(batch.count) sec=\(String(format: "%.2f", elapsed)) done=\(translationDoneCount)/\(pipelineCues.count) queue=\(translationQueue.count)")
                 maybeFinishPipeline(gen: gen)
@@ -4016,6 +4190,11 @@ final class PregenManager: ObservableObject {
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
         pipelineCues = []; translationQueue = []
+        // Build 43: completed -> checkpoint obsolete.
+        PregenCheckpointStore.delete(
+            videoID: videoID, lang: pendingLang,
+            target: pendingTarget, modelRaw: pendingModel.rawValue)
+        checkpointThroughSec = 0
         clearRetained()
         #if canImport(Translation)
         translationConfig = nil
@@ -4033,6 +4212,11 @@ final class PregenManager: ObservableObject {
 
     private func fail(_ message: String, gen: Int) {
         guard gen == generation else { return }
+        // Build 43: failure KEEPS the checkpoint for
+        // 继续生成; one final save captures any cues /
+        // translations since the last chunk/batch save
+        // (must run while generating is still true).
+        saveCheckpoint(gen: gen)
         translationWatchdog?.cancel(); translationWatchdog = nil
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
@@ -4052,6 +4236,22 @@ final class PregenManager: ObservableObject {
     }
 
     func cancel() {
+        // Build 43: user cancel drops checkpoints --
+        // the running job's exact key plus every queued
+        // batch item's (deleteAll: queued items may not
+        // carry lang/target/model yet). Failure, by
+        // contrast, keeps them for resume.
+        if generating || retainedFailed {
+            PregenCheckpointStore.delete(
+                videoID: videoID, lang: pendingLang,
+                target: pendingTarget,
+                modelRaw: pendingModel.rawValue)
+        }
+        for queued in batchQueue + (batchCurrent.map { [$0] } ?? []) {
+            PregenCheckpointStore.deleteAll(
+                videoID: batchVideoID(queued))
+        }
+        checkpointThroughSec = 0
         if batchActive {
             AppLog.write("pregen", "batch cancelled by user remaining=\(batchQueue.count) total=\(batchTotal)")
             batchQueue = []; batchCurrent = nil; batchActive = false
@@ -4071,6 +4271,9 @@ final class PregenManager: ObservableObject {
         PregenPiPManager.shared.stop()
         pipNotice = ""; pipSuppressedGeneration = nil
         pipWindowRetry?.cancel(); pipWindowRetry = nil
+        pipAutoConfirm?.cancel(); pipAutoConfirm = nil
+        pipLeaveConfirmed = false
+        pipOpenedAutomatically = false
         endBackgroundTask()
         AppLog.write("pregen", "background generation cancelled by user")
     }
@@ -4096,6 +4299,8 @@ final class PregenManager: ObservableObject {
     func reconcileAutoPiP(reason: String) {
         guard generating else {
             pipWindowRetry?.cancel(); pipWindowRetry = nil
+            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
+            pipOpenedAutomatically = false
             if PregenPiPManager.shared.isStartingOrActive {
                 AppLog.write("pregen", "pregen pip auto-close (\(reason)): no active task")
             }
@@ -4103,13 +4308,15 @@ final class PregenManager: ObservableObject {
             if !batchActive { pipNotice = "" }
             return
         }
-        // The one automatic-open moment, plus its deferred
-        // no-key-window retry while still inactive (if the
-        // user already came back to the foreground, that
-        // retry must not pop the window either).
-        let leavingForeground = reason == "will-resign-active"
-            || (reason == "window-retry"
-                && UIApplication.shared.applicationState == .inactive)
+        // Build 43: the automatic-open moment is the
+        // CONFIRMED leave (see pipAutoConfirm), not the
+        // raw resign-active. Its deferred no-key-window
+        // retry may run while still non-active in that
+        // confirmed leave; if the user already came back
+        // to the foreground, it must not pop the window.
+        let leavingForeground = reason == "leave-confirmed"
+            || (reason == "window-retry" && pipLeaveConfirmed
+                && UIApplication.shared.applicationState != .active)
         if leavingForeground {
             enterPiP(auto: true)
         } else if PregenPiPManager.shared.isStartingOrActive {
@@ -4132,6 +4339,8 @@ final class PregenManager: ObservableObject {
             pipNotice = ""
             reconcileAutoPiP(reason: "toggle-on")
         } else if generating {
+            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
+            pipOpenedAutomatically = false
             PregenPiPManager.shared.stop()
             pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
             AppLog.write("pregen", "pregen pip auto-close (toggle-off)")
@@ -4142,30 +4351,90 @@ final class PregenManager: ObservableObject {
         // pauses unless manual video PiP keeps it playing,
         // so a generation paused for realtime/playback
         // resumes here (the gates re-check video PiP while
-        // waiting). The task PiP itself had to open at
-        // willResignActive -- starting it now would be
-        // refused -- so this reconcile only refreshes a
-        // floating window / logs the skip.
+        // waiting).
         appInBackground = true
         guard generating else { return }
+        if pipAutoConfirm != nil {
+            // Build 43: reaching the background confirms
+            // the leave definitively (Control Centre /
+            // Face ID never get here). Fire the pending
+            // auto-open now rather than waiting out the
+            // 1.2s -- the earlier the start, the better
+            // its chance against AVKit's background
+            // refusal; enterPiP attempts it because the
+            // leave is confirmed.
+            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
+            pipLeaveConfirmed = true
+            AppLog.write("pregen", "pregen pip leave confirmed (background reached)")
+            reconcileAutoPiP(reason: "leave-confirmed")
+            return
+        }
         reconcileAutoPiP(reason: "backgrounded")
     }
     func appDidBecomeActive() {
         appInBackground = false
-        // Back in the foreground: do not force-close a
-        // floating task PiP and do not pop a new one
-        // (manual close stays closed this session; the
-        // next backgrounding reopens it).
+        // Build 43: back to active inside the confirm
+        // window (Control Centre dismissed, Face ID
+        // done) cancels the pending auto-open -- it was
+        // never a real leave.
+        if pipAutoConfirm != nil {
+            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
+            AppLog.write("pregen", "pregen pip auto-open cancelled: back to active within confirm window (not a real leave)")
+        }
+        pipLeaveConfirmed = false
+        // Build 43: an AUTOMATICALLY opened task PiP
+        // closes on return to the foreground (its
+        // keep-alive job is done while the app is up; the
+        // next confirmed leave reopens it). A manually
+        // opened one is the user's and stays. No new
+        // window is popped here either way.
+        if pipOpenedAutomatically,
+           PregenPiPManager.shared.isStartingOrActive {
+            pipOpenedAutomatically = false
+            PregenPiPManager.shared.stop()
+            pipNotice = ""
+            AppLog.write("pregen", "pregen pip auto-close on foreground return (auto-opened; manual windows stay)")
+            return
+        }
+        pipOpenedAutomatically = false
         reconcileAutoPiP(reason: "scene-active")
     }
-    /// Leaving the foreground with an active task: the
-    /// one automatic-open moment (build 42). Manual-close
-    /// / failure suppression from this foreground session
-    /// is lifted here, so backgrounding again reopens it.
+    /// Build 43: resigning active is NOT yet leaving --
+    /// Control Centre, Face ID, the app switcher and
+    /// notification banners all pass through inactive.
+    /// Arm a 1.2s confirmation instead of popping the
+    /// task PiP immediately: still non-active then (or
+    /// background reached sooner, see appDidBackground)
+    /// opens it; back to active cancels it. The
+    /// background task keeps the process runnable for
+    /// the confirmation. Manual-close / failure
+    /// suppression from this foreground session is
+    /// lifted here, so a confirmed leave reopens it.
+    /// Video PiP stays manual-only, untouched.
     func appWillResignActive() {
         guard generating else { return }
         pipSuppressedGeneration = nil
-        reconcileAutoPiP(reason: "will-resign-active")
+        guard pipAutoConfirm == nil,
+              !PregenPiPManager.shared.isStartingOrActive
+        else { return }
+        beginBackgroundTask()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pipAutoConfirm = nil
+            guard self.generating,
+                  UIApplication.shared.applicationState != .active
+            else {
+                AppLog.write("pregen", "pregen pip auto-open skipped: active again at confirm time")
+                return
+            }
+            self.pipLeaveConfirmed = true
+            AppLog.write("pregen", "pregen pip leave confirmed (still non-active after 1.2s)")
+            self.reconcileAutoPiP(reason: "leave-confirmed")
+        }
+        pipAutoConfirm = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 1.2, execute: work)
+        AppLog.write("pregen", "pregen pip auto-open pending leave confirmation (1.2s)")
     }
     private func pipAutoFailed(_ reason: String) {
         guard generating else { return }
@@ -4175,6 +4444,7 @@ final class PregenManager: ObservableObject {
     }
     private func pipUserClosed() {
         guard generating else { return }
+        pipOpenedAutomatically = false
         pipSuppressedGeneration = generation
         pipNotice = "小窗已关闭，生成继续进行；切到后台时会自动再开，或点小窗图标手动开启。"
         AppLog.write("pregen", "pregen pip closed by user; auto-reopen suppressed for this job")
@@ -4189,6 +4459,11 @@ final class PregenManager: ObservableObject {
             guard pipSuppressedGeneration != generation else { return }
         } else {
             pipSuppressedGeneration = nil
+            // Build 43: a manual tap claims the window
+            // (even if it is already floating from an
+            // auto-open): foreground return must not
+            // close what the user explicitly asked for.
+            pipOpenedAutomatically = false
         }
         if PregenPiPManager.shared.isStartingOrActive
             && !PregenPiPManager.shared.recoverStuckStart() {
@@ -4200,11 +4475,19 @@ final class PregenManager: ObservableObject {
             return
         }
         beginBackgroundTask()
-        if UIApplication.shared.applicationState == .background {
+        if UIApplication.shared.applicationState == .background
+            && !pipLeaveConfirmed {
             // Starting PiP from the background is refused
             // (-1001); do not burn attempts or suppress.
-            // The next willResignActive retries (build 42:
+            // The next confirmed leave retries (build 43:
             // foreground return alone does not pop it).
+            // A CONFIRMED leave (build 43) still attempts
+            // the start: it fires the moment background
+            // is reached / the inactive check passes, and
+            // not trying guarantees no keep-alive at all;
+            // a refusal lands in the existing failure
+            // path (notice + suppression, generation
+            // continues).
             pipNotice = "任务小窗未能开启（切后台时启动被系统拒绝），生成继续进行；下次切到后台时会再自动尝试，或回 App 在任务页点小窗图标手动开启保活。"
             AppLog.write("pregen", "pregen pip deferred: app backgrounded, start would be refused")
             return
@@ -4232,6 +4515,12 @@ final class PregenManager: ObservableObject {
             return
         }
         pipNotice = ""
+        // Build 43: mark the source of this start so
+        // foreground return closes only auto-opened
+        // windows. (Already-floating refresh paths above
+        // return earlier and keep the existing mark,
+        // except a manual tap claims it.)
+        pipOpenedAutomatically = auto
         PregenPiPManager.shared.start(
             percent: Int(progress * 100), title: title, in: window)
         AppLog.write("pregen", "pregen pip enter auto=\(auto) (keep-alive, playback untouched)")
@@ -4262,6 +4551,52 @@ struct AirPlayButton: UIViewRepresentable {
         let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = .systemBlue; return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+/// Build 43: guard-corrected playback clock, shared by
+/// the subtitle display gate, the PCM pacing release
+/// and the FFmpeg ahead-limit. VLCEngine's position-
+/// discontinuity guard (build 42, VLCPlayer tick)
+/// already computes the corrected position and reports
+/// it via onClock -- but the display clock and the
+/// clock providers read the RAW VLC clock, so during a
+/// jump-correction window they saw the jumped position
+/// (22.8 -> 1478): display cues looked minutes behind
+/// and were dropped as backlog, FFmpeg's ahead-limit
+/// let decoding race ahead -- a subtitle gap until the
+/// picture was seeked back. This box simply republishes
+/// the guard's corrected value (extrapolated at the
+/// playback rate between the 0.25s ticks); no sync
+/// parameter changes. Stale (>2s, tick stopped /
+/// fallback) falls back to the raw clock, so a dead
+/// tick can never freeze subtitles (the build 29
+/// frozen-`current` lesson). Thread-safe: providers are
+/// read from the pacing / FFmpeg threads.
+final class CorrectedPlaybackClock {
+    private let lock = NSLock()
+    private var corrected: Double?
+    private var correctedAt = Date.distantPast
+    private var playing = false
+    private var rate: Double = 1
+    func update(corrected: Double, playing: Bool, rate: Double) {
+        guard corrected.isFinite, corrected >= 0 else { return }
+        lock.lock()
+        self.corrected = corrected
+        correctedAt = Date()
+        self.playing = playing
+        self.rate = rate > 0 ? rate : 1
+        lock.unlock()
+    }
+    /// Corrected now, or `raw` when no fresh corrected
+    /// reading exists.
+    func now(raw: Double?) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let corrected else { return raw }
+        let age = Date().timeIntervalSince(correctedAt)
+        guard age < 2 else { return raw }
+        return corrected + (playing ? age * rate : 0)
+    }
 }
 
 struct LivePlayerView: View {
@@ -4402,6 +4737,9 @@ struct LivePlayerView: View {
     }
     @StateObject private var controller = LiveTranslateController()
     @StateObject private var vlcEngine = VLCEngine()
+    /// Build 43: guard-corrected clock (see
+    /// CorrectedPlaybackClock), fed by vlcEngine.onClock.
+    @State private var correctedClock = CorrectedPlaybackClock()
     @State private var player: AVPlayer?
     @State private var timeObserver: Any?
     #if canImport(Translation)
@@ -5185,14 +5523,19 @@ struct LivePlayerView: View {
     /// cache hit, same-script): stale (>6s behind picture) is
     /// dropped; future subtitles show IMMEDIATELY (build 29,
     /// user: drag point is the start baseline, no hold).
-    /// Gate clock: VLC engine time directly, never the UI
-    /// `current` state -- a false fallback froze `current`
-    /// while VLC kept playing, so every subtitle looked
-    /// 80s in the future and was held (log 2026-12-22 07:28).
+    /// Gate clock: the guard-corrected VLC clock (build
+    /// 43; raw engine time only as the stale fallback),
+    /// never the UI `current` state -- a false fallback
+    /// froze `current` while VLC kept playing, so every
+    /// subtitle looked 80s in the future and was held
+    /// (log 2026-12-22 07:28). Reading raw time here made
+    /// cues look minutes behind during a jump-correction
+    /// window and dropped them, leaving a subtitle gap.
     private func playbackClock() -> Double {
         if useVLC && !vlcFallbackToAV {
-            let t = Double(vlcEngine.player.time.intValue) / 1000
-            if t > 0 { return t }
+            let raw = Double(vlcEngine.player.time.intValue) / 1000
+            if let t = correctedClock.now(raw: raw > 0 ? raw : nil),
+               t > 0 { return t }
         }
         return current
     }
@@ -6250,17 +6593,44 @@ struct LivePlayerView: View {
         vlcEngine.avUnsupported = useVLC
         // Subtitle timing alignment (v1.0.6): stamp recognised
         // audio with the VLC clock (the only clock).
+        // Build 43: that clock is the guard-corrected one
+        // (raw only when the corrected reading is stale),
+        // so a picture-clock jump cannot release pacing /
+        // FFmpeg decoding minutes ahead during the
+        // correction window. Same provider feeds the
+        // controller, the PCM pacing box and FFmpeg's
+        // ahead-limit; VLCEngine.load reassigns the FFmpeg
+        // provider to raw on every load, so onClock below
+        // re-asserts this one each tick.
         let clockEngine = vlcEngine
-        controller.clockProvider = { [weak clockEngine] in
+        let corrected = correctedClock
+        controller.clockProvider = { [weak clockEngine, corrected] in
             guard let clockEngine else { return nil }
-            return Double(clockEngine.player.time.intValue) / 1000
+            let raw = Double(clockEngine.player.time.intValue) / 1000
+            return corrected.now(raw: raw >= 0 ? raw : nil)
         }
         vlcEngine.subtitleAudioBox.clockProvider = controller.clockProvider
+        vlcEngine.ffmpegAudio.clockProvider = controller.clockProvider
         // Capture the engine, not self: referencing vlcOnly here
         // captures the view struct and makes @State assignments
         // below illegal in this escaping closure.
         let engine = vlcEngine
         vlcEngine.onClock = { [weak engine] vlcTime, vlcDuration, vlcPlaying in
+            // Build 43: vlcTime is VLCEngine tick's
+            // guard-corrected position; republish it for
+            // the display gate / pacing / FFmpeg
+            // ahead-limit before any early return below
+            // (scrubbing / fallback must not starve it --
+            // staleness fallback covers a stopped tick).
+            // Re-assert the FFmpeg provider too: load()
+            // rewires it to the raw clock on every load.
+            correctedClock.update(
+                corrected: vlcTime, playing: vlcPlaying,
+                rate: Double(engine?.player.rate ?? 1))
+            if let engine {
+                engine.ffmpegAudio.clockProvider =
+                    controller.clockProvider
+            }
             // Duration from VLC even in dual-engine mode: when the
             // muted AVPlayer cannot load (4K), its duration stayed
             // 0 and the UI showed 00:00 / -00:00.
