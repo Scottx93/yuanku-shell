@@ -123,6 +123,8 @@ enum PregenSubtitleCache {
     struct LocalIndex {
         var keys: Set<String> = []
         var videoIDs: Set<String> = []
+        /// videoIDs whose track is Medium (高精度) per meta.
+        var highVideoIDs: Set<String> = []
     }
     static func localIndex() -> LocalIndex {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -137,6 +139,9 @@ enum PregenSubtitleCache {
                    let meta = try? JSONDecoder().decode(Meta.self, from: data),
                    let videoID = meta.videoID {
                     index.videoIDs.insert(videoID)
+                    if meta.model == "medium" {
+                        index.highVideoIDs.insert(videoID)
+                    }
                 }
             } else if url.pathExtension == "json" {
                 index.keys.insert(url.deletingPathExtension().lastPathComponent)
@@ -151,6 +156,20 @@ enum PregenSubtitleCache {
     static func hasLocalTrack(videoID: String, index: LocalIndex) -> Bool {
         if index.videoIDs.contains(videoID) { return true }
         return keysForVideo(videoID: videoID).contains { index.keys.contains($0) }
+    }
+    /// High-precision (Medium) track for the gold badge
+    /// (build 38): meta sidecar says medium, or a legacy
+    /// track file exists under a medium-model key.
+    static func hasHighPrecisionTrack(videoID: String, index: LocalIndex) -> Bool {
+        if index.highVideoIDs.contains(videoID) { return true }
+        let langs = ["en", "ja", "ko", "zh", "yue", "fr", "de",
+                     "es", "it", "pt", "ru", "auto"]
+        return langs.contains { lang in
+            ["zh-Hans", "zh-Hant"].contains { target in
+                index.keys.contains(key(videoID: videoID, lang: lang,
+                                        target: target, modelRaw: "medium"))
+            }
+        }
     }
     /// Delete every local track for this video; returns count.
     @discardableResult

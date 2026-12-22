@@ -2679,12 +2679,19 @@ final class PregenManager: ObservableObject {
     private static let retainedKey = "pregenRetainedTask"
 
     init() {
+        loadRecentTasks()
         // A persisted task at launch means generation ended
         // unexpectedly (or failed earlier): retain it for the
         // user to continue / regenerate / cancel.
         guard let data = UserDefaults.standard.data(forKey: Self.retainedKey),
               let saved = try? JSONDecoder().decode(RetainedTask.self, from: data),
-              let url = URL(string: saved.url) else { return }
+              let url = URL(string: saved.url) else {
+            restoreBatch()
+            if batchActive {
+                Task { @MainActor [weak self] in self?.advanceBatch() }
+            }
+            return
+        }
         var item = PlaylistItem(url: url, title: saved.title)
         item.region = saved.region; item.studio = saved.studio
         item.actors = saved.actors
@@ -2700,6 +2707,7 @@ final class PregenManager: ObservableObject {
         phase = "生成未完成"
         retainedFailed = true
         AppLog.write("pregen", "retained task restored title=\(saved.title)")
+        restoreBatch()
     }
 
     private func persistRetained(error: String) {
@@ -2737,6 +2745,207 @@ final class PregenManager: ObservableObject {
         clearRetained(); errorText = ""; phase = ""; progress = 0
         capsuleMinimized = false
         AppLog.write("pregen", "retained task cancelled by user")
+        advanceBatch()
+    }
+
+
+    // MARK: - Batch pregeneration (build 38, user asked)
+    /// Queue from the 资源库 list multi-select: items generate
+    /// one by one through the same start() pipeline (same
+    /// model/target settings, server language rules asia=ja /
+    /// west=en), each saved locally as it finishes. Videos
+    /// that already have a local track are skipped. Cancel
+    /// cancels the whole batch. The queue persists, so an app
+    /// kill mid-batch resumes the remaining items (the
+    /// in-flight one comes back via the retained task first).
+    struct BatchItem: Codable {
+        var url: String; var title: String
+        var region: String?; var rel: String?
+    }
+    @Published private(set) var batchActive = false
+    @Published private(set) var batchTotal = 0
+    @Published private(set) var batchDone = 0
+    @Published private(set) var batchSkipped = 0
+    @Published private(set) var batchFailed = 0
+    @Published private(set) var batchQueue: [BatchItem] = []
+    @Published private(set) var batchCurrent: BatchItem?
+    /// Model tier of the job generating now (task list).
+    var currentModelName: String { pendingModel.displayName }
+    /// Recent finished/failed/skipped jobs (task list,
+    /// build 38): newest first, persisted, capped at 20.
+    struct TaskRecord: Codable, Identifiable {
+        var id: String { "\(date)-\(title)" }
+        var title: String; var model: String
+        var status: String; var date: Double
+    }
+    @Published private(set) var recentTasks: [TaskRecord] = []
+    private static let recentKey = "pregenRecentTasks"
+    private func loadRecentTasks() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentKey),
+              let list = try? JSONDecoder().decode([TaskRecord].self, from: data)
+        else { return }
+        recentTasks = list
+    }
+    private func recordTask(title: String, model: String, status: String) {
+        recentTasks.insert(TaskRecord(
+            title: title, model: model, status: status,
+            date: Date().timeIntervalSince1970), at: 0)
+        recentTasks = Array(recentTasks.prefix(20))
+        if let data = try? JSONEncoder().encode(recentTasks) {
+            UserDefaults.standard.set(data, forKey: Self.recentKey)
+        }
+    }
+    /// Cancel one queued (not yet generating) batch item.
+    func cancelQueued(at index: Int) {
+        guard batchQueue.indices.contains(index) else { return }
+        let removed = batchQueue.remove(at: index)
+        batchTotal = max(batchTotal - 1, 0)
+        AppLog.write("pregen", "batch queued item cancelled title=\(removed.title) remaining=\(batchQueue.count)")
+        if batchQueue.isEmpty && batchCurrent == nil && !generating {
+            batchActive = false
+            batchTotal = 0; batchDone = 0; batchSkipped = 0; batchFailed = 0
+        }
+        persistBatch()
+    }
+    private static let batchKey = "pregenBatchQueue"
+    /// 1-based position of the item generating now.
+    var batchPosition: Int {
+        min(batchDone + batchSkipped + batchFailed + 1, max(batchTotal, 1))
+    }
+    var batchLabel: String {
+        batchActive ? "批量生成 \(batchPosition)/\(batchTotal)" : ""
+    }
+
+    private func persistBatch() {
+        if batchQueue.isEmpty && batchCurrent == nil {
+            UserDefaults.standard.removeObject(forKey: Self.batchKey)
+            return
+        }
+        let saved: [String: Any] = [
+            "queue": batchQueue.map {
+                ["url": $0.url, "title": $0.title,
+                 "region": $0.region ?? "", "rel": $0.rel ?? ""]
+            },
+            "total": batchTotal, "done": batchDone,
+            "skipped": batchSkipped, "failed": batchFailed,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: saved) {
+            UserDefaults.standard.set(data, forKey: Self.batchKey)
+        }
+    }
+    private func restoreBatch() {
+        guard let data = UserDefaults.standard.data(forKey: Self.batchKey),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = obj["queue"] as? [[String: Any]], !raw.isEmpty
+        else { return }
+        batchQueue = raw.compactMap { d in
+            guard let url = d["url"] as? String,
+                  let title = d["title"] as? String else { return nil }
+            let region = (d["region"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let rel = (d["rel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            return BatchItem(url: url, title: title, region: region, rel: rel)
+        }
+        guard !batchQueue.isEmpty else { return }
+        batchTotal = obj["total"] as? Int ?? batchQueue.count
+        batchDone = obj["done"] as? Int ?? 0
+        batchSkipped = obj["skipped"] as? Int ?? 0
+        batchFailed = obj["failed"] as? Int ?? 0
+        batchActive = true
+        AppLog.write("pregen", "batch restored remaining=\(batchQueue.count) total=\(batchTotal)")
+    }
+
+    /// Entry from the list bridge. Appends to a running batch;
+    /// waits behind a single generation / retained task.
+    func startBatch(_ items: [BatchItem]) {
+        guard !items.isEmpty else { return }
+        batchQueue.append(contentsOf: items)
+        batchTotal += items.count
+        batchActive = true
+        persistBatch()
+        AppLog.write("pregen", "batch queued +\(items.count) total=\(batchTotal) remaining=\(batchQueue.count)")
+        advanceBatch()
+    }
+
+    private func batchLang(for item: BatchItem) -> String {
+        if item.region == "asia" { return "ja" }
+        if item.region == "west" { return "en" }
+        if item.title.range(of: "[\\u{3040}-\\u{30ff}]",
+                            options: .regularExpression) != nil { return "ja" }
+        return "en"
+    }
+
+    /// Start the next queued item when nothing else is running.
+    /// Skips (counted) items that already have a local track.
+    private func advanceBatch() {
+        guard batchActive, !generating, !retainedFailed else { return }
+        while let next = batchQueue.first {
+            batchQueue.removeFirst()
+            let videoID = next.rel.map { "rel:" + $0 } ?? next.url
+            if PregenSubtitleCache.hasLocalTrack(videoID: videoID) {
+                batchSkipped += 1
+                recordTask(title: next.title, model: WhisperModel.selected.displayName, status: "已跳过（已有字幕）")
+                AppLog.write("pregen", "batch skip existing title=\(next.title)")
+                continue
+            }
+            guard let url = URL(string: next.url) else {
+                batchFailed += 1
+                continue
+            }
+            var item = PlaylistItem(url: url, title: next.title)
+            item.region = next.region; item.rel = next.rel
+            let target = UserDefaults.standard.string(forKey: "aiSubtitleTarget") ?? "zh-Hans"
+            batchCurrent = next
+            persistBatch()
+            let ok = start(item: item, videoID: videoID,
+                           lang: batchLang(for: next), target: target,
+                           model: WhisperModel.selected, force: false)
+            if !ok {
+                // Model missing etc.: stop the batch, keep the
+                // rest queued so fixing the cause and tapping
+                // again resumes instead of losing the list.
+                batchQueue.insert(next, at: 0)
+                batchCurrent = nil
+                persistBatch()
+                phase = "批量生成暂停：" + errorText
+                AppLog.write("pregen", "batch paused: \(errorText)")
+                return
+            }
+            if !generating {
+                // Exact-key local hit inside start().
+                batchDone += 1
+                batchCurrent = nil
+                persistBatch()
+                continue
+            }
+            return
+        }
+        // Queue drained.
+        batchCurrent = nil
+        batchActive = false
+        persistBatch()
+        AppLog.write("pregen", "batch finished total=\(batchTotal) done=\(batchDone) skipped=\(batchSkipped) failed=\(batchFailed)")
+        batchTotal = 0; batchDone = 0; batchSkipped = 0; batchFailed = 0
+    }
+
+    /// One batch item finished/failed: count it and move on.
+    /// Batch failures do not become retained tasks (the batch
+    /// continues); the failed count is in the log/label.
+    private func batchItemEnded(success: Bool) {
+        guard batchActive else { return }
+        if batchCurrent != nil {
+            if success { batchDone += 1 } else { batchFailed += 1 }
+            batchCurrent = nil
+            // Batch failure: no retained task, batch continues.
+            if !success { clearRetained() }
+            persistBatch()
+            advanceBatch()
+        } else if success {
+            // A single generation (or a restored retained item
+            // from a killed batch) finished ahead of the queue.
+            advanceBatch()
+        }
+        // Single failure ahead of the queue: retained task
+        // waits for the user; dismiss/continue drives advance.
     }
 
     /// Returns false (with errorText set) when another video is
@@ -2769,7 +2978,7 @@ final class PregenManager: ObservableObject {
         generation += 1
         let gen = generation
         generating = true; progress = 0; phase = "准备生成字幕"
-        capsuleMinimized = false
+        if !batchActive { capsuleMinimized = false }
         title = item.title; self.videoID = videoID
         pendingLang = lang; pendingTarget = target
         pendingModel = model; pendingItem = item
@@ -3165,7 +3374,7 @@ final class PregenManager: ObservableObject {
                         cues: cues.count,
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
-        capsuleMinimized = false
+        if !batchActive { capsuleMinimized = false }
         pipelineCues = []; translationQueue = []
         clearRetained()
         #if canImport(Translation)
@@ -3174,7 +3383,9 @@ final class PregenManager: ObservableObject {
         PregenPiPManager.shared.stop()
         endBackgroundTask()
         completedRevision += 1
+        recordTask(title: title, model: pendingModel.displayName, status: "已完成")
         AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
+        batchItemEnded(success: true)
     }
 
     private func fail(_ message: String, gen: Int) {
@@ -3183,20 +3394,28 @@ final class PregenManager: ObservableObject {
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
         generating = false; phase = "生成未完成"; errorText = message
-        capsuleMinimized = false
+        if !batchActive { capsuleMinimized = false }
         pipelineCues = []; translationQueue = []
         consumerToken += 1
         retainedFailed = true
         persistRetained(error: message)
+        recordTask(title: title, model: pendingModel.displayName, status: "失败")
         AppLog.write("pregen", "task retained after failure: \(message)")
         #if canImport(Translation)
         translationConfig = nil
         #endif
         PregenPiPManager.shared.stop()
         endBackgroundTask()
+        batchItemEnded(success: false)
     }
 
     func cancel() {
+        if batchActive {
+            AppLog.write("pregen", "batch cancelled by user remaining=\(batchQueue.count) total=\(batchTotal)")
+            batchQueue = []; batchCurrent = nil; batchActive = false
+            batchTotal = 0; batchDone = 0; batchSkipped = 0; batchFailed = 0
+            persistBatch()
+        }
         translationWatchdog?.cancel(); translationWatchdog = nil
         generation += 1
         consumerToken += 1

@@ -230,7 +230,7 @@ struct ContentView: View {
         // task while browsing; the player cover hides it, so it
         // never overlays playback.
         .overlay(alignment: .bottom) {
-            if pregenManager.generating || pregenManager.retainedFailed {
+            if pregenManager.generating || pregenManager.retainedFailed || pregenManager.batchActive {
                 PregenCapsuleView()
                     .padding(.horizontal, 16)
                     .padding(.bottom, 86)
@@ -270,6 +270,11 @@ struct PregenCapsuleView: View {
         HStack(spacing: 10) {
             Image(systemName: "captions.bubble.fill")
                 .foregroundColor(.accentColor)
+            if pregenManager.batchActive {
+                Text("\(pregenManager.batchPosition)/\(pregenManager.batchTotal)")
+                    .font(.footnote.weight(.semibold))
+                    .monospacedDigit()
+            }
             Text("\(Int(pregenManager.progress * 100))%")
                 .font(.footnote.weight(.semibold))
                 .monospacedDigit()
@@ -302,7 +307,7 @@ struct PregenCapsuleView: View {
                 Image(systemName: pregenManager.retainedFailed
                       ? "exclamationmark.triangle.fill" : "captions.bubble.fill")
                     .foregroundColor(pregenManager.retainedFailed ? .orange : .accentColor)
-                Text(pregenManager.retainedFailed ? "字幕生成未完成" : "生成字幕中")
+                Text(pregenManager.retainedFailed ? "字幕生成未完成" : (pregenManager.batchActive ? pregenManager.batchLabel : "生成字幕中"))
                     .font(.footnote.weight(.semibold))
                 Text("\(Int(pregenManager.progress * 100))%")
                     .font(.caption).foregroundColor(.secondary)
@@ -345,7 +350,7 @@ struct PregenCapsuleView: View {
                     Text(pregenManager.phase.isEmpty ? "生成中…" : pregenManager.phase)
                         .font(.caption).foregroundColor(.secondary).lineLimit(1)
                     Spacer()
-                    Button("取消") { pregenManager.cancel() }
+                    Button(pregenManager.batchActive ? "取消整批" : "取消") { pregenManager.cancel() }
                         .font(.footnote.weight(.semibold))
                 }
             }
@@ -506,7 +511,7 @@ struct SettingsTabView: View {
                             // Generation progress lives here only
                             // (user 2026-12-22), never over playback.
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(pregenManager.phase.isEmpty ? "生成字幕中…" : pregenManager.phase)
+                                Text(pregenManager.batchActive ? pregenManager.batchLabel + " · " + (pregenManager.phase.isEmpty ? "生成中…" : pregenManager.phase) : (pregenManager.phase.isEmpty ? "生成字幕中…" : pregenManager.phase))
                                     .font(.footnote.weight(.semibold))
                                 ProgressView(value: pregenManager.progress)
                                 HStack {
@@ -522,7 +527,7 @@ struct SettingsTabView: View {
                                         }
                                         .accessibilityLabel("字幕生成小窗")
                                     }
-                                    Button("取消") { pregenManager.cancel() }
+                                    Button(pregenManager.batchActive ? "取消整批" : "取消") { pregenManager.cancel() }
                                         .font(.footnote.weight(.semibold))
                                 }
                             }
@@ -545,6 +550,57 @@ struct SettingsTabView: View {
                                     Spacer()
                                     Button("取消任务") { pregenManager.dismissRetained() }
                                         .font(.footnote).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        // Generation task list (build 38):
+                        // current + queued (cancellable) +
+                        // recent finished/failed.
+                        if pregenManager.generating || pregenManager.batchActive
+                            || !pregenManager.recentTasks.isEmpty {
+                            Divider()
+                            Text("生成任务").font(.subheadline.weight(.semibold))
+                            if pregenManager.generating {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "gearshape.2")
+                                        .foregroundColor(.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(pregenManager.title)
+                                            .font(.caption).lineLimit(1)
+                                        Text("生成中 · \(pregenManager.currentModelName) · \(Int(pregenManager.progress * 100))%")
+                                            .font(.caption2).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            ForEach(Array(pregenManager.batchQueue.enumerated()), id: \.offset) { idx, item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "clock")
+                                        .foregroundColor(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.caption).lineLimit(1)
+                                        Text("排队中 · 第 \(idx + 1) 个")
+                                            .font(.caption2).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("取消") { pregenManager.cancelQueued(at: idx) }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.red)
+                                }
+                            }
+                            ForEach(pregenManager.recentTasks.prefix(8)) { rec in
+                                HStack(spacing: 8) {
+                                    Image(systemName: rec.status == "已完成"
+                                          ? "checkmark.circle.fill" : "exclamationmark.circle")
+                                        .foregroundColor(rec.status == "已完成" ? .green : .orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rec.title)
+                                            .font(.caption).lineLimit(1)
+                                        Text("\(rec.status) · \(rec.model)")
+                                            .font(.caption2).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
                                 }
                             }
                         }
@@ -1836,7 +1892,9 @@ struct WebView: UIViewRepresentable {
             var s = document.createElement('style');
             s.id = 'yuanku-sub-badge-css';
             s.textContent = '.yuanku-sub-badge{background:#1565c0;color:#fff;'
-              + 'border-radius:5px;padding:1px 6px;font-weight:700;font-size:11px;}';
+              + 'border-radius:5px;padding:1px 6px;font-weight:700;font-size:11px;cursor:pointer;}'
+              + '.yuanku-sub-badge.yuanku-sub-high{background:linear-gradient(135deg,#f6c453,#d48806);'
+              + 'color:#3a2400;box-shadow:0 0 0 1px rgba(212,136,6,.55);}';
             (document.head || document.documentElement).appendChild(s);
           }
           function apply(){
@@ -1851,11 +1909,17 @@ struct WebView: UIViewRepresentable {
               var badge = meta.querySelector('.yuanku-sub-badge');
               if (known[rel] && !badge) {
                 badge = document.createElement('span');
-                badge.className = 'yuanku-sub-badge';
-                badge.textContent = '字幕';
                 meta.insertBefore(badge, meta.firstChild);
               } else if (!known[rel] && badge) {
-                badge.remove();
+                badge.remove(); badge = null;
+              }
+              if (badge) {
+                var high = known[rel] === 2;
+                var cls = 'yuanku-sub-badge' + (high ? ' yuanku-sub-high' : '');
+                if (badge.className !== cls) badge.className = cls;
+                var txt = high ? '高精字幕' : '字幕';
+                if (badge.textContent !== txt) badge.textContent = txt;
+                badge.title = '点击播放';
               }
             }
           }
@@ -1881,11 +1945,12 @@ struct WebView: UIViewRepresentable {
             if (timer) return;
             timer = setTimeout(function(){ timer = null; scan(); }, 150);
           }
-          window.__yuankuSubtitleBadgeResult = function(checked, matched){
-            var hit = {};
+          window.__yuankuSubtitleBadgeResult = function(checked, matched, high){
+            var hit = {}, hi = {};
             (matched || []).forEach(function(r){ hit[r] = true; });
+            (high || []).forEach(function(r){ hi[r] = true; });
             (checked || []).forEach(function(r){
-              known[r] = !!hit[r];
+              known[r] = hi[r] ? 2 : (hit[r] ? 1 : 0);
               delete pending[r];
             });
             apply();
@@ -1906,6 +1971,11 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.add(
             WeakScriptMessageHandler(context.coordinator),
             name: "yuankuSubtitleBadge")
+        // Batch pregeneration (build 38): the list multi-select
+        // posts [{rel,url,title,region}]; native queues them.
+        cfg.userContentController.add(
+            WeakScriptMessageHandler(context.coordinator),
+            name: "yuankuBatchPregen")
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -1954,6 +2024,25 @@ struct WebView: UIViewRepresentable {
         /// the device.
         func userContentController(_ userContentController: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
+            if message.name == "yuankuBatchPregen" {
+                guard let raw = message.body as? [[String: Any]] else { return }
+                let items: [PregenManager.BatchItem] = raw.prefix(500).compactMap { d in
+                    guard let url = d["url"] as? String,
+                          URL(string: url) != nil else { return nil }
+                    let title = (d["title"] as? String) ?? ""
+                    let region = (d["region"] as? String)
+                        .flatMap { ["asia", "west"].contains($0) ? $0 : nil }
+                    let rel = (d["rel"] as? String)
+                        .flatMap { $0.isEmpty ? nil : $0 }
+                    return PregenManager.BatchItem(
+                        url: url,
+                        title: title.isEmpty ? (URL(string: url)?.lastPathComponent ?? url) : title,
+                        region: region, rel: rel)
+                }
+                AppLog.write("pregen", "batch bridge received items=\(items.count)")
+                Task { @MainActor in PregenManager.shared.startBatch(items) }
+                return
+            }
             guard message.name == "yuankuSubtitleBadge",
                   let rels = message.body as? [String], !rels.isEmpty,
                   let webView = message.webView else { return }
@@ -1964,17 +2053,24 @@ struct WebView: UIViewRepresentable {
                     PregenSubtitleCache.hasLocalTrack(
                         videoID: "rel:" + $0, index: index)
                 }
+                let high = matched.filter {
+                    PregenSubtitleCache.hasHighPrecisionTrack(
+                        videoID: "rel:" + $0, index: index)
+                }
                 guard let checkedJSON = try? JSONSerialization.data(
                         withJSONObject: batch),
                       let matchedJSON = try? JSONSerialization.data(
                         withJSONObject: matched),
+                      let highJSON = try? JSONSerialization.data(
+                        withJSONObject: high),
                       let checked = String(data: checkedJSON, encoding: .utf8),
-                      let hits = String(data: matchedJSON, encoding: .utf8)
+                      let hits = String(data: matchedJSON, encoding: .utf8),
+                      let highs = String(data: highJSON, encoding: .utf8)
                 else { return }
                 DispatchQueue.main.async {
                     webView.evaluateJavaScript(
                         "window.__yuankuSubtitleBadgeResult && "
-                        + "window.__yuankuSubtitleBadgeResult(\(checked), \(hits))",
+                        + "window.__yuankuSubtitleBadgeResult(\(checked), \(hits), \(highs))",
                         completionHandler: nil)
                 }
             }
