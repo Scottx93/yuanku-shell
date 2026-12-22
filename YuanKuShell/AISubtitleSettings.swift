@@ -81,7 +81,8 @@ struct AIModelStatus: Equatable {
         let localeId = Self.localeId(for: langId)
         var speech: AIModelComponent
         if AISubtitleEngine.current == .whisper {
-            speech = WhisperModelManager.isDownloaded ? .installed : .notDownloaded
+            // WhisperKit model auto-downloads on first use.
+            speech = .installed
         } else if #available(iOS 26, *), SpeechTranscriber.isAvailable {
             if let locale = await SpeechTranscriber.supportedLocale(
                 equivalentTo: Locale(identifier: localeId)) {
@@ -251,25 +252,24 @@ struct AISubtitleSettingsView: View {
                         Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
                             .font(.footnote).foregroundColor(.secondary)
                         Divider().padding(.vertical, 6)
-                        Text("流式模型（实时字幕）").font(.body.weight(.semibold))
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.accentColor)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("苹果端侧").font(.body).foregroundColor(.primary)
-                                Text("流式识别，边播边出字幕；模型由系统管理。")
-                                    .font(.footnote).foregroundColor(.secondary)
-                            }
-                            Spacer()
+                        Text("实时字幕引擎").font(.body.weight(.semibold))
+                        Picker("实时字幕引擎", selection: $engine) {
+                            Text("Apple 流式").tag("apple")
+                            Text("Whisper 流式").tag("whisper")
                         }
-                        Text("播放实时字幕只使用流式模型；Whisper 是分段模型，只用于手动预生成字幕。已有本机预生成字幕时优先显示它。")
+                        .pickerStyle(.segmented)
+                        Text(engine == "whisper"
+                             ? "WhisperKit 流式（CoreML 神经引擎）：使用下面所选模型（Base/Small/Medium），首次自动下载；拖动后从拖动点重新开始识别。更准但延迟和耗电更高。"
+                             : "苹果端侧流式识别，边播边出字幕；模型由系统管理。")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Text("已有本机预生成字幕时优先显示它。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
 
                     GroupBox {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
-                                Text("Whisper 所选模型只用于预生成字幕，不参与播放实时字幕。")
+                                Text("Whisper 所选模型用于预生成字幕；实时引擎选 Whisper 流式时也使用该模型。")
                                     .font(.footnote).foregroundColor(.secondary)
                                 Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
                                 Text("默认开启：生成字幕时切到其他 App 自动浮出生成小窗继续生成；关掉则切后台可能被系统暂停。视频小窗始终只能手动开启。")

@@ -599,6 +599,7 @@ final class LiveTranslateController: ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
     private var whisperRecognizer: WhisperRecognizer?
+    private var whisperKitRecognizer: WhisperKitStreamRecognizer?
 
     /// Single-recognizer clean (user 2026-12-21): cancel the
     /// active task, end its audio request, release the old
@@ -712,6 +713,7 @@ final class LiveTranslateController: ObservableObject {
         if analyzerStop != nil { lastAnalyzerStopAt = Date() }
         analyzerStop?(); analyzerStop = nil
         whisperRecognizer?.stop(); whisperRecognizer = nil
+        whisperKitRecognizer?.stop(); whisperKitRecognizer = nil
         clearSubtitles()
         enabled = false
         recognitionTask?.cancel(); recognitionTask = nil
@@ -724,9 +726,12 @@ final class LiveTranslateController: ObservableObject {
         status = ""
     }
     private func begin(player: AVPlayer?) {
-        // Apple streaming only (v4.5 baseline). Whisper segment
-        // model is pre-generation only; sherpa-onnx integration
-        // was removed at the user's direction.
+        // Build 29: realtime engine selectable (default Apple).
+        // Whisper = WhisperKit streaming on the Neural Engine.
+        if AISubtitleEngine.current == .whisper {
+            beginWhisper(player: player)
+            return
+        }
         if #available(iOS 26, *), SpeechTranscriber.isAvailable {
             beginAnalyzer(player: player)
             return
@@ -734,22 +739,24 @@ final class LiveTranslateController: ObservableObject {
         beginLegacy(player: player)
     }
 
-    /// Whisper engine: tap PCM -> VAD segments -> whisper.cpp ->
-    /// sentence text into the same updateOriginal/translation flow.
-    /// Seek/swipe restarts via the normal stop/start cycle.
-    private func beginWhisper(player: AVPlayer) {
+    /// Whisper streaming engine (build 29): PCM (VLC/FFmpeg
+    /// external box or AVPlayer tap) -> VAD segments ->
+    /// WhisperKit (CoreML / Neural Engine) -> sentence text into
+    /// the same updateOriginal/translation flow. Seek/swipe
+    /// restarts via stop/start, resetting the window at the
+    /// drag point. Model auto-downloads on first use.
+    private func beginWhisper(player: AVPlayer?) {
         let gen = generation
         let lang = sourceLang
-        guard WhisperModelManager.isDownloaded else {
-            status = "Whisper 模型未下载，请到设置 › AI 字幕下载"; startupStage = status
-            enabled = false; isReady = false; isStarting = false
-            startupTimeoutTask?.cancel()
-            return
+        let box: TapBox
+        if externalMode, let externalBox {
+            box = externalBox; box.buffering = true; tapStorage = box
+        } else {
+            guard player?.currentItem != nil else {
+                status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
+            }
+            box = TapBox(); box.buffering = true; tapStorage = box
         }
-        guard let item = player.currentItem else {
-            status = "播放器未就绪"; enabled = false; isReady = false; isStarting = false; return
-        }
-        let box = TapBox(); box.buffering = true; tapStorage = box
         box.onSpeechEnergy = { [weak self] in
             Task { @MainActor in self?.noteAudioEnergy() }
         }
@@ -765,26 +772,32 @@ final class LiveTranslateController: ObservableObject {
                 }
             }
         }
-        guard attachTap(item: item, box: box) else {
-            status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+        if !externalMode {
+            guard let item = player?.currentItem, attachTap(item: item, box: box) else {
+                status = "无法接入音频（无音轨或音轨未加载）"; startupStage = status; enabled = false; isReady = false; isStarting = false; return
+            }
         }
-        let recognizer = WhisperRecognizer(lang: lang) { [weak self] text in
+        let recognizer = WhisperKitStreamRecognizer(lang: lang) { [weak self] text in
             Task { @MainActor in
                 guard let self, self.enabled, self.generation == gen,
                       self.sourceLang == lang else { return }
                 self.updateOriginal(raw: text, recognizerFinal: true)
             }
         }
-        whisperRecognizer = recognizer
+        whisperKitRecognizer = recognizer
         box.setOnBuffer { buffer, _ in recognizer.append(buffer) }
-        status = "Whisper 本地识别中"
-        // Ready once the model context is loaded (prewarmed usually).
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = WhisperRecognizer.loadShared() != nil
-            Task { @MainActor in
+        status = "Whisper 流式识别中（神经引擎）"
+        AppLog.write("subtitle", "whisperkit stream start lang=\(lang) model=\(WhisperModel.selected.rawValue)")
+        Task { [weak self] in
+            let ok = (try? await WhisperKitPregen.shared.pipeline(
+                model: WhisperModel.selected)) != nil
+            await MainActor.run {
                 guard let self, self.enabled, self.generation == gen else { return }
-                if ok { self.isReady = true; self.status = ""; AppLog.write("subtitle", "whisper ready"); self.noteReadyWaitingForSpeech() }
-                else {
+                if ok {
+                    self.isReady = true; self.status = ""
+                    AppLog.write("subtitle", "whisperkit stream ready")
+                    self.noteReadyWaitingForSpeech()
+                } else {
                     self.status = "Whisper 模型加载失败"
                     self.enabled = false; self.isStarting = false
                 }
@@ -3033,9 +3046,8 @@ struct LivePlayerView: View {
 
     /// Display gate for every translated subtitle (session,
     /// cache hit, same-script): stale (>6s behind picture) is
-    /// dropped, future (>1.5s ahead of picture) is held until
-    /// the picture catches up -- subtitles must never run ahead
-    /// of the sound the user hears (v1.0.7 log: lagSec -6..-11).
+    /// dropped; future subtitles show IMMEDIATELY (build 29,
+    /// user: drag point is the start baseline, no hold).
     /// Gate clock: VLC engine time directly, never the UI
     /// `current` state -- a false fallback froze `current`
     /// while VLC kept playing, so every subtitle looked
@@ -3062,57 +3074,12 @@ struct LivePlayerView: View {
             AppLog.write("subtitle", "dropped stale subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
             return
         }
-        if audioEnd >= 0, audioEnd - current > 1.5 {
-            futureSubtitleText = text
-            futureSubtitleSource = source
-            futureSubtitleAudioEnd = audioEnd
-            futureSubtitleGen = controller.generation
-            AppLog.write("subtitle", "held future subtitle audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) aheadSec=\(String(format: "%.1f", audioEnd - current))")
-            futureSubtitleTask?.cancel()
-            futureSubtitleTask = Task { [self] in
-                // Poll the picture clock; release on catch-up,
-                // drop on supersede/seek (generation/source moved
-                // on) or after 30s (long pause / dead clock).
-                for _ in 0..<120 {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    if Task.isCancelled { return }
-                    let done = await MainActor.run { () -> Bool in
-                        guard futureSubtitleGen == controller.generation,
-                              !futureSubtitleText.isEmpty
-                        else {
-                            futureSubtitleText = ""; futureSubtitleSource = ""
-                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
-                            return true
-                        }
-                        if playbackClock() >= futureSubtitleAudioEnd - 1.5 {
-                            let held = futureSubtitleText
-                            let end = futureSubtitleAudioEnd
-                            futureSubtitleText = ""; futureSubtitleSource = ""
-                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
-                            AppLog.write("subtitle", "released future subtitle audioEnd=\(String(format: "%.1f", end)) vlc=\(String(format: "%.1f", playbackClock())) lagSec=\(String(format: "%.1f", playbackClock() - end))")
-                            controller.translated = held
-                            return true
-                        }
-                        if playbackClock() - futureSubtitleAudioEnd > 6 {
-                            AppLog.write("subtitle", "dropped held subtitle audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd)) vlc=\(String(format: "%.1f", current))")
-                            futureSubtitleText = ""; futureSubtitleSource = ""
-                            futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
-                            return true
-                        }
-                        return false
-                    }
-                    if done { return }
-                }
-                await MainActor.run {
-                    if !futureSubtitleText.isEmpty {
-                        AppLog.write("subtitle", "future subtitle hold timeout dropped audioEnd=\(String(format: "%.1f", futureSubtitleAudioEnd)) vlc=\(String(format: "%.1f", current))")
-                    }
-                    futureSubtitleText = ""; futureSubtitleSource = ""
-                    futureSubtitleAudioEnd = -1; futureSubtitleGen = -1
-                }
-            }
-            return
-        }
+        // Build 29 (user): NO future-hold. The drag point is the
+        // start baseline; once recognised/translated the subtitle
+        // shows immediately, never waiting for the VLC clock to
+        // catch up (build 28 log: held aheadSec=2.9, seek
+        // recovery 5.867s). Audio may be recognised a few seconds
+        // ahead of the picture by design (pacing lead).
         if audioEnd >= 0 {
             AppLog.write("subtitle", "subtitle aligned audioEnd=\(String(format: "%.1f", audioEnd)) vlc=\(String(format: "%.1f", current)) lagSec=\(String(format: "%.1f", current - audioEnd))")
         }

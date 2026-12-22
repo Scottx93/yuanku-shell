@@ -742,7 +742,7 @@ actor WhisperKitPregen {
 
     func pipeline(model: WhisperModel) async throws -> WhisperKit {
         if let pipe, loadedModel == model { return pipe }
-        let name = model == .small ? "openai_whisper-small" : "openai_whisper-base"
+        let name = model.kitName
         AppLog.write("pregen", "whisperkit loading model=\(name)")
         let config = WhisperKitConfig(model: name, download: true)
         let p = try await WhisperKit(config)

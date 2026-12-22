@@ -19,40 +19,48 @@ enum AISubtitleEngine: String {
     var category: AISubtitleModelCategory {
         self == .apple ? .streaming : .segment
     }
-    /// Realtime playback engine: Apple streaming only. Any stored
-    /// legacy choice (whisper/sherpa) migrates to Apple; Whisper
-    /// remains available for pre-generation only.
-    static var current: AISubtitleEngine { .apple }
+    /// Realtime playback engine (build 29): user-selectable in
+    /// 设置 › AI 字幕, default Apple. "whisper" = WhisperKit
+    /// streaming (CoreML / Neural Engine, VAD segments, window
+    /// resets on seek at the drag point).
+    static var current: AISubtitleEngine {
+        UserDefaults.standard.string(forKey: "aiSubtitleEngine") == "whisper"
+            ? .whisper : .apple
+    }
 }
 
 /// Whisper model choices. All multilingual quantized ggml models from
 /// the official whisper.cpp HuggingFace repo; larger = more accurate,
 /// slower and hotter. Selected model persisted as whisperModel.
 enum WhisperModel: String, CaseIterable, Identifiable {
-    case base, small
+    case base, small, medium
     var id: String { rawValue }
     var displayName: String {
         switch self {
         case .base: return "Base（快速）"
         case .small: return "Small（更高精度）"
+        case .medium: return "Medium（最高精度）"
         }
     }
     var fileName: String {
         switch self {
         case .base: return "ggml-base-q5_1.bin"
         case .small: return "ggml-small-q5_1.bin"
+        case .medium: return "ggml-medium-q5_0.bin"
         }
     }
     var approxSize: String {
         switch self {
         case .base: return "约 57 MB"
         case .small: return "约 181 MB"
+        case .medium: return "约 514 MB"
         }
     }
     var note: String {
         switch self {
         case .base: return "速度最快，实时字幕首选"
         case .small: return "精度明显更高，适合预生成，延迟和耗电增加"
+        case .medium: return "精度最高，适合预生成；流式延迟和耗电明显增加"
         }
     }
     var url: URL {
@@ -67,12 +75,14 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         switch self {
         case .base: return "ggml-base-encoder.mlmodelc.zip"
         case .small: return "ggml-small-encoder.mlmodelc.zip"
+        case .medium: return "ggml-medium-encoder.mlmodelc.zip"
         }
     }
     var coremlZipSize: String {
         switch self {
         case .base: return "约 36 MB"
         case .small: return "约 156 MB"
+        case .medium: return "约 1.1 GB"
         }
     }
     /// Folder name whisper.cpp looks for beside the ggml file, e.g.
@@ -84,12 +94,12 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(coremlZipName)")!
     }
     static var selected: WhisperModel {
-        // Medium was removed in v5.7 (user): a stored "medium"
-        // selection migrates to Small, the highest remaining tier.
+        // Medium re-added build 29 (user: 再高一档精度).
         let raw = UserDefaults.standard.string(forKey: "whisperModel") ?? "base"
-        if raw == "medium" { return .small }
         return WhisperModel(rawValue: raw) ?? .base
     }
+    /// WhisperKit model repo name (CoreML / Neural Engine).
+    var kitName: String { "openai_whisper-\(rawValue)" }
 }
 
 /// Whisper model download/cache (base/small, each downloadable
@@ -156,7 +166,8 @@ final class WhisperModelManager: NSObject, ObservableObject {
         }
     }
     func refresh() {
-        cleanupLegacyMedium()
+        // Build 29: Medium is a selectable tier again; do not
+        // delete a previously downloaded medium model.
         downloadedModels = Set(WhisperModel.allCases.filter { Self.isDownloaded($0) })
         coremlModels = Set(WhisperModel.allCases.filter { Self.hasCoreML($0) })
     }
@@ -444,7 +455,9 @@ final class WhisperRecognizer {
     }
     static func prewarm() {
         guard AISubtitleEngine.current == .whisper else { return }
-        DispatchQueue.global(qos: .utility).async { _ = loadShared() }
+        // WhisperKit streaming: warm the CoreML pipeline (model
+        // auto-downloads on first use).
+        Task { _ = try? await WhisperKitPregen.shared.pipeline(model: WhisperModel.selected) }
     }
 
     private let lang: String
@@ -462,9 +475,7 @@ final class WhisperRecognizer {
     private var pendingSince: Date?
     private var droppedSegments = 0
     /// Realtime model: Base if downloaded, else the selected model.
-    static var realtimeModel: WhisperModel {
-        WhisperModelManager.isDownloaded(.base) ? .base : WhisperModel.selected
-    }
+    static var realtimeModel: WhisperModel { WhisperModel.selected }
     private var converter: AVAudioConverter?
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                              sampleRate: 16000, channels: 1, interleaved: false)!
@@ -603,6 +614,116 @@ final class WhisperRecognizer {
             guard let self, !text.isEmpty else { return }
             self.lock.lock(); let stopped = self.stopped; self.lock.unlock()
             if !stopped { self.onText(text) }
+        }
+    }
+}
+
+/// WhisperKit streaming recognizer (build 29): PCM -> 16kHz mono
+/// Float -> energy VAD segmentation (silence ~0.45s or max ~4s)
+/// -> WhisperKit transcribe (CoreML, Neural Engine) -> sentence
+/// text into the existing translation pipeline. Seek/swipe uses
+/// the normal stop/start cycle, so the window resets at the drag
+/// point and recognition starts from there. Latest-only queue:
+/// a newer segment replaces a queued older one.
+final class WhisperKitStreamRecognizer {
+    private let lang: String
+    private let onText: (String) -> Void
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var speechSamples = 0
+    private var silenceSamples = 0
+    private var hasSpeech = false
+    private var stopped = false
+    private var transcribing = false
+    private var pendingSegment: [Float]?
+    private var converter: AVAudioConverter?
+    private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                             sampleRate: 16000, channels: 1, interleaved: false)!
+
+    init(lang: String, onText: @escaping (String) -> Void) {
+        self.lang = lang; self.onText = onText
+    }
+    func stop() {
+        lock.lock(); stopped = true; samples = []
+        pendingSegment = nil; lock.unlock()
+    }
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard let converted = convertTo16k(buffer),
+              let channel = converted.floatChannelData?[0] else { return }
+        let frames = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+        guard !frames.isEmpty else { return }
+        var sum: Float = 0
+        for s in frames { sum += s * s }
+        let rms = sqrt(sum / Float(frames.count))
+        lock.lock()
+        if stopped { lock.unlock(); return }
+        samples.append(contentsOf: frames)
+        if rms > 0.012 {
+            hasSpeech = true; speechSamples += frames.count; silenceSamples = 0
+        } else if hasSpeech {
+            silenceSamples += frames.count
+        }
+        let shouldFlush = hasSpeech && speechSamples > 4800 &&
+            (silenceSamples > 7200 || samples.count > 64000)
+        var segment: [Float] = []
+        if shouldFlush {
+            segment = Array(samples.suffix(72000))
+            samples = Array(samples.suffix(4800))
+            hasSpeech = false; speechSamples = 0; silenceSamples = 0
+        } else if !hasSpeech && samples.count > 16000 {
+            samples = Array(samples.suffix(4800))
+        }
+        lock.unlock()
+        if !segment.isEmpty { transcribe(segment) }
+    }
+    private func convertTo16k(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        if buffer.format.sampleRate == 16000 && buffer.format.channelCount == 1
+            && buffer.format.commonFormat == .pcmFormatFloat32 { return buffer }
+        if converter == nil || converter!.inputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: targetFormat)
+        }
+        guard let converter else { return nil }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 1024
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return nil }
+        var error: NSError?; var fed = false
+        converter.convert(to: out, error: &error) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true; status.pointee = .haveData; return buffer
+        }
+        return error == nil && out.frameLength > 0 ? out : nil
+    }
+    private func transcribe(_ segment: [Float]) {
+        lock.lock()
+        if stopped { lock.unlock(); return }
+        if transcribing { pendingSegment = segment; lock.unlock(); return }
+        transcribing = true
+        lock.unlock()
+        run(segment)
+    }
+    private func run(_ segment: [Float]) {
+        let lang = self.lang
+        let model = WhisperModel.selected
+        Task { [weak self] in
+            let t0 = Date()
+            var text = ""
+            do {
+                let segs = try await WhisperKitPregen.shared.transcribe(
+                    samples: segment, lang: lang, model: model)
+                text = segs.map(\.text).joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } catch {
+                AppLog.write("whisper", "whisperkit stream error \(error.localizedDescription)")
+            }
+            AppLog.write("whisper", "whisperkit stream segment audioSec=\(String(format: "%.1f", Double(segment.count) / 16000)) inferMs=\(Int(Date().timeIntervalSince(t0) * 1000)) model=\(model.rawValue) coreml=ane chars=\(text.count)")
+            guard let self else { return }
+            self.lock.lock()
+            let pending = self.pendingSegment
+            self.pendingSegment = nil
+            let stopped = self.stopped
+            if pending == nil || stopped { self.transcribing = false }
+            self.lock.unlock()
+            if !stopped, !text.isEmpty { self.onText(text) }
+            if let pending, !stopped { self.run(pending) }
         }
     }
 }
