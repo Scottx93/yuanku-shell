@@ -2353,6 +2353,15 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var timebase: CMTimebase?
     private var possibleObservation: NSKeyValueObservation?
     private var pendingStart = false
+    /// Build 45: controller/host/layer pre-created while
+    /// foreground (host parked behind the root view) so
+    /// resign-active can start PiP instantly; building
+    /// everything at resign time + the old 1.2s leave
+    /// confirmation meant startPictureInPicture landed
+    /// after backgrounding and AVKit refused it (-1001,
+    /// log 2026-12-23; manual foreground start worked).
+    private var prepared = false
+    var isPrepared: Bool { prepared && controller != nil }
     private var startRequested = false
     private var startAttempts = 0
     // Build 37: startPictureInPicture can be silently dropped
@@ -2382,8 +2391,49 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         "pending=\(pendingStart) requested=\(startRequested) active=\(isActive) possible=\(controller?.isPictureInPicturePossible ?? false) willStart=\(willStartReceived)"
     }
 
+    /// Build 45: pre-create everything while foreground;
+    /// does NOT float the window. Host stays behind the
+    /// root view until start() brings it forward.
+    func prepare(percent: Int, title: String = "", in window: UIWindow?) {
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              !isStartingOrActive else { return }
+        if isPrepared {
+            self.percent = percent
+            if !title.isEmpty { self.title = title }
+            enqueueFrame()
+            return
+        }
+        build(percent: percent, title: title, in: window, autoStart: false)
+    }
     func start(percent: Int, title: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        self.percent = percent
+        if !title.isEmpty { self.title = title }
+        // Build 45 fast path: prepared controller starts
+        // immediately at resign-active, no build delay.
+        if isPrepared, !isStartingOrActive {
+            prepared = false
+            lastWindow = window ?? lastWindow
+            if let host = hostView, let win = window ?? host.window {
+                host.frame = CGRect(x: (win.bounds.width - 320) / 2,
+                                    y: win.safeAreaInsets.top + 12,
+                                    width: 320, height: 88)
+                host.alpha = 1
+                host.layer.cornerRadius = 16
+                host.clipsToBounds = true
+                layer?.frame = host.bounds
+                win.addSubview(host)
+            }
+            pendingStart = autoStart; startRequested = false; startAttempts = 0
+        prepared = !autoStart
+            enqueueFrame()
+            AppLog.write("pregen", "pregen pip start from prepared controller percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
+            tryStart()
+            return
+        }
+        build(percent: percent, title: title, in: window, autoStart: true)
+    }
+    private func build(percent: Int, title: String, in window: UIWindow?, autoStart: Bool) {
         self.percent = percent
         if !title.isEmpty { self.title = title }
         // Build 28: start exactly once. Scene-phase + manual +
@@ -2447,7 +2497,14 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             host.layer.cornerRadius = 16
             host.clipsToBounds = true
             display.frame = host.bounds
-            window.addSubview(host)
+            if autoStart {
+                window.addSubview(host)
+            } else {
+                // Prepared only: park behind the root view
+                // so it never covers browsing; start()
+                // brings it forward for the transition.
+                window.insertSubview(host, at: 0)
+            }
         }
         // Sample-buffer PiP needs a running control timebase whose
         // clock the frame PTS follow; without it the system never
@@ -2492,13 +2549,21 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.enqueueFrame()
-                self.tryStart()
+                // Prepared-but-not-started: no frame churn;
+                // update()/prepare() refresh the frame.
+                if self.pendingStart || self.isActive {
+                    self.enqueueFrame()
+                    self.tryStart()
+                }
             }
         }
-        AppLog.write("pregen", "pregen pip start percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
+        AppLog.write("pregen", "pregen pip \(autoStart ? "start" : "prepared") percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
     }
-    func update(percent: Int) { self.percent = percent; if isActive { enqueueFrame() } }
+    func update(percent: Int) {
+        let changed = percent != self.percent
+        self.percent = percent
+        if isActive || (isPrepared && changed) { enqueueFrame() }
+    }
     /// Build 42: refresh an already-floating window's
     /// title/percent (batch cross-item) WITHOUT any start
     /// path -- foreground reconcile must never pop a new
@@ -2585,6 +2650,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         stopTimerOnly()
         startWatchdog?.cancel(); startWatchdog = nil
         pendingStart = false; startRequested = false
+        prepared = false
         willStartReceived = false; startRequestedAt = nil
         possibleObservation?.invalidate(); possibleObservation = nil
         if isActive { controller?.stopPictureInPicture() }
@@ -2619,6 +2685,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 win.insertSubview(host, at: 0)
             }
             self.willStartReceived = true
+            self.prepared = false
             self.failRetries = 0
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             self.timeoutRetries = 0
@@ -2866,23 +2933,16 @@ final class PregenManager: ObservableObject {
     /// retries.
     private var pipSuppressedGeneration: Int?
     private var pipWindowRetry: DispatchWorkItem?
-    /// Build 43: pending auto-open confirmation. Going
-    /// inactive alone no longer pops the task PiP --
-    /// pulling down Control Centre / a Face ID prompt /
-    /// the app switcher all resign active without
-    /// leaving the app. The open is confirmed only if
-    /// the app is still non-active 1.2s later, or the
-    /// moment it actually reaches the background
-    /// (definitive leave; firing then instead of
-    /// waiting out the delay keeps the start as early
-    /// as possible, AVKit refuses late starts).
-    /// Returning to active inside the window cancels it.
-    private var pipAutoConfirm: DispatchWorkItem?
-    /// True once a leave has been confirmed (background
-    /// reached or the 1.2s still-inactive check passed)
-    /// until the app is active again; lets the deferred
-    /// no-key-window retry run while backgrounded in
-    /// that confirmed leave, never on a mere inactive.
+    /// Build 45: resign-active starts the keep-alive
+    /// PiP IMMEDIATELY (build 43's 1.2s leave
+    /// confirmation landed the start after
+    /// backgrounding, appState=2, and AVKit refused it
+    /// -1001). Control Centre / Face ID false alarms
+    /// are undone by appDidBecomeActive auto-closing
+    /// the auto-opened window on foreground return.
+    /// True from resign-active until active again;
+    /// lets the deferred no-key-window retry run while
+    /// backgrounded in that leave.
     private var pipLeaveConfirmed = false
     /// Build 43 source mark: the floating task PiP was
     /// opened automatically (background keep-alive) vs
@@ -3798,6 +3858,15 @@ final class PregenManager: ObservableObject {
                             self?.ingestCues(newCues, gen: gen)
                         }
                     },
+                    onRecognized: { throughSec in
+                        Task { @MainActor [weak self] in
+                            guard let self, gen == self.generation else { return }
+                            if throughSec > self.checkpointThroughSec {
+                                self.checkpointThroughSec = throughSec
+                                self.saveCheckpoint(gen: gen)
+                            }
+                        }
+                    },
                     waitIfPaused: { [weak self] in
                         guard let self else { return false }
                         return await self.waitWhilePausedForLive(gen: gen)
@@ -3841,9 +3910,15 @@ final class PregenManager: ObservableObject {
     private func saveCheckpoint(gen: Int) {
         guard gen == generation, generating,
               !pipelineCues.isEmpty else { return }
-        checkpointThroughSec = max(
-            checkpointThroughSec,
-            pipelineCues.map(\.end).max() ?? 0)
+        // Build 45: throughSec is the recognised point
+        // (onRecognized), NOT the furthest cue end --
+        // sparse dialogue made cue-end jump (997->1054s
+        // in one chunk, log 2026-12-23) and resume then
+        // skipped/re-did audio. Cue end is only a
+        // fallback before any recognised report.
+        if checkpointThroughSec <= 0 {
+            checkpointThroughSec = pipelineCues.map(\.end).max() ?? 0
+        }
         PregenCheckpointStore.save(.init(
             videoID: videoID, lang: pendingLang,
             target: pendingTarget,
@@ -4275,7 +4350,6 @@ final class PregenManager: ObservableObject {
         PregenPiPManager.shared.stop()
         pipNotice = ""; pipSuppressedGeneration = nil
         pipWindowRetry?.cancel(); pipWindowRetry = nil
-        pipAutoConfirm?.cancel(); pipAutoConfirm = nil
         pipLeaveConfirmed = false
         pipOpenedAutomatically = false
         endBackgroundTask()
@@ -4303,8 +4377,7 @@ final class PregenManager: ObservableObject {
     func reconcileAutoPiP(reason: String) {
         guard generating else {
             pipWindowRetry?.cancel(); pipWindowRetry = nil
-            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
-            pipOpenedAutomatically = false
+                pipOpenedAutomatically = false
             if PregenPiPManager.shared.isStartingOrActive {
                 AppLog.write("pregen", "pregen pip auto-close (\(reason)): no active task")
             }
@@ -4312,12 +4385,12 @@ final class PregenManager: ObservableObject {
             if !batchActive { pipNotice = "" }
             return
         }
-        // Build 43: the automatic-open moment is the
-        // CONFIRMED leave (see pipAutoConfirm), not the
-        // raw resign-active. Its deferred no-key-window
-        // retry may run while still non-active in that
-        // confirmed leave; if the user already came back
-        // to the foreground, it must not pop the window.
+        // Build 45: the automatic-open moment is
+        // resign-active itself. Its deferred
+        // no-key-window retry may run while still
+        // non-active in that leave; if the user already
+        // came back to the foreground, it must not pop
+        // the window.
         let leavingForeground = reason == "leave-confirmed"
             || (reason == "window-retry" && pipLeaveConfirmed
                 && UIApplication.shared.applicationState != .active)
@@ -4330,8 +4403,29 @@ final class PregenManager: ObservableObject {
             PregenPiPManager.shared.refresh(
                 percent: Int(progress * 100), title: title)
         } else {
-            AppLog.write("pregen", "pregen pip auto-open skipped (\(reason)): foreground generation does not pop task pip")
+            // Build 45: foreground never pops the window,
+            // but pre-create the controller now so the
+            // resign-active start is instant.
+            prepareAutoPiP()
+            AppLog.write("pregen", "pregen pip auto-open skipped (\(reason)): foreground generation does not pop task pip; controller prepared=\(PregenPiPManager.shared.isPrepared)")
         }
+    }
+    /// Build 45: pre-create the keep-alive PiP
+    /// controller while foreground (toggle on, no
+    /// manual video PiP, key window present). Never
+    /// floats anything by itself.
+    private func prepareAutoPiP() {
+        guard generating,
+              UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true,
+              !PregenPiPManager.shared.isStartingOrActive,
+              !PiPManager.shared.isStartingOrActive,
+              !VLCEngine.anyPiPActive,
+              UIApplication.shared.applicationState == .active,
+              let window = UIApplication.shared.connectedScenes
+                .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first
+        else { return }
+        PregenPiPManager.shared.prepare(
+            percent: Int(progress * 100), title: title, in: window)
     }
     /// Settings toggle flipped mid-job: on -> arm the
     /// background auto-open (foreground still does not
@@ -4343,8 +4437,7 @@ final class PregenManager: ObservableObject {
             pipNotice = ""
             reconcileAutoPiP(reason: "toggle-on")
         } else if generating {
-            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
-            pipOpenedAutomatically = false
+                pipOpenedAutomatically = false
             PregenPiPManager.shared.stop()
             pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
             AppLog.write("pregen", "pregen pip auto-close (toggle-off)")
@@ -4358,33 +4451,22 @@ final class PregenManager: ObservableObject {
         // waiting).
         appInBackground = true
         guard generating else { return }
-        if pipAutoConfirm != nil {
-            // Build 43: reaching the background confirms
-            // the leave definitively (Control Centre /
-            // Face ID never get here). Fire the pending
-            // auto-open now rather than waiting out the
-            // 1.2s -- the earlier the start, the better
-            // its chance against AVKit's background
-            // refusal; enterPiP attempts it because the
-            // leave is confirmed.
-            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
-            pipLeaveConfirmed = true
-            AppLog.write("pregen", "pregen pip leave confirmed (background reached)")
+        // Build 45: resign-active already started the
+        // keep-alive PiP; reaching background only
+        // retries if that start never happened (e.g.
+        // no key window at resign time). A refusal here
+        // lands in the normal failure path.
+        pipLeaveConfirmed = true
+        if !PregenPiPManager.shared.isStartingOrActive {
+            AppLog.write("pregen", "pregen pip leave confirmed (background reached, not yet starting)")
             reconcileAutoPiP(reason: "leave-confirmed")
-            return
         }
-        reconcileAutoPiP(reason: "backgrounded")
     }
     func appDidBecomeActive() {
         appInBackground = false
-        // Build 43: back to active inside the confirm
-        // window (Control Centre dismissed, Face ID
-        // done) cancels the pending auto-open -- it was
-        // never a real leave.
-        if pipAutoConfirm != nil {
-            pipAutoConfirm?.cancel(); pipAutoConfirm = nil
-            AppLog.write("pregen", "pregen pip auto-open cancelled: back to active within confirm window (not a real leave)")
-        }
+        // Build 45: Control Centre / Face ID false
+        // alarm -- the auto-opened window closes below
+        // on foreground return.
         pipLeaveConfirmed = false
         // Build 43: an AUTOMATICALLY opened task PiP
         // closes on return to the foreground (its
@@ -4403,42 +4485,25 @@ final class PregenManager: ObservableObject {
         pipOpenedAutomatically = false
         reconcileAutoPiP(reason: "scene-active")
     }
-    /// Build 43: resigning active is NOT yet leaving --
-    /// Control Centre, Face ID, the app switcher and
-    /// notification banners all pass through inactive.
-    /// Arm a 1.2s confirmation instead of popping the
-    /// task PiP immediately: still non-active then (or
-    /// background reached sooner, see appDidBackground)
-    /// opens it; back to active cancels it. The
-    /// background task keeps the process runnable for
-    /// the confirmation. Manual-close / failure
-    /// suppression from this foreground session is
-    /// lifted here, so a confirmed leave reopens it.
-    /// Video PiP stays manual-only, untouched.
+    /// Build 45: resigning active starts the
+    /// keep-alive PiP IMMEDIATELY, from the prepared
+    /// controller. Waiting to confirm a real leave
+    /// (build 43, 1.2s) put startPictureInPicture
+    /// after backgrounding (appState=2) and AVKit
+    /// refused it (-1001, log 2026-12-23); manual
+    /// foreground starts always worked. Control
+    /// Centre / Face ID false alarms auto-close on
+    /// foreground return (appDidBecomeActive).
+    /// Manual-close / failure suppression from this
+    /// foreground session is lifted here, so leaving
+    /// reopens it. Video PiP stays manual-only.
     func appWillResignActive() {
         guard generating else { return }
         pipSuppressedGeneration = nil
-        guard pipAutoConfirm == nil,
-              !PregenPiPManager.shared.isStartingOrActive
-        else { return }
+        pipLeaveConfirmed = true
         beginBackgroundTask()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pipAutoConfirm = nil
-            guard self.generating,
-                  UIApplication.shared.applicationState != .active
-            else {
-                AppLog.write("pregen", "pregen pip auto-open skipped: active again at confirm time")
-                return
-            }
-            self.pipLeaveConfirmed = true
-            AppLog.write("pregen", "pregen pip leave confirmed (still non-active after 1.2s)")
-            self.reconcileAutoPiP(reason: "leave-confirmed")
-        }
-        pipAutoConfirm = work
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + 1.2, execute: work)
-        AppLog.write("pregen", "pregen pip auto-open pending leave confirmation (1.2s)")
+        AppLog.write("pregen", "pregen pip auto-open at resign-active (immediate, prepared=\(PregenPiPManager.shared.isPrepared))")
+        reconcileAutoPiP(reason: "leave-confirmed")
     }
     private func pipAutoFailed(_ reason: String) {
         guard generating else { return }

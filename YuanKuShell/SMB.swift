@@ -1010,6 +1010,10 @@ struct SMBBrowseView: View {
     @State private var selectedNames: Set<String> = []
     @State private var generatedNames: Set<String> = []
     @State private var batchQueuedCount: Int?
+    // Build 45 batch delete over the same multi-select.
+    @State private var confirmBatchDelete = false
+    @State private var batchDeleting = false
+    @State private var batchDeleteReport = ""
     @AppStorage("smbFolderSort") private var sortRaw = SMBFolderSort.name.rawValue
     @AppStorage("smbFolderDescending") private var descending = false
 
@@ -1186,10 +1190,10 @@ struct SMBBrowseView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 if selecting {
-                                    Image(systemName: generatedNames.contains(entry.name)
-                                          ? "captions.bubble.fill"
-                                          : (selectedNames.contains(entry.name)
-                                             ? "checkmark.circle.fill" : "circle"))
+                                    Image(systemName: selectedNames.contains(entry.name)
+                                          ? "checkmark.circle.fill"
+                                          : (generatedNames.contains(entry.name)
+                                             ? "captions.bubble.fill" : "circle"))
                                         .font(.title3)
                                         .foregroundStyle(selectedNames.contains(entry.name)
                                                          ? Color.accentColor : Color.secondary)
@@ -1217,12 +1221,12 @@ struct SMBBrowseView: View {
                             }
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
-                            .opacity(selecting && generatedNames.contains(entry.name) ? 0.55 : 1)
+                            .opacity(1)
                         }
                         .accessibilityLabel("视频，\(entry.name)，\(metaText(entry))\(generatedNames.contains(entry.name) ? "，已有字幕" : "")\(selecting ? (selectedNames.contains(entry.name) ? "，已选" : "，未选") : "")")
                         .accessibilityHint(selecting
                             ? (generatedNames.contains(entry.name)
-                               ? "已有字幕，全选时会跳过" : "点按勾选或取消")
+                               ? "已有字幕，生成时会跳过，可勾选删除" : "点按勾选或取消")
                             : "播放这个视频")
                         .accessibilityActions { fileAccessibilityActions(entry) }
                         .contextMenu { fileMenu(entry) }
@@ -1289,6 +1293,24 @@ struct SMBBrowseView: View {
         } message: {
             Text("\(batchQueuedCount ?? 0) 个视频将依次生成字幕，可在「任务」页查看进度。已有字幕的已跳过。")
         }
+        .confirmationDialog(
+            "删除已选 \(selectedNames.count) 个视频？",
+            isPresented: $confirmBatchDelete,
+            titleVisibility: .visible) {
+            Button("删除 \(selectedNames.count) 个", role: .destructive) {
+                performBatchDelete()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从 SMB 服务器永久删除这 \(selectedNames.count) 个视频文件，无法恢复。")
+        }
+        .alert("批量删除", isPresented: Binding(
+            get: { !batchDeleteReport.isEmpty },
+            set: { if !$0 { batchDeleteReport = "" } })) {
+            Button("好", role: .cancel) { batchDeleteReport = "" }
+        } message: {
+            Text(batchDeleteReport)
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: .yuankuLocalSubtitlesChanged)) { _ in
             refreshGenerated()
@@ -1318,7 +1340,7 @@ struct SMBBrowseView: View {
                         refreshGenerated()
                     }
                     .frame(minHeight: 44)
-                    .accessibilityHint("多选视频批量生成字幕")
+                    .accessibilityHint("多选视频批量生成字幕或删除")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -1362,18 +1384,27 @@ struct SMBBrowseView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if selecting {
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
                     Text("已选 \(selectedNames.count)")
                         .font(.subheadline.weight(.semibold))
                         .accessibilityLabel("已选 \(selectedNames.count) 个视频")
                     Spacer()
                     Button("全选本页") { selectAllDisplayed() }
                         .frame(minHeight: 44)
-                        .disabled(selectableVideos.isEmpty)
+                        .disabled(selectableVideos.isEmpty || batchDeleting)
+                    Button(role: .destructive) {
+                        confirmBatchDelete = true
+                    } label: {
+                        Text(batchDeleting ? "删除中…" : "删除")
+                            .foregroundStyle(.red)
+                    }
+                    .frame(minHeight: 44)
+                    .disabled(selectedNames.isEmpty || batchDeleting)
+                    .accessibilityLabel("删除已选 \(selectedNames.count) 个视频")
                     Button("开始生成") { startBatchGeneration() }
                         .buttonStyle(.borderedProminent)
                         .frame(minHeight: 44)
-                        .disabled(selectedNames.isEmpty)
+                        .disabled(!hasGeneratableSelection || batchDeleting)
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
@@ -1393,11 +1424,9 @@ struct SMBBrowseView: View {
             Button {
                 selecting = true
                 refreshGenerated()
-                if !generatedNames.contains(entry.name) {
-                    selectedNames = [entry.name]
-                }
+                selectedNames = [entry.name]
             } label: {
-                Label("多选生成字幕", systemImage: "checklist")
+                Label("多选生成/删除", systemImage: "checklist")
             }
         }
         Button {
@@ -1417,12 +1446,10 @@ struct SMBBrowseView: View {
     @ViewBuilder
     private func fileAccessibilityActions(_ entry: SMBEntry) -> some View {
         if entry.isVideo && share != nil && !selecting {
-            Button("多选生成字幕") {
+            Button("多选生成/删除") {
                 selecting = true
                 refreshGenerated()
-                if !generatedNames.contains(entry.name) {
-                    selectedNames = [entry.name]
-                }
+                selectedNames = [entry.name]
             }
         }
         Button("重命名") {
@@ -1503,15 +1530,16 @@ struct SMBBrowseView: View {
 
     // MARK: Build 43 batch subtitle generation
 
-    /// Videos on this page （当前排序/搜索结果） that can still
-    /// be queued: already-generated ones are marked and
-    /// 全选本页 skips them.
-    private var selectableVideos: [SMBEntry] {
-        videos.filter { !generatedNames.contains($0.name) }
+    /// Videos on this page （当前排序/搜索结果）. 全选本页
+    /// includes already-generated ones (batch delete needs
+    /// them); generation filters them out at queue time.
+    private var selectableVideos: [SMBEntry] { videos }
+
+    private var hasGeneratableSelection: Bool {
+        selectedNames.contains { !generatedNames.contains($0) }
     }
 
     private func toggleSelection(_ entry: SMBEntry) {
-        guard !generatedNames.contains(entry.name) else { return }
         if selectedNames.contains(entry.name) {
             selectedNames.remove(entry.name)
         } else {
@@ -1619,6 +1647,64 @@ struct SMBBrowseView: View {
         batchQueuedCount = items.count
         selecting = false
         selectedNames = []
+    }
+
+    /// Build 45: delete the multi-select one by one from
+    /// the SMB server. Successes leave the list/selection;
+    /// failures stay selected and are reported by name.
+    private func performBatchDelete() {
+        guard let share, !batchDeleting else { return }
+        let names = displayed.filter {
+            $0.isVideo && selectedNames.contains($0.name)
+        }.map(\.name)
+        let onPage = Set(names)
+        let targets = names + entries.filter {
+            $0.isVideo && selectedNames.contains($0.name)
+                && !onPage.contains($0.name)
+        }.map(\.name)
+        guard !targets.isEmpty else { return }
+        batchDeleting = true
+        let password = SMBKeychain.password(for: config.id)
+        Task {
+            var deleted: [String] = []
+            var failed: [(String, String)] = []
+            for name in targets {
+                do {
+                    try await SMBClient.delete(
+                        config: config, password: password,
+                        share: share,
+                        path: SMBClient.join(path, name))
+                    deleted.append(name)
+                } catch {
+                    failed.append((name, SMBClient.friendlyError(error)))
+                }
+            }
+            AppLog.write("smb",
+                "batch delete done deleted=\(deleted.count) failed=\(failed.count) share=\(share)")
+            entries.removeAll { deleted.contains($0.name) }
+            selectedNames = Set(failed.map(\.0))
+            generatedNames.subtract(deleted)
+            batchDeleting = false
+            if failed.isEmpty {
+                selecting = false
+                batchDeleteReport = "已删除 \(deleted.count) 个视频。"
+            } else {
+                let detail = failed.prefix(5)
+                    .map { "「\($0.0)」：\($0.1)" }
+                    .joined(separator: "\n")
+                let more = failed.count > 5
+                    ? "\n…等 \(failed.count) 个失败" : ""
+                batchDeleteReport =
+                    "已删除 \(deleted.count) 个，失败 \(failed.count) 个（仍保留勾选）：\n"
+                    + detail + more
+            }
+            await load()
+            // load() intersects selection with the refreshed
+            // list; restore failed names that still exist.
+            selectedNames = Set(failed.map(\.0))
+                .intersection(Set(entries.map(\.name)))
+            if !selectedNames.isEmpty { selecting = true }
+        }
     }
 
     private func play(_ entry: SMBEntry) {

@@ -620,7 +620,8 @@ enum PregenTranscriber {
         onCues: @escaping ([PregenCue]) -> Void,
         waitIfPaused: @escaping () async -> Bool = { true },
         resumeSec: Double = 0,
-        cueOffsetSec: Double? = nil) async throws -> [PregenCue] {
+        cueOffsetSec: Double? = nil,
+        onRecognized: @escaping (Double) -> Void = { _ in }) async throws -> [PregenCue] {
         // Build 43 resume: seek the local reader to the
         // checkpoint so recognition cost is actually skipped;
         // cue times come back 0-based and are shifted by
@@ -652,7 +653,8 @@ enum PregenTranscriber {
                         if !out.isEmpty { emitted = true }
                         onCues(out)
                     },
-                    waitIfPaused: waitIfPaused, startSec: currentSeek)
+                    waitIfPaused: waitIfPaused, startSec: currentSeek,
+                    onRecognized: onRecognized)
                 return transform(cues)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
@@ -688,7 +690,8 @@ enum PregenTranscriber {
                            onCues: @escaping ([PregenCue]) -> Void = { _ in },
                            waitIfPaused: @escaping () async -> Bool = { true },
                            serverRel: String? = nil,
-                           resumeFromSec: Double = 0) async throws -> [PregenCue] {
+                           resumeFromSec: Double = 0,
+                           onRecognized: @escaping (Double) -> Void = { _ in }) async throws -> [PregenCue] {
         // Build 43: serverRel (web video rel path) enables the
         // protocol-0.3 server audio track for http sources;
         // resumeFromSec is the checkpoint recognition point.
@@ -746,7 +749,8 @@ enum PregenTranscriber {
                     resumeSec: resume, lang: lang, model: model,
                     isCancelled: isCancelled, progress: progress,
                     phase: phase, onCues: onCues,
-                    waitIfPaused: waitIfPaused) {
+                    waitIfPaused: waitIfPaused,
+                    onRecognized: onRecognized) {
                     return cues
                 }
             }
@@ -779,7 +783,7 @@ enum PregenTranscriber {
                         lang: lang, model: model, isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
                         onCues: onCues, waitIfPaused: waitIfPaused,
-                        resumeSec: resume)
+                        resumeSec: resume, onRecognized: onRecognized)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .modelMissing { throw e }
@@ -802,7 +806,7 @@ enum PregenTranscriber {
                     isCancelled: isCancelled,
                     progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
                     onCues: onCues, waitIfPaused: waitIfPaused,
-                    resumeSec: resume)
+                    resumeSec: resume, onRecognized: onRecognized)
                 clearCachedSource(for: sourceURL)
                 return cues
             }
@@ -845,7 +849,7 @@ enum PregenTranscriber {
                         isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
                         onCues: onCues, waitIfPaused: waitIfPaused,
-                        resumeSec: resume)
+                        resumeSec: resume, onRecognized: onRecognized)
                     if attempt == 2 { clearCachedSource(for: sourceURL) }
                     return cues
                 } catch {
@@ -915,7 +919,8 @@ enum PregenTranscriber {
                             if !newCues.isEmpty { emitted = true }
                             onCues(newCues)
                         },
-                        waitIfPaused: waitIfPaused, resumeSec: resume)
+                        waitIfPaused: waitIfPaused, resumeSec: resume,
+                        onRecognized: onRecognized)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError,
@@ -939,7 +944,8 @@ enum PregenTranscriber {
                     lang: lang, model: model, isCancelled: isCancelled,
                     progress: progress,
                     onCues: { onCues(shifted($0, by: resume)) },
-                    waitIfPaused: waitIfPaused, startSec: resume)
+                    waitIfPaused: waitIfPaused, startSec: resume,
+                    onRecognized: onRecognized)
                 return shifted(cues, by: resume)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
@@ -971,7 +977,8 @@ enum PregenTranscriber {
                         if !out.isEmpty { emitted = true }
                         onCues(out)
                     },
-                    waitIfPaused: waitIfPaused, startSec: currentSeek)
+                    waitIfPaused: waitIfPaused, startSec: currentSeek,
+                    onRecognized: onRecognized)
                 return transform(cues)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
@@ -1104,7 +1111,8 @@ enum PregenTranscriber {
         progress: @escaping (Double) -> Void,
         phase: @escaping (String) -> Void,
         onCues: @escaping ([PregenCue]) -> Void,
-        waitIfPaused: @escaping () async -> Bool) async throws -> [PregenCue]? {
+        waitIfPaused: @escaping () async -> Bool,
+        onRecognized: @escaping (Double) -> Void = { _ in }) async throws -> [PregenCue]? {
         guard var comps = URLComponents(url: sourceURL,
                                         resolvingAgainstBaseURL: false),
               comps.host != nil else { return nil }
@@ -1124,6 +1132,7 @@ enum PregenTranscriber {
         capConfig.httpCookieStorage = nil
         capConfig.timeoutIntervalForRequest = 2
         capConfig.timeoutIntervalForResource = 2
+        let handshakeT0 = Date()
         var declaredKbps = 64.0
         var minFactor = 2.0
         do {
@@ -1139,6 +1148,7 @@ enum PregenTranscriber {
             let params = capabilitiesAudioParams(obj)
             declaredKbps = params.bitrateKbps
             minFactor = params.minFactor
+            AppLog.write("pregen", "protocol0.3 handshake ok status=\(status) kbps=\(Int(params.bitrateKbps)) minFactor=\(String(format: "%.1f", params.minFactor)) elapsedMs=\(Int(Date().timeIntervalSince(handshakeT0) * 1000))")
             guard capabilitiesAllowAudioTrack(obj) else {
                 let keys = (obj as? [String: Any])?.keys.sorted()
                     .joined(separator: ",") ?? "?"
@@ -1314,7 +1324,11 @@ enum PregenTranscriber {
                     },
                     waitIfPaused: waitIfPaused,
                     startSec: recognized,
-                    onRecognized: { recognized = max(recognized, $0) })
+                    onRecognized: {
+                        recognized = max(recognized, $0)
+                        // Absolute video time for checkpoint.
+                        onRecognized(resumeSec + recognized)
+                    })
             } catch {
                 if isCancelled() {
                     delegate.task?.cancel()

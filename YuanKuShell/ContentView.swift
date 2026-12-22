@@ -34,6 +34,24 @@ private struct SettingsGlyph: View {
     }
 }
 
+/// Build 45: 源库 C 象形 logo （圆角框藏 Y) restored for the
+/// 资源库 tab and the 设置「源库」row (build 43's plain-SF pass
+/// had swapped it for generic archivebox). Template image, so
+/// `.primary` tints it pure white on dark / pure black on
+/// light, same monochrome style as SettingsGlyph.
+private struct YuankuLogoGlyph: View {
+    var body: some View {
+        Image("YuankuLogo")
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 22, height: 22)
+            .frame(width: 30, height: 30)
+            .foregroundStyle(.primary)
+            .accessibilityHidden(true)
+    }
+}
+
 enum ShellTab: Hashable {
     case library
     case smb
@@ -138,7 +156,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            Tab("资源库", systemImage: "archivebox.fill", value: ShellTab.library) {
+            Tab("资源库", image: "YuankuLogo", value: ShellTab.library) {
             ZStack(alignment: .bottom) {
                 pageBg.ignoresSafeArea()
                 if serverURL.isEmpty {
@@ -709,6 +727,10 @@ struct SettingsTabView: View {
     @State private var backupName: String = ""
     @State private var backupDownloadURL: URL?
     @State private var showLicenses = false
+    // Easter egg: tap the version footer 4 times in a row.
+    @State private var versionTapCount = 0
+    @State private var lastVersionTap: Date? = nil
+    @State private var showDavidAnthony = false
     // Backup progress bars (v6.7): nil = hidden
     @State private var backupProgress: Double? = nil
     @State private var rescanMsg: String = ""
@@ -832,7 +854,6 @@ struct SettingsTabView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(minHeight: 44)
-                    Text("同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
                 }
                 .padding(.vertical, 4)
 
@@ -955,7 +976,7 @@ struct SettingsTabView: View {
                 collapsibleHeader(title: "源库",
                                   subtitle: serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL,
                                   expanded: showYuanKuSettings,
-                                  systemName: "archivebox.fill") {
+                                  logoImage: true) {
                     withAnimation(reduceMotion ? nil : .default) {
                         showYuanKuSettings.toggle()
                     }
@@ -1113,13 +1134,32 @@ struct SettingsTabView: View {
                 }
             } header: {
                 Text("媒体服务器")
-            } footer: {
-                Text("与网页设置同步。")
             }
 
             Section {
                 HStack(spacing: 6) {
                     Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        .higTextTapTarget()
+                        .onTapGesture {
+                            let now = Date()
+                            if let last = lastVersionTap, now.timeIntervalSince(last) <= 2 {
+                                versionTapCount += 1
+                            } else {
+                                versionTapCount = 1
+                            }
+                            lastVersionTap = now
+                            if versionTapCount >= 4 {
+                                versionTapCount = 0
+                                lastVersionTap = nil
+                                if reduceMotion {
+                                    showDavidAnthony = true
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        showDavidAnthony = true
+                                    }
+                                }
+                            }
+                        }
                     Text("·")
                     Button("开源许可") { showLicenses = true }
                         .buttonStyle(.plain)
@@ -1178,6 +1218,45 @@ struct SettingsTabView: View {
         .sheet(isPresented: $showPregenManage) { PregenSubtitleManageView(bridge: bridge) }
         .sheet(isPresented: $showAppLog) { AppLogView() }
         .sheet(isPresented: $showLicenses) { LicensesView() }
+        .overlay {
+            if showDavidAnthony {
+                ZStack(alignment: .topTrailing) {
+                    Color.black.opacity(0.88)
+                        .ignoresSafeArea()
+                        .onTapGesture { dismissDavidAnthony() }
+                    Image("DavidAnthony")
+                        .resizable()
+                        .scaledToFit()
+                        .padding(24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissDavidAnthony() }
+                        .accessibilityLabel("David Anthony")
+                    Button {
+                        dismissDavidAnthony()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .higIconTapTarget()
+                    }
+                    .accessibilityLabel("关闭")
+                    .padding(.top, 12)
+                    .padding(.trailing, 12)
+                }
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func dismissDavidAnthony() {
+        if reduceMotion {
+            showDavidAnthony = false
+        } else {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showDavidAnthony = false
+            }
+        }
     }
 
 
@@ -1500,12 +1579,17 @@ struct SettingsTabView: View {
     /// collapsed; callers animate with reduceMotion respected.
     private func collapsibleHeader(
         title: String, subtitle: String, expanded: Bool,
-        systemName: String,
+        systemName: String = "",
+        logoImage: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                SettingsGlyph(systemName: systemName)
+                if logoImage {
+                    YuankuLogoGlyph()
+                } else {
+                    SettingsGlyph(systemName: systemName)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).foregroundColor(.primary)
                     Text(subtitle)
