@@ -249,10 +249,54 @@ struct ContentView: View {
 
 /// Browsing capsule: generation progress, or a retained
 /// failed task with 继续 / 重新生成 / 取消 (build 27).
+/// The progress card can shrink to a small capsule showing
+/// only the percent + PiP / expand entries (build 37, user
+/// asked); tapping the capsule expands it back. The shrunk
+/// state is remembered for this generation only.
 struct PregenCapsuleView: View {
     @ObservedObject private var pregenManager = PregenManager.shared
     @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
     var body: some View {
+        if pregenManager.generating && pregenManager.capsuleMinimized {
+            minimizedCapsule
+        } else {
+            fullCard
+        }
+    }
+
+    /// Shrunk: percent + PiP / expand, tucked to the trailing
+    /// side so it covers as little content as possible.
+    private var minimizedCapsule: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "captions.bubble.fill")
+                .foregroundColor(.accentColor)
+            Text("\(Int(pregenManager.progress * 100))%")
+                .font(.footnote.weight(.semibold))
+                .monospacedDigit()
+            if pregenPiPEnabled {
+                Button { pregenManager.enterPiP() } label: {
+                    Image(systemName: "pip.enter")
+                }
+                .accessibilityLabel("字幕生成小窗")
+            }
+            Image(systemName: "chevron.up")
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        .contentShape(Capsule())
+        .onTapGesture {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                pregenManager.capsuleMinimized = false
+            }
+        }
+        .accessibilityLabel("展开生成进度")
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var fullCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: pregenManager.retainedFailed
@@ -268,6 +312,16 @@ struct PregenCapsuleView: View {
                         Image(systemName: "pip.enter")
                     }
                     .accessibilityLabel("字幕生成小窗")
+                }
+                if pregenManager.generating {
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            pregenManager.capsuleMinimized = true
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .accessibilityLabel("缩小生成进度")
                 }
             }
             Text(pregenManager.title).font(.caption).lineLimit(1)
@@ -529,7 +583,7 @@ struct SettingsTabView: View {
                         Text("播放控制栏").font(.subheadline.weight(.semibold))
                         Toggle("视频小窗模式", isOn: $videoPiPEnabled)
                         Toggle("切到后台自动开启字幕生成小窗", isOn: $pregenPiPEnabled)
-                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：默认生成时切到后台自动浮出（上方开关可改），也可手动点小窗图标；显示标题和生成百分比，不会抢占手动开启的视频小窗。生成进度在浏览页胶囊、设置和播放页字幕菜单里都能看；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
+                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。字幕生成小窗：默认生成时切到后台自动浮出（上方开关可改），也可手动点小窗图标；显示标题和生成百分比，不会抢占手动开启的视频小窗。生成进度在浏览页胶囊、设置和播放页字幕菜单里都能看，浏览页进度卡可点缩小成小胶囊、点胶囊展开；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()

@@ -2078,6 +2078,10 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     static let shared = PiPManager()
     @Published var isActive = false
     private var startRequested = false
+    // Build 37: same silent-drop guard as PregenPiPManager --
+    // a startRequested stuck true here would block the
+    // generation PiP forever via arbitration.
+    private var startWatchdog: DispatchWorkItem?
     var isStartingOrActive: Bool { startRequested || isActive || controller?.isPictureInPictureActive == true }
     private var controller: AVPictureInPictureController?
     private weak var playerView: PlayerUIView?
@@ -2119,6 +2123,17 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
                 self.startRequested = true
                 controller.startPictureInPicture()
                 AppLog.write("player", "pip start requested (manual, priority)")
+                self.startWatchdog?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.startRequested, !self.isActive,
+                              self.controller?.isPictureInPictureActive != true else { return }
+                        AppLog.write("player", "pip start timeout: no willStart in 4s, resetting startRequested")
+                        self.startRequested = false
+                    }
+                }
+                self.startWatchdog = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
             }
         }
         AppLog.write("player", "pip toggle active=\(controller.isPictureInPictureActive)")
@@ -2132,13 +2147,27 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             self.isActive = true
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip will start")
         }
+    }
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = true
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
+            AppLog.write("player", "pip did start")
+        }
+    }
+    nonisolated func pictureInPictureControllerWillStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in AppLog.write("player", "pip will stop") }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             self.isActive = false; self.startRequested = false
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip did stop")
         }
     }
@@ -2148,6 +2177,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
         Task { @MainActor in
             self.isActive = false; self.startRequested = false
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip failed to start \(desc)")
         }
     }
@@ -2182,8 +2212,25 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var pendingStart = false
     private var startRequested = false
     private var startAttempts = 0
+    // Build 37: startPictureInPicture can be silently dropped
+    // by the system (log 2026-12-22 23:07: possible=true, start
+    // called, then NO willStart/didStart/failed delegate ever).
+    // startRequested stayed true for the whole generation, so
+    // every later tap was swallowed as "already starting".
+    // A watchdog resets a start that is not confirmed by
+    // willStart within 4s, retries once automatically, and a
+    // manual tap after that window force-resets + retries even
+    // if the watchdog timer was suspended with the app.
+    private var startRequestedAt: Date?
+    private var willStartReceived = false
+    private var startWatchdog: DispatchWorkItem?
+    private var timeoutRetries = 0
+    private weak var lastWindow: UIWindow?
     var isActive: Bool { controller?.isPictureInPictureActive == true }
     var isStartingOrActive: Bool { pendingStart || startRequested || isActive }
+    var stateDescription: String {
+        "pending=\(pendingStart) requested=\(startRequested) active=\(isActive) possible=\(controller?.isPictureInPicturePossible ?? false) willStart=\(willStartReceived)"
+    }
 
     func start(percent: Int, title: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
@@ -2196,10 +2243,19 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // -1001) killed the floating window and suspended the
         // download (-1005). Repeat calls only refresh content.
         if isStartingOrActive {
-            enqueueFrame()
-            AppLog.write("pregen", "pregen pip start ignored: already starting/active percent=\(percent)")
-            return
+            // A start the system silently dropped must not block
+            // retries forever: if it was requested >4s ago and
+            // never confirmed, tear it down and fall through to
+            // a fresh start below (manual tap = retry).
+            if recoverStuckStart() {
+                AppLog.write("pregen", "pregen pip stuck start recovered, retrying percent=\(percent)")
+            } else {
+                enqueueFrame()
+                AppLog.write("pregen", "pregen pip start ignored: already starting/active percent=\(percent) \(stateDescription)")
+                return
+            }
         }
+        lastWindow = window
         stopTimerOnly()
         let display = AVSampleBufferDisplayLayer()
         display.videoGravity = .resizeAspect
@@ -2291,16 +2347,65 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         }
         pendingStart = false
         startRequested = true
+        willStartReceived = false
+        startRequestedAt = Date()
         controller.startPictureInPicture()
         AppLog.write("pregen", "pregen pip startPictureInPicture called attempts=\(startAttempts)")
+        armStartWatchdog()
     }
-    func stop() {
+    /// If startPictureInPicture produced no willStart within
+    /// 4s the system dropped it silently (no failed delegate
+    /// either). Reset everything so the next tap can retry,
+    /// and retry once automatically right away.
+    private func armStartWatchdog() {
+        startWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.startRequested,
+                      !self.willStartReceived, !self.isActive else { return }
+                AppLog.write("pregen", "pregen pip start timeout: no willStart in 4s \(self.stateDescription) layerStatus=\(self.layer?.status.rawValue ?? -1) layerError=\(String(describing: self.layer?.error))")
+                let pct = self.percent, ttl = self.title, win = self.lastWindow
+                let canRetry = self.timeoutRetries < 1 && win != nil
+                self.teardown()
+                if canRetry {
+                    self.timeoutRetries += 1
+                    AppLog.write("pregen", "pregen pip auto-retry after timeout (\(self.timeoutRetries)/1)")
+                    self.start(percent: pct, title: ttl, in: win)
+                } else {
+                    AppLog.write("pregen", "pregen pip start reset after timeout; tap to retry")
+                }
+            }
+        }
+        startWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+    /// Manual-tap recovery: returns true (and tears down) when
+    /// a requested start is stale (>4s, never confirmed), so
+    /// the caller falls through to a fresh start. Covers the
+    /// watchdog timer being suspended while backgrounded.
+    @discardableResult
+    func recoverStuckStart() -> Bool {
+        guard startRequested, !willStartReceived, !isActive,
+              let at = startRequestedAt,
+              Date().timeIntervalSince(at) > 4 else { return false }
+        AppLog.write("pregen", "pregen pip stuck start force-reset age=\(String(format: "%.1f", Date().timeIntervalSince(at)))s \(stateDescription)")
+        timeoutRetries = 0
+        teardown()
+        return true
+    }
+    private func teardown() {
         stopTimerOnly()
+        startWatchdog?.cancel(); startWatchdog = nil
         pendingStart = false; startRequested = false
+        willStartReceived = false; startRequestedAt = nil
         possibleObservation?.invalidate(); possibleObservation = nil
         if isActive { controller?.stopPictureInPicture() }
         controller = nil; layer = nil; timebase = nil
         hostView?.removeFromSuperview(); hostView = nil
+    }
+    func stop() {
+        timeoutRetries = 0
+        teardown()
     }
     /// Manual video PiP takeover: stop the generation PiP and
     /// run `startVideo` once the system has had a beat to
@@ -2321,8 +2426,27 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // Never fade the host: PiP mirrors its alpha and
             // the floating window goes black.
             self.hostView?.alpha = 1
+            self.willStartReceived = true
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
+            self.timeoutRetries = 0
             self.enqueueFrame()
             AppLog.write("pregen", "pregen pip will start")
+        }
+    }
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            guard pictureInPictureController === self.controller else { return }
+            self.willStartReceived = true
+            self.startWatchdog?.cancel(); self.startWatchdog = nil
+            AppLog.write("pregen", "pregen pip did start active=\(pictureInPictureController.isPictureInPictureActive)")
+        }
+    }
+    nonisolated func pictureInPictureControllerWillStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            guard pictureInPictureController === self.controller else { return }
+            AppLog.write("pregen", "pregen pip will stop")
         }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
@@ -2481,6 +2605,11 @@ final class PregenManager: ObservableObject {
     /// an unexpected end (app killed mid-generation) also comes
     /// back as a retained task instead of vanishing.
     @Published private(set) var retainedFailed = false
+    /// Browsing progress card minimized to a small capsule
+    /// (build 37, user asked): remembered for this generation
+    /// only — reset on start / finish / fail / cancel, so a
+    /// new job or a retained failure always shows the full card.
+    @Published var capsuleMinimized = false
     #if canImport(Translation)
     @Published var translationConfig: TranslationSession.Configuration?
     #endif
@@ -2606,6 +2735,7 @@ final class PregenManager: ObservableObject {
     func dismissRetained() {
         guard retainedFailed, !generating else { return }
         clearRetained(); errorText = ""; phase = ""; progress = 0
+        capsuleMinimized = false
         AppLog.write("pregen", "retained task cancelled by user")
     }
 
@@ -2639,6 +2769,7 @@ final class PregenManager: ObservableObject {
         generation += 1
         let gen = generation
         generating = true; progress = 0; phase = "准备生成字幕"
+        capsuleMinimized = false
         title = item.title; self.videoID = videoID
         pendingLang = lang; pendingTarget = target
         pendingModel = model; pendingItem = item
@@ -3034,6 +3165,7 @@ final class PregenManager: ObservableObject {
                         cues: cues.count,
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
+        capsuleMinimized = false
         pipelineCues = []; translationQueue = []
         clearRetained()
         #if canImport(Translation)
@@ -3051,6 +3183,7 @@ final class PregenManager: ObservableObject {
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
         generating = false; phase = "生成未完成"; errorText = message
+        capsuleMinimized = false
         pipelineCues = []; translationQueue = []
         consumerToken += 1
         retainedFailed = true
@@ -3070,6 +3203,7 @@ final class PregenManager: ObservableObject {
         task?.cancel(); task = nil
         pipelineCues = []; translationQueue = []
         generating = false; phase = ""
+        capsuleMinimized = false
         clearRetained()
         #if canImport(Translation)
         translationConfig = nil
@@ -3088,8 +3222,9 @@ final class PregenManager: ObservableObject {
         guard generating,
               UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true
         else { return }
-        if PregenPiPManager.shared.isStartingOrActive {
-            AppLog.write("pregen", "pregen pip enter ignored: already starting/active")
+        if PregenPiPManager.shared.isStartingOrActive
+            && !PregenPiPManager.shared.recoverStuckStart() {
+            AppLog.write("pregen", "pregen pip enter ignored: already starting/active \(PregenPiPManager.shared.stateDescription)")
             return
         }
         beginBackgroundTask()

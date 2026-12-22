@@ -34,6 +34,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var isPiPActive = false {
         didSet { Self.anyPiPActive = isPiPActive }
     }
+    // Build 37: isPiPActive is set true BEFORE start (build
+    // 25); if the system silently drops the start and the
+    // state-change handler never fires, anyPiPActive would
+    // block the generation PiP forever. Confirm-or-reset.
+    private var pipStartConfirmed = false
+    private var pipStartWatchdog: DispatchWorkItem?
     private var lastPiPInvalidateAt = Date.distantPast
 
     override init() {
@@ -300,6 +306,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 self.isPiPActive = started
+                self.pipStartConfirmed = started
+                if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
                 if !started { self.pipDrawable.attachPendingVideoView() }
                 AppLog.write("player", "vlc pip \(started ? "will start" : "did stop")")
                 self.pipController?.invalidatePlaybackState()
@@ -338,8 +346,20 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // and any SwiftUI update in between re-attached the
             // video view to the in-app host -> black PiP (build 25).
             self.isPiPActive = true
+            self.pipStartConfirmed = false
             pipController.startPictureInPicture()
             AppLog.write("player", "vlc pip start requested (manual, priority)")
+            self.pipStartWatchdog?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isPiPActive, !self.pipStartConfirmed else { return }
+                    AppLog.write("player", "vlc pip start timeout: no state change in 4s, resetting isPiPActive")
+                    self.isPiPActive = false
+                    self.pipDrawable.attachPendingVideoView()
+                }
+            }
+            self.pipStartWatchdog = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
         }
     }
 
