@@ -249,6 +249,23 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         lastSeekAt = Date()
         AppLog.write("player", "vlc seek target=\(String(format: "%.1f", seconds)) state=\(Self.stateName(player.state))")
     }
+    /// Scrub preview seek (build 33): move the picture only
+    /// while the user drags. Playback is already paused by
+    /// beginScrub, so VLC shows the frame at the target and
+    /// holds it. Deliberately NOT seek(): no FFmpeg seek, no
+    /// PCM pacing reset, no seek-stall watchdog — recognition
+    /// is stopped during the scrub and endScrub's full seek()
+    /// re-anchors everything at the release position. VLCKit
+    /// exposes no separate fast/keyframe seek on
+    /// VLCMediaPlayer, so this is the same player.time set,
+    /// throttled/deduped by the caller.
+    func previewSeek(to seconds: Double) {
+        guard !fallbackStopped else { return }
+        let seconds = max(seconds, 0.5)
+        pendingTime = seconds
+        lastSeekAt = Date()
+        player.time = VLCTime(int: Int32(seconds * 1000))
+    }
     static func stateName(_ state: VLCMediaPlayerState) -> String {
         switch state {
         case .stopped: return "stopped"

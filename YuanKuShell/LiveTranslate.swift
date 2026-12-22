@@ -101,6 +101,7 @@ final class LiveTranslateController: ObservableObject {
     /// so no fixed offset is applied; logged to prove it.
     let timingOffsetSec: Double = 0
     private var sentenceFirstAudioEnd: Double = -1
+    private var sentenceFirstChars: Int = 0
     private var prevFinalAudioEnd: Double = -1
     /// Playback clock provider wired by the player view (VLC
     /// single engine): stamps input buffers so recognised text
@@ -133,6 +134,7 @@ final class LiveTranslateController: ObservableObject {
         originalAudioStart = -1
         originalRawRangeStart = -1
         sentenceFirstAudioEnd = -1
+        sentenceFirstChars = 0
         original = ""
         translated = ""
     }
@@ -435,56 +437,87 @@ final class LiveTranslateController: ObservableObject {
         let (text, punctuated) = Self.currentSentence(raw)
         guard !text.isEmpty else { return }
         let complete = recognizerFinal || punctuated
-        // Sentence-start estimate (build 31). A growing/shrinking
-        // provisional of the same sentence keeps its start; a new
-        // sentence stamps a fresh one. Speaking-rate cap: en/fr/de
-        // ~12 chars/s, ja/zh/ko ~6 chars/s, plus 0.3s slack.
-        let sameSentence = !original.isEmpty && !originalIsFinal
+        // Sentence-start estimate (build 33 recalibration).
+        // Build 32 log (13:59 segment): 38 cues, lagSec
+        // 0.5-5.8, displayVlc ~= sentenceEnd. Two causes:
+        // (a) provisional updates of one sentence queued
+        // serially in the view (fixed there: in-place), and
+        // (b) estimatedStart drifted LATER on every update
+        // (46.5 -> 48.0 -> 49.5) because a recognizer text
+        // revision that is not a strict prefix was treated
+        // as a new sentence and re-stamped from the grown
+        // audioEnd. Same-sentence identity therefore uses
+        // common-prefix relatedness (not only strict prefix)
+        // plus extension-after-pause-final, and a same
+        // sentence's start only ever moves EARLIER.
+        //
+        // Estimate: start = audioEnd - chars/rate - trail.
+        // ja/zh/ko ~4.5 chars/s, others ~9 (build 32 implied
+        // 3.5-4.5 chars/s for ja incl. pauses; the old
+        // 5.0 rate + 0.35 slack stamped starts late). trail
+        // is the analyzer-end overshoot past the voice:
+        // ~1.0s for a final (0.8s pause-finalise + analyzer
+        // tail), ~0.4s provisional (frontier still moving).
+        // rawRangeStart is the CUMULATIVE segment start
+        // (35.6/46.5 unchanged across many sentences in the
+        // log): it is NOT the sentence start and is used
+        // only as a lower bound when the segment is short
+        // enough to plausibly be this sentence; otherwise
+        // ignored. prevFinalAudioEnd is likewise only a
+        // lower bound. First-appearance (chars, audioEnd)
+        // gives an independent candidate; take the earliest
+        // candidate that respects the lower bounds.
+        func estimatedStart(chars: Int, end: Double,
+                            isFinal: Bool) -> Double {
+            let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang)
+                ? 4.5 : 9.0
+            let estDur = min(6.0, max(0.6, Double(chars) / rate))
+            var start = end - estDur - (isFinal ? 1.0 : 0.4)
+            if audioStart >= 0, audioStart < end,
+               end - audioStart <= estDur + 2.0 {
+                start = max(start, audioStart) // lower bound only
+            }
+            if prevFinalAudioEnd >= 0, prevFinalAudioEnd <= end,
+               end - prevFinalAudioEnd <= estDur + 2.5 {
+                start = max(start, prevFinalAudioEnd)
+            }
+            return max(0, min(start, end - 0.3))
+        }
+        let commonPrefix = zip(text, original)
+            .prefix(while: { $0 == $1 }).count
+        let prefixRelated = !original.isEmpty
             && (text.hasPrefix(original) || original.hasPrefix(text))
+        let related = prefixRelated
+            || (commonPrefix >= 3
+                && commonPrefix * 2 >= min(text.count, original.count))
+        let sameSentence = !original.isEmpty && related
+            && (!originalIsFinal
+                || (prefixRelated && text.count > original.count
+                    && (audioEnd < 0 || prevFinalAudioEnd < 0
+                        || audioEnd - prevFinalAudioEnd < 3.0)))
         if !sameSentence {
             sentenceFirstAudioEnd = audioEnd
+            sentenceFirstChars = text.count
             originalRawRangeStart = audioStart
-            // Build 32 root fix: build 31 used
-            // max(rawStart, audioEnd - max(0.6, chars/rate) - 0.3),
-            // so every short sentence got end-start == 0.9s and
-            // the real (earlier) voice start was discarded --
-            // lagSec looked small while subtitles landed after
-            // the voice had begun. Now: slower speaking rate, no
-            // 0.6s floor, and the raw range.start bounded below
-            // by the previous final sentence's end (raw range is
-            // a cumulative segment, prev end is this sentence's
-            // earliest possible start) and by a duration cap so
-            // a silence gap cannot pull it absurdly early.
-            let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 5.0 : 10.0
-            let estDur = min(4.0, max(0.35, Double(text.count) / rate))
-            if audioEnd >= 0 {
-                var start = audioEnd - estDur - 0.35
-                if audioStart >= 0, audioStart < audioEnd {
-                    var lower = audioStart
-                    if prevFinalAudioEnd >= 0, prevFinalAudioEnd <= audioEnd,
-                       audioEnd - prevFinalAudioEnd <= 8 {
-                        lower = max(lower, prevFinalAudioEnd)
-                    }
-                    let bounded = max(lower, audioEnd - estDur - 1.2)
-                    if bounded <= start + 0.5 { start = min(start, bounded) }
-                }
-                originalAudioStart = max(0, start + timingOffsetSec)
-            } else {
-                originalAudioStart = -1
-            }
+            originalAudioStart = audioEnd >= 0
+                ? estimatedStart(chars: text.count, end: audioEnd,
+                                 isFinal: complete) + timingOffsetSec
+                : -1
         } else {
             if audioStart >= 0 { originalRawRangeStart = audioStart }
-            if originalAudioStart < 0, audioEnd >= 0 {
-                originalAudioStart = max(0, audioEnd - 0.5)
-            } else if complete, audioEnd >= 0, originalAudioStart >= 0 {
-                // Final text is longer than first appearance:
-                // refine start earlier if duration implies it.
-                let rate = ["ja", "zh", "yue", "ko"].contains(sourceLang) ? 5.0 : 10.0
-                let estDur = min(5.0, Double(text.count) / rate)
-                let refined = audioEnd - estDur - 0.35
-                if refined < originalAudioStart {
-                    originalAudioStart = max(0, refined)
+            if audioEnd >= 0 {
+                var candidate = estimatedStart(
+                    chars: text.count, end: audioEnd, isFinal: complete)
+                if sentenceFirstAudioEnd >= 0, sentenceFirstChars > 0 {
+                    candidate = min(candidate, estimatedStart(
+                        chars: sentenceFirstChars,
+                        end: sentenceFirstAudioEnd, isFinal: false))
                 }
+                // Same sentence: refine earlier only, never
+                // drift later as audioEnd grows (build 32 bug).
+                originalAudioStart = originalAudioStart >= 0
+                    ? min(originalAudioStart, candidate)
+                    : candidate
             }
         }
         // Same text re-reported as volatile after pause-finalising:
@@ -739,6 +772,7 @@ final class LiveTranslateController: ObservableObject {
         originalAudioStart = -1
         originalRawRangeStart = -1
         sentenceFirstAudioEnd = -1
+        sentenceFirstChars = 0
         prevFinalAudioEnd = -1
         lastResultAt = .distantPast
         lastEnergyAt = .distantPast
@@ -2065,17 +2099,38 @@ final class PregenManager: ObservableObject {
     private var task: Task<Void, Never>?
     // Read from transcription threads via isCancelled.
     nonisolated(unsafe) private var generation = 0
-    private var pendingCues: [PregenCue] = []
+    // Pipeline state (build 33): cues stream in chunk by chunk
+    // during recognition and are batch-translated as they
+    // arrive, instead of serial translation after Whisper.
+    // pipelineCues holds every produced cue (translated filled
+    // in place, empty = pending); translationQueue holds the
+    // indices awaiting translation. pipelineSeen dedupes cues
+    // re-emitted by a transcription retry attempt.
+    private var pipelineCues: [PregenCue] = []
+    private var pipelineSeen: Set<String> = []
+    private var translationQueue: [Int] = []
+    private var transcriptionDone = false
+    private var translationGivenUp = false
+    private var needsTranslation = false
+    private var consumerToken = 0
+    private var transcribeProgress: Double = 0
+    private var jobStartedAt = Date.distantPast
+    private var transcribeStartedAt = Date.distantPast
+    private var transcribeEndedAt: Date?
+    private var translateStartedAt: Date?
+    private var translateEndedAt: Date?
+    private var batchCount = 0
+    private var batchSeconds: Double = 0
     private var pendingLang = ""
     private var pendingTarget = ""
     private var pendingModel: WhisperModel = .base
     private var pendingItem: PlaylistItem?
-    // Translation-stage watchdog (build 29 supplement): the
-    // batch translation used to hang forever after "whisper
-    // done, translating" with no progress/completion (log
-    // 2026-12-22 cues=454). Track progress; stall -> invalidate
-    // the session config to retrigger, bounded retries, then
-    // finish saving untranslated cues instead of hanging.
+    // Translation watchdog (build 29, pipeline-aware in 33):
+    // translation used to hang forever with no progress (log
+    // 2026-12-22 cues=454). If translated count stalls while
+    // work is queued, invalidate the session config to
+    // retrigger (bounded retries), then give up translating
+    // and keep original text instead of hanging.
     private var translationDoneCount = 0
     private var translationRetries = 0
     private var translationWatchdog: Task<Void, Never>?
@@ -2199,16 +2254,42 @@ final class PregenManager: ObservableObject {
         title = item.title; self.videoID = videoID
         pendingLang = lang; pendingTarget = target
         pendingModel = model; pendingItem = item
+        pipelineCues = []; pipelineSeen = []; translationQueue = []
+        transcriptionDone = false; translationGivenUp = false
+        translationDoneCount = 0; translationRetries = 0
+        batchCount = 0; batchSeconds = 0; transcribeProgress = 0
+        jobStartedAt = Date(); transcribeStartedAt = Date()
+        transcribeEndedAt = nil
+        translateStartedAt = nil; translateEndedAt = nil
+        needsTranslation =
+            AIModelStatus.translationSourceId(for: lang) != target
+        #if !canImport(Translation)
+        needsTranslation = false
+        #endif
         // Persist from the start: if the app dies mid-generation
         // the task is retained for continue/regenerate/cancel.
         retainedFailed = false
         persistRetained(error: "")
         beginBackgroundTask()
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
+        armTranslationWatchdog(gen: gen)
+        #if canImport(Translation)
+        if needsTranslation {
+            // Session up front (build 33 pipeline): the root
+            // consumer waits on the queue and batch-translates
+            // cues as recognition produces them. This is the
+            // separate root session; the playing video's
+            // realtime session is never shared or starved.
+            translationConfig = TranslationSession.Configuration(
+                source: Locale.Language(
+                    identifier: AIModelStatus.translationSourceId(for: lang)),
+                target: Locale.Language(identifier: target))
+        }
+        #endif
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                var cues = try await PregenTranscriber.transcribe(
+                let cues = try await PregenTranscriber.transcribe(
                     sourceURL: item.url,
                     makeAsset: { SMBStreaming.makeAsset(for: item) ?? AVURLAsset(url: item.url) },
                     lang: lang, model: model,
@@ -2219,8 +2300,8 @@ final class PregenManager: ObservableObject {
                     progress: { p in
                         Task { @MainActor [weak self] in
                             guard let self, gen == self.generation else { return }
-                            self.progress = p
-                            PregenPiPManager.shared.update(percent: Int(p * 100))
+                            self.transcribeProgress = p
+                            self.updatePipelineProgress()
                         }
                     },
                     phase: { text in
@@ -2228,30 +2309,23 @@ final class PregenManager: ObservableObject {
                             guard let self, gen == self.generation else { return }
                             self.phase = text
                         }
+                    },
+                    onCues: { newCues in
+                        Task { @MainActor [weak self] in
+                            self?.ingestCues(newCues, gen: gen)
+                        }
                     })
                 guard gen == generation, !Task.isCancelled else { return }
-                if cues.isEmpty { fail("未识别到语音", gen: gen); return }
-                if AIModelStatus.translationSourceId(for: lang) == target {
-                    for i in cues.indices { cues[i].translated = cues[i].original }
-                    finish(cues: cues, gen: gen)
-                    return
-                }
-                #if canImport(Translation)
-                pendingCues = cues
-                translationDoneCount = 0
-                translationRetries = 0
-                phase = "翻译字幕中 0/\(cues.count)"
-                progress = 0.85
-                armTranslationWatchdog(gen: gen)
-                AppLog.write("pregen", "whisper done cues=\(cues.count), translating (background session)")
-                translationConfig = TranslationSession.Configuration(
-                    source: Locale.Language(
-                        identifier: AIModelStatus.translationSourceId(for: lang)),
-                    target: Locale.Language(identifier: target))
-                #else
-                for i in cues.indices { cues[i].translated = cues[i].original }
-                finish(cues: cues, gen: gen)
-                #endif
+                transcribeEndedAt = Date()
+                transcriptionDone = true
+                // Safety net: ingest the full returned list too;
+                // dedupe makes already-streamed cues no-ops, so
+                // nothing a retry path produced can be lost.
+                ingestCues(cues, gen: gen)
+                if pipelineCues.isEmpty { fail("未识别到语音", gen: gen); return }
+                AppLog.write("pregen", "whisper done cues=\(pipelineCues.count) translated=\(translationDoneCount) queued=\(translationQueue.count) transcribeSec=\(String(format: "%.1f", Date().timeIntervalSince(transcribeStartedAt)))")
+                updatePipelineProgress()
+                maybeFinishPipeline(gen: gen)
             } catch {
                 guard gen == generation else { return }
                 if (error as? PregenError) == .cancelled { return }
@@ -2262,7 +2336,93 @@ final class PregenManager: ObservableObject {
         return true
     }
 
-    /// Stall watchdog for the batch-translation stage.
+    /// Ingest cues streamed from recognition (build 33).
+    /// Dedupes retry re-emissions by start+text; queues new
+    /// cues for batch translation (or fills original text
+    /// directly when no translation is needed / given up).
+    private func ingestCues(_ newCues: [PregenCue], gen: Int) {
+        guard gen == generation, generating else { return }
+        var added = 0
+        for cue in newCues {
+            let key = "\(Int((cue.start * 10).rounded()))|\(cue.original)"
+            guard pipelineSeen.insert(key).inserted else { continue }
+            var c = cue
+            if !needsTranslation || translationGivenUp {
+                c.translated = c.original
+                translationDoneCount += 1
+            } else {
+                translationQueue.append(pipelineCues.count)
+            }
+            pipelineCues.append(c)
+            added += 1
+        }
+        guard added > 0 else { return }
+        updatePipelineProgress()
+        maybeFinishPipeline(gen: gen)
+    }
+
+    /// Combined recognition+translation progress (build 33):
+    /// recognition owns 0-0.85 as before, translation adds up
+    /// to 0.15 scaled by recognition progress while streaming
+    /// and by translated fraction once recognition is done.
+    /// Monotonic: a fresh chunk dropping the translated
+    /// fraction never moves the bar (or PiP percent) backwards.
+    private func updatePipelineProgress() {
+        let produced = pipelineCues.count
+        let frac = produced > 0
+            ? Double(translationDoneCount) / Double(produced) : 0
+        let combined: Double
+        if transcriptionDone {
+            combined = 0.85 + 0.15 * frac
+        } else {
+            let r = min(max(transcribeProgress / 0.85, 0), 1)
+            combined = transcribeProgress + 0.15 * frac * r
+        }
+        progress = max(progress, min(combined, 0.99))
+        if transcriptionDone {
+            phase = "翻译字幕中 \(translationDoneCount)/\(produced)"
+        } else if produced > 0 {
+            phase = "识别字幕中 · 已翻译 \(translationDoneCount)/\(produced) 句"
+        }
+        PregenPiPManager.shared.update(percent: Int(progress * 100))
+    }
+
+    /// Fill one cue's translation (idempotent; stale
+    /// consumers from a watchdog retrigger may still write
+    /// the batch they took, indices are never double-queued).
+    private func fillTranslated(index: Int, text: String, gen: Int) {
+        guard gen == generation,
+              pipelineCues.indices.contains(index),
+              pipelineCues[index].translated.isEmpty else { return }
+        pipelineCues[index].translated = text
+        translationDoneCount += 1
+    }
+
+    /// Finish once recognition is done and the translation
+    /// queue has drained (or translation was given up on:
+    /// remaining cues keep original text, never hang).
+    private func maybeFinishPipeline(gen: Int) {
+        guard gen == generation, generating, transcriptionDone,
+              translationQueue.isEmpty || translationGivenUp,
+              !pipelineCues.isEmpty else { return }
+        var cues = pipelineCues.sorted { $0.start < $1.start }
+        for i in cues.indices where cues[i].translated.isEmpty {
+            cues[i].translated = cues[i].original
+        }
+        translateEndedAt = Date()
+        let tEnd = transcribeEndedAt ?? Date()
+        let overlap = translateStartedAt.map {
+            max(0, tEnd.timeIntervalSince($0))
+        } ?? 0
+        AppLog.write("pregen", "pipeline done cues=\(cues.count) batches=\(batchCount) batchSumSec=\(String(format: "%.1f", batchSeconds)) transcribeSec=\(String(format: "%.1f", tEnd.timeIntervalSince(transcribeStartedAt))) translateWallSec=\(String(format: "%.1f", translateStartedAt.map { Date().timeIntervalSince($0) } ?? 0)) overlapSec=\(String(format: "%.1f", overlap)) totalSec=\(String(format: "%.1f", Date().timeIntervalSince(jobStartedAt))) givenUp=\(translationGivenUp)")
+        pipelineCues = []; translationQueue = []
+        finish(cues: cues, gen: gen)
+    }
+
+    /// Stall watchdog for the translation stage (build 33):
+    /// only counts stalls while translation work is actually
+    /// queued/remaining, so long audio extraction or model
+    /// loading before the first cue never trips it.
     private func armTranslationWatchdog(gen: Int) {
         translationWatchdog?.cancel()
         translationWatchdog = Task { @MainActor [weak self] in
@@ -2270,30 +2430,39 @@ final class PregenManager: ObservableObject {
             var stalls = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
-                guard let self, gen == self.generation, self.generating,
-                      !self.pendingCues.isEmpty else { return }
+                guard let self, gen == self.generation,
+                      self.generating else { return }
+                let hasWork = !self.translationQueue.isEmpty
+                    || (self.transcriptionDone
+                        && self.translationDoneCount
+                            < self.pipelineCues.count)
+                guard hasWork, !self.translationGivenUp else {
+                    lastDone = self.translationDoneCount
+                    stalls = 0
+                    continue
+                }
                 if self.translationDoneCount != lastDone {
                     lastDone = self.translationDoneCount
                     stalls = 0
                     continue
                 }
                 stalls += 1
+                guard stalls >= 2 else { continue }
+                stalls = 0
                 self.translationRetries += 1
-                AppLog.write("pregen", "translation stall done=\(self.translationDoneCount)/\(self.pendingCues.count) retry=\(self.translationRetries)")
+                AppLog.write("pregen", "translation stall done=\(self.translationDoneCount)/\(self.pipelineCues.count) queue=\(self.translationQueue.count) retry=\(self.translationRetries)")
                 if self.translationRetries > 3 {
-                    // Give up translating, never hang: save cues
-                    // (untranslated fall back to original text).
-                    var cues = self.pendingCues
-                    for i in cues.indices where cues[i].translated.isEmpty {
-                        cues[i].translated = cues[i].original
-                    }
-                    self.pendingCues = []
-                    AppLog.write("pregen", "translation gave up after retries, saving cues=\(cues.count)")
-                    self.finish(cues: cues, gen: gen)
+                    // Give up translating, never hang: queued
+                    // cues keep original text at finish.
+                    self.translationGivenUp = true
+                    AppLog.write("pregen", "translation gave up after retries; remaining cues keep original")
+                    self.maybeFinishPipeline(gen: gen)
                     return
                 }
                 #if canImport(Translation)
-                // Retrigger the root translationTask session.
+                // Retrigger the root translationTask session;
+                // the new consumer claims a fresh token and
+                // the stale one exits after its current batch.
                 if self.translationConfig == nil {
                     self.translationConfig = TranslationSession.Configuration(
                         source: Locale.Language(
@@ -2303,7 +2472,6 @@ final class PregenManager: ObservableObject {
                     self.translationConfig?.invalidate()
                 }
                 #endif
-                _ = stalls
             }
         }
     }
@@ -2330,44 +2498,138 @@ final class PregenManager: ObservableObject {
         return nil
     }
 
-    /// Root-view translationTask handler: translates pending
-    /// cues on its own session while realtime subtitles of
-    /// whatever is playing use the player's session.
-    nonisolated func translatePending(_ session: TranslationSession) async {
-        let snapshot = await MainActor.run {
-            (gen: generation, cues: pendingCues, active: generating)
+    /// Batch-translate up to 25 cues in one
+    /// TranslationSession.translations(from:) call (build 33;
+    /// signature verified against Apple docs: [Request] ->
+    /// [Response] in request order, clientIdentifier echoed).
+    /// Returns nil on throw / timeout / count mismatch so the
+    /// caller falls back to per-cue translation for the batch.
+    nonisolated private func translateBatch(
+        _ session: TranslationSession, _ texts: [String]) async -> [String?]? {
+        let requests = texts.enumerated().map {
+            TranslationSession.Request(sourceText: $0.element,
+                                       clientIdentifier: String($0.offset))
         }
-        guard snapshot.active, !snapshot.cues.isEmpty else { return }
-        let gen = snapshot.gen
-        try? await session.prepareTranslation()
-        var out = snapshot.cues
-        for i in out.indices {
-            let still = await MainActor.run { gen == generation && generating }
-            guard still else { return }
-            if let translated = await translateOne(session, out[i].original) {
-                out[i].translated = translated
-            } else {
-                out[i].translated = out[i].original
+        let timeoutSec = max(30.0, Double(texts.count) * 2)
+        let responses: [TranslationSession.Response]? =
+            await withTaskGroup(
+                of: [TranslationSession.Response]?.self) { group in
+                group.addTask {
+                    try? await session.translations(from: requests)
+                }
+                group.addTask {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(timeoutSec * 1_000_000_000))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
             }
-            // Yield between cues so a realtime session on the
-            // same device is never starved by the batch.
-            await Task.yield()
-            let done = i + 1
-            await MainActor.run {
-                guard gen == generation else { return }
-                translationDoneCount = done
-                progress = 0.85 + 0.15 * Double(done) / Double(out.count)
-                phase = "翻译字幕中 \(done)/\(out.count)"
-                PregenPiPManager.shared.update(percent: Int(progress * 100))
-                if done % 50 == 0 || done == out.count {
-                    AppLog.write("pregen", "translation progress \(done)/\(out.count)")
+        guard let responses, responses.count == texts.count else {
+            AppLog.write("pregen", "translation batch failed/timeout cues=\(texts.count) responses=\(responses?.count ?? -1); serial fallback")
+            return nil
+        }
+        var out: [String?] = Array(repeating: nil, count: texts.count)
+        for (i, r) in responses.enumerated() {
+            let idx = r.clientIdentifier.flatMap(Int.init) ?? i
+            if out.indices.contains(idx) { out[idx] = r.targetText }
+        }
+        return out
+    }
+
+    /// Root-view translationTask handler (build 33 pipeline
+    /// consumer): waits on the cue queue and batch-translates
+    /// cues as recognition produces them, on its own root
+    /// session — the playing video's realtime session is a
+    /// different session and is never shared; a short sleep
+    /// between batches also yields the translation service.
+    /// A watchdog retrigger claims a new consumer token; the
+    /// stale consumer exits after writing its current batch.
+    nonisolated func translatePending(_ session: TranslationSession) async {
+        let claim = await MainActor.run {
+            () -> (gen: Int, token: Int, active: Bool) in
+            consumerToken += 1
+            return (generation, consumerToken,
+                    generating && needsTranslation)
+        }
+        guard claim.active else { return }
+        let gen = claim.gen
+        let token = claim.token
+        try? await session.prepareTranslation()
+        while true {
+            // Take the next batch (nil = stale/cancelled/given
+            // up; empty = queue drained, wait for more cues).
+            let batch: [(index: Int, text: String)]? =
+                await MainActor.run {
+                    () -> [(index: Int, text: String)]? in
+                    guard gen == generation, token == consumerToken,
+                          generating, !translationGivenUp
+                    else { return nil }
+                    if translationQueue.isEmpty { return [] }
+                    let take = Array(translationQueue.prefix(25))
+                    translationQueue.removeFirst(take.count)
+                    if translateStartedAt == nil {
+                        translateStartedAt = Date()
+                        AppLog.write("pregen", "translation pipeline start queued=\(take.count)")
+                    }
+                    return take.map {
+                        (index: $0, text: pipelineCues[$0].original)
+                    }
+                }
+            guard let batch else { return }
+            if batch.isEmpty {
+                let done = await MainActor.run { () -> Bool in
+                    maybeFinishPipeline(gen: gen)
+                    return !generating || gen != generation
+                }
+                if done { return }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
+            let t0 = Date()
+            var mode = "batch"
+            if let results = await translateBatch(
+                session, batch.map { $0.text }) {
+                await MainActor.run {
+                    for (offset, item) in batch.enumerated() {
+                        let text = offset < results.count
+                            ? results[offset] : nil
+                        fillTranslated(index: item.index,
+                                       text: text ?? item.text,
+                                       gen: gen)
+                    }
+                }
+            } else {
+                // Whole-batch failure/timeout: per-cue retry;
+                // a single failed cue keeps its original text
+                // and never blocks the rest. Write back per
+                // cue so progress/watchdog see movement.
+                mode = "serial-fallback"
+                for item in batch {
+                    let text = await translateOne(session, item.text)
+                    await MainActor.run {
+                        guard gen == generation else { return }
+                        fillTranslated(index: item.index,
+                                       text: text ?? item.text,
+                                       gen: gen)
+                        updatePipelineProgress()
+                    }
+                    await Task.yield()
                 }
             }
-        }
-        await MainActor.run {
-            guard gen == generation else { return }
-            pendingCues = []
-            finish(cues: out, gen: gen)
+            let elapsed = Date().timeIntervalSince(t0)
+            await MainActor.run {
+                guard gen == generation else { return }
+                batchCount += 1
+                batchSeconds += elapsed
+                updatePipelineProgress()
+                AppLog.write("pregen", "translation batch mode=\(mode) cues=\(batch.count) sec=\(String(format: "%.2f", elapsed)) done=\(translationDoneCount)/\(pipelineCues.count) queue=\(translationQueue.count)")
+                maybeFinishPipeline(gen: gen)
+            }
+            // Yield between batches so realtime translation
+            // on the same device is never starved.
+            try? await Task.sleep(nanoseconds: 30_000_000)
         }
     }
     #endif
@@ -2384,6 +2646,7 @@ final class PregenManager: ObservableObject {
                         cues: cues.count,
                         updatedAt: Date().timeIntervalSince1970))
         generating = false; progress = 1; phase = "生成完成"
+        pipelineCues = []; translationQueue = []
         clearRetained()
         #if canImport(Translation)
         translationConfig = nil
@@ -2400,6 +2663,8 @@ final class PregenManager: ObservableObject {
         // Retain the task: user chooses continue / regenerate /
         // cancel (build 27), it never just disappears.
         generating = false; phase = "生成未完成"; errorText = message
+        pipelineCues = []; translationQueue = []
+        consumerToken += 1
         retainedFailed = true
         persistRetained(error: message)
         AppLog.write("pregen", "task retained after failure: \(message)")
@@ -2413,8 +2678,9 @@ final class PregenManager: ObservableObject {
     func cancel() {
         translationWatchdog?.cancel(); translationWatchdog = nil
         generation += 1
+        consumerToken += 1
         task?.cancel(); task = nil
-        pendingCues = []
+        pipelineCues = []; translationQueue = []
         generating = false; phase = ""
         clearRetained()
         #if canImport(Translation)
@@ -2500,6 +2766,12 @@ struct LivePlayerView: View {
     @State private var wasSubtitleEnabledBeforeScrub = false
     @State private var seekGeneration = 0
     @State private var lastPreviewSeek = Date.distantPast
+    // Build 33 scrub preview: throttled VLC picture seeks while
+    // dragging so the frame follows the thumb (was frozen until
+    // release). Target/count reset in beginScrub.
+    @State private var lastPreviewSeekTarget: Double = 0
+    @State private var previewSeekCount = 0
+    @State private var previewSeekWork: DispatchWorkItem?
     @State private var speed: Float = 1
     @State private var resolution = ""
     @State private var rating = 0
@@ -2597,11 +2869,23 @@ struct LivePlayerView: View {
     /// any newer sentence / seek / clear.
     @State private var pendingDisplayTask: Task<Void, Never>?
     @State private var pendingDisplaySeq = 0
-    /// Build 32 display queue: short sentences are no longer
-    /// cancelled by the next sentence (build 31 showed 11 of 23
-    /// translated sentences). Each cue gets a minimum reading
-    /// time; cues expired >1.5s behind their start (and past
-    /// their end) are dropped with a log line.
+    /// Build 33 display scheduling (build 32 log root fix):
+    /// build 32 queued EVERY provisional update of a sentence
+    /// behind the previous update's minimum display time --
+    /// same estimatedStart, sentenceEnd growing, displayVlc
+    /// stepping +1.0s per update (46.5 segment: 47/48/49/50/
+    /// 52/53), lagSec median ~2.0, max 5.8, 1 expired drop.
+    /// Now: (1) a provisional / same-sentence update replaces
+    /// the on-screen cue IN PLACE, never queues; at most one
+    /// pending provisional slot exists, overwritten by newer
+    /// provisionals. The queue holds only distinct final
+    /// sentences. (2) A cue already behind (clock past
+    /// start+0.5) waives the minimum display time, shows
+    /// immediately and can be replaced at once; backlog of
+    /// behind cues drops expired intermediates, showing only
+    /// the latest. (3) A not-behind cue keeps its minimum
+    /// reading time so short sentences are not skipped
+    /// (build 31 showed 11 of 23).
     struct DisplayCue {
         var text: String; var source: String
         var start: Double; var end: Double
@@ -2609,6 +2893,8 @@ struct LivePlayerView: View {
         var gen: Int; var final: Bool
     }
     @State private var displayQueue: [DisplayCue] = []
+    @State private var displayedCue: DisplayCue? = nil
+    @State private var pendingProvisional: DisplayCue? = nil
     @State private var displayShownAt = Date.distantPast
     @State private var displayMinSec: Double = 0
     @State private var pendingTranslationStart: Double = -1
@@ -2914,25 +3200,26 @@ struct LivePlayerView: View {
                 sendForTranslation(text, final: true)
                 return
             }
-            // Build 31: provisional text is NOT translated/shown
-            // for normal sentences -- whole-sentence display only,
-            // so the overlay never jumps word by word. A long
-            // sentence (>4s of audio, still no 断句) sends its
-            // confirmed-so-far text once per throttle window so it
-            // cannot land seconds late (build 30 long sentence
-            // was +1.2s). Same sentence start alignment applies.
+            // Build 33: provisional gate lowered 2.5s -> 1.1s
+            // of sentence audio. PCM pacing releases audio
+            // ~1.2s ahead of the picture, so a provisional
+            // whose audioEnd is start+1.1 lands (translate
+            // ~0.2s) at lag ~0.1-0.5s, while the old 2.5s
+            // gate guaranteed lag >=1.5s (build 32 log:
+            // first provisionals lagSec 1.5-2.1). Updates
+            // replace the on-screen cue in place (never
+            // queue), so earlier provisionals no longer
+            // pile up; the final replaces them the same way.
+            // Short sentences (<1.1s) still show final-only.
             let sentenceAudioDur = controller.originalAudioEnd >= 0
                 && controller.originalAudioStart >= 0
                 ? controller.originalAudioEnd - controller.originalAudioStart : 0
-            guard sentenceAudioDur > 2.5 else { return }
-            // Provisional sentence: 150ms THROTTLE (v4.5 fast
-            // path restored). The v4.6 350ms debounce reset on
-            // every volatile update, so during continuous speech
-            // provisional translation was postponed until a pause
-            // — streaming felt slow again. Now: send at once if
-            // the last provisional went out >=150ms ago, otherwise
-            // schedule ONE send at the 150ms boundary carrying the
-            // latest text (never rescheduled by newer updates).
+            guard sentenceAudioDur > 1.1, text.count >= 3 else { return }
+            // Provisional sentence: 700ms throttle. Send at
+            // once if the last provisional went out >=700ms
+            // ago, otherwise schedule ONE send at the 700ms
+            // boundary carrying the latest text (never
+            // rescheduled by newer updates).
             let sinceLast = Date().timeIntervalSince(lastProvisionalSentAt)
             if sinceLast >= 0.7 {
                 lastProvisionalSentText = text
@@ -3215,28 +3502,135 @@ struct LivePlayerView: View {
         }
         return current
     }
+    /// Same-sentence identity for display: same generation,
+    /// source related (strict prefix either way, or common
+    /// prefix >= half the shorter text), and estimated starts
+    /// within 1.6s (build 32 same-sentence starts drifted in
+    /// ~1.5s steps; distinct consecutive sentences start at
+    /// least a sentence apart and are not source-related, so
+    /// they are not merged). A final cue followed by a cue
+    /// starting at/after its end with unrelated source is a
+    /// different sentence even if starts are close.
+    private func isSameSentence(_ a: DisplayCue, _ b: DisplayCue) -> Bool {
+        guard a.gen == b.gen else { return false }
+        if a.start >= 0, b.start >= 0, abs(a.start - b.start) > 1.6 {
+            return false
+        }
+        if a.source == b.source { return true }
+        if a.source.hasPrefix(b.source) || b.source.hasPrefix(a.source) {
+            return true
+        }
+        let common = zip(a.source, b.source)
+            .prefix(while: { $0 == $1 }).count
+        return common >= 3
+            && common * 2 >= min(a.source.count, b.source.count)
+    }
+    private var displayQueueDepth: Int {
+        displayQueue.count + (pendingProvisional == nil ? 0 : 1)
+    }
+    private func logAligned(_ cue: DisplayCue, now: Double,
+                            inPlace: Bool) {
+        AppLog.write("subtitle", "subtitle aligned rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) dropped=false provisional=\(!cue.final) inPlace=\(inPlace) queueDepth=\(displayQueueDepth)")
+    }
+    private func logDropped(_ cue: DisplayCue, reason: String,
+                            now: Double) {
+        AppLog.write("subtitle", "dropped subtitle reason=\(reason) rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) provisional=\(!cue.final) queueDepth=\(displayQueueDepth)")
+    }
+    /// Put a cue on screen now. Behind cues (clock past
+    /// start+0.5) get no minimum display time and can be
+    /// replaced immediately; not-behind cues keep the
+    /// minimum reading time (build 31 anti-skip). In-place
+    /// same-sentence updates keep the original shown-at so
+    /// they never extend the hold against the next sentence.
+    private func showCue(_ cue: DisplayCue, now: Double,
+                         inPlace: Bool) {
+        controller.translated = cue.text
+        displayedCue = cue
+        if !inPlace { displayShownAt = Date() }
+        let behind = cue.start >= 0 && now > cue.start + 0.5
+        displayMinSec = behind
+            ? 0 : min(2.0, max(0.8, Double(cue.text.count) / 12.0))
+        logAligned(cue, now: now, inPlace: inPlace)
+    }
+
     private func presentTranslated(_ text: String, source: String,
                                    start: Double, end: Double,
                                    rawStart: Double, final: Bool) {
-        // Build 32: enqueue instead of cancel-and-replace.
-        // Display at estimated sentence start minus 0.3s on the
-        // VLC clock; seek-inside sentences show immediately.
         let cue = DisplayCue(text: text, source: source, start: start,
                              end: end, rawStart: rawStart,
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final)
-        // Provisional -> final of same sentence updates in place.
-        if let i = displayQueue.firstIndex(where: {
-            $0.gen == cue.gen && ($0.source == source || source.hasPrefix($0.source))
-        }) {
-            displayQueue[i] = cue
-        } else {
-            displayQueue.append(cue)
-            displayQueue.sort { $0.start < $1.start }
-            if displayQueue.count > 6 {
-                let dropped = displayQueue.removeFirst()
-                AppLog.write("subtitle", "dropped subtitle reason=queue-overflow rawRangeStart=\(String(format: "%.1f", dropped.rawStart)) estimatedStart=\(String(format: "%.1f", dropped.start)) offset=\(String(format: "%.2f", dropped.offset)) displayVlc=\(String(format: "%.1f", playbackClock())) lagSec=\(String(format: "%.1f", playbackClock() - dropped.start))")
+        let now = playbackClock()
+        // (1) Same sentence as on screen: replace in place,
+        // never queue (the build 32 serial-queue bug). This
+        // covers provisional updates and the final landing.
+        if let shown = displayedCue, isSameSentence(shown, cue),
+           !controller.translated.isEmpty {
+            // A provisional translation landing after the
+            // final of the same sentence must not downgrade it.
+            if shown.final, !cue.final {
+                logDropped(cue,
+                           reason: "stale-provisional-after-final",
+                           now: now)
+                return
             }
+            if pendingProvisional.map({ isSameSentence($0, cue) }) == true {
+                pendingProvisional = nil
+            }
+            showCue(cue, now: now, inPlace: true)
+            return
+        }
+        // Same sentence still waiting: update it in its slot.
+        if let pending = pendingProvisional,
+           isSameSentence(pending, cue) {
+            pendingProvisional = final ? nil : cue
+            if final {
+                displayQueue.append(cue)
+                displayQueue.sort { $0.start < $1.start }
+            }
+            runDisplayQueue()
+            return
+        }
+        if let i = displayQueue.firstIndex(where: {
+            isSameSentence($0, cue)
+        }) {
+            if displayQueue[i].final, !cue.final {
+                logDropped(cue,
+                           reason: "stale-provisional-after-final",
+                           now: now)
+                return
+            }
+            displayQueue[i] = cue
+            runDisplayQueue()
+            return
+        }
+        if !final {
+            // Provisional of a new sentence: single slot,
+            // overwritten by the next provisional -- never a
+            // queue of provisionals. Shown by runDisplayQueue
+            // once due / minimum-display allows / behind.
+            if let old = pendingProvisional {
+                logDropped(old, reason: "provisional-superseded",
+                           now: now)
+            }
+            pendingProvisional = cue
+            runDisplayQueue()
+            return
+        }
+        // Distinct final sentence: the only thing that queues.
+        // A pending provisional of an older sentence is stale
+        // once a newer final exists.
+        if let pending = pendingProvisional,
+           pending.start >= 0, cue.start > pending.start {
+            logDropped(pending, reason: "provisional-superseded",
+                       now: now)
+            pendingProvisional = nil
+        }
+        displayQueue.append(cue)
+        displayQueue.sort { $0.start < $1.start }
+        if displayQueue.count > 6 {
+            let dropped = displayQueue.removeFirst()
+            logDropped(dropped, reason: "queue-overflow", now: now)
         }
         runDisplayQueue()
     }
@@ -3249,42 +3643,112 @@ struct LivePlayerView: View {
             while !Task.isCancelled {
                 let done = await MainActor.run { () -> Bool in
                     guard pendingDisplaySeq == seq else { return true }
-                    // Drop cues from a previous generation (seek/video).
-                    while let head = displayQueue.first,
-                          head.gen != controller.generation {
-                        displayQueue.removeFirst()
+                    // Drop cues from a previous generation.
+                    displayQueue.removeAll {
+                        $0.gen != controller.generation
                     }
-                    guard let cue = displayQueue.first else { return true }
+                    if let pending = pendingProvisional,
+                       pending.gen != controller.generation {
+                        pendingProvisional = nil
+                    }
                     let now = playbackClock()
+                    // Candidate = earliest final, unless the
+                    // pending provisional starts earlier.
+                    var cue: DisplayCue?
+                    var cueIsProvisional = false
+                    if let head = displayQueue.first {
+                        cue = head
+                    }
+                    if let pending = pendingProvisional,
+                       cue == nil || pending.start < cue!.start {
+                        cue = pending; cueIsProvisional = true
+                    }
+                    guard let cue else { return true }
                     let seekInside = seekBaselineAt != nil
                         && cue.start <= seekSubtitleTarget
-                        && (cue.end < 0 || seekSubtitleTarget <= cue.end + 1)
-                    // Expired: >1.5s behind start and past end.
-                    // Seek-inside first cue is exempt (drag baseline).
-                    if !seekInside, cue.start >= 0,
-                       now - cue.start > 1.5, cue.end >= 0, now - cue.end > 0.8 {
+                        && (cue.end < 0
+                            || seekSubtitleTarget <= cue.end + 1)
+                    let behind = cue.start >= 0
+                        && now > cue.start + 0.5
+                    // Backlog: >=2 behind cues waiting -- drop
+                    // expired intermediates, show only the
+                    // latest behind cue (a sole behind cue is
+                    // shown, not dropped, however late).
+                    let behindFinals = displayQueue.filter {
+                        $0.start >= 0 && now > $0.start + 0.5
+                    }
+                    let provisionalBehind = pendingProvisional.map {
+                        $0.start >= 0 && now > $0.start + 0.5
+                    } ?? false
+                    if behindFinals.count
+                        + (provisionalBehind ? 1 : 0) >= 2 {
+                        if provisionalBehind,
+                           let pending = pendingProvisional,
+                           pending.start
+                               >= (behindFinals.last?.start ?? -1) {
+                            for old in behindFinals {
+                                logDropped(
+                                    old,
+                                    reason: "backlog-intermediate",
+                                    now: now)
+                            }
+                            displayQueue.removeAll {
+                                $0.start >= 0 && now > $0.start + 0.5
+                            }
+                            pendingProvisional = nil
+                            showCue(pending, now: now, inPlace: false)
+                        } else if let latest = behindFinals.last {
+                            for old in behindFinals.dropLast() {
+                                logDropped(
+                                    old,
+                                    reason: "backlog-intermediate",
+                                    now: now)
+                            }
+                            if provisionalBehind,
+                               let pending = pendingProvisional {
+                                logDropped(
+                                    pending,
+                                    reason: "backlog-intermediate",
+                                    now: now)
+                                pendingProvisional = nil
+                            }
+                            displayQueue.removeAll {
+                                $0.start >= 0 && now > $0.start + 0.5
+                            }
+                            showCue(latest, now: now, inPlace: false)
+                        }
+                        return displayQueue.isEmpty
+                            && pendingProvisional == nil
+                    }
+                    // Minimum reading time protects the cue on
+                    // screen only when the next cue is NOT
+                    // behind and the shown cue is not itself
+                    // provisional (build 31 anti-skip, without
+                    // the build 32 serial delay).
+                    let shownIsProvisional =
+                        displayedCue.map { !$0.final } ?? false
+                    if Date().timeIntervalSince(displayShownAt)
+                        < displayMinSec,
+                       !seekInside, !behind, !shownIsProvisional,
+                       !controller.translated.isEmpty {
+                        return false
+                    }
+                    if cue.start >= 0, !seekInside,
+                       now < cue.start - 0.3 {
+                        return false // future: wait for its start
+                    }
+                    if cueIsProvisional {
+                        pendingProvisional = nil
+                    } else {
                         displayQueue.removeFirst()
-                        AppLog.write("subtitle", "dropped subtitle reason=expired rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", now - cue.start))")
-                        return false
                     }
-                    // Minimum reading time for the cue on screen.
-                    if Date().timeIntervalSince(displayShownAt) < displayMinSec,
-                       !seekInside {
-                        return false
-                    }
-                    if cue.start >= 0, !seekInside, now < cue.start - 0.3 {
-                        return false // future sentence: wait for its start
-                    }
-                    displayQueue.removeFirst()
-                    AppLog.write("subtitle", "subtitle aligned rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) dropped=false")
-                    controller.translated = cue.text
-                    displayShownAt = Date()
-                    displayMinSec = min(2.0, max(0.8, Double(cue.text.count) / 12.0))
+                    showCue(cue, now: now, inPlace: false)
                     if seekBaselineAt != nil,
                        Date().timeIntervalSince(seekBaselineAt!) > 20 {
                         seekBaselineAt = nil
                     }
                     return displayQueue.isEmpty
+                        && pendingProvisional == nil
                 }
                 if done { break }
                 try? await Task.sleep(nanoseconds: 80_000_000)
@@ -3294,13 +3758,18 @@ struct LivePlayerView: View {
             }
             // Cues may have arrived while finishing.
             await MainActor.run {
-                if !displayQueue.isEmpty { runDisplayQueue() }
+                if !displayQueue.isEmpty
+                    || pendingProvisional != nil {
+                    runDisplayQueue()
+                }
             }
         }
     }
 
     private func clearDisplayQueue() {
         displayQueue = []
+        displayedCue = nil
+        pendingProvisional = nil
         pendingDisplayTask?.cancel(); pendingDisplayTask = nil
         pendingDisplaySeq += 1
         displayMinSec = 0
@@ -4161,6 +4630,10 @@ struct LivePlayerView: View {
     // MARK: Scrubbing (throttled preview seeks, no slider fighting)
     private func beginScrub() {
         scrubbing = true
+        previewSeekWork?.cancel(); previewSeekWork = nil
+        lastPreviewSeek = .distantPast
+        lastPreviewSeekTarget = current
+        previewSeekCount = 0
         seekBaselineAt = nil
         vlcEngine.alignmentSuspended = true
         scrubValue = current
@@ -4195,9 +4668,46 @@ struct LivePlayerView: View {
         controller.clearSubtitles()
         lastSent = ""; pendingTranslationText = ""
     }
+    /// One throttled VLC preview seek (build 33): picture only,
+    /// playback stays paused (beginScrub), recognition stays
+    /// stopped until endScrub's full seek restarts it, so
+    /// preview frames never pollute subtitles.
+    private func performVLCPreviewSeek(to seconds: Double) {
+        lastPreviewSeek = Date()
+        lastPreviewSeekTarget = seconds
+        previewSeekCount += 1
+        vlcEngine.previewSeek(to: seconds)
+        AppLog.write("player", "scrub preview seek count=\(previewSeekCount) target=\(String(format: "%.1f", seconds))")
+    }
     private func previewSeek(to seconds: Double) {
         guard scrubbing else { return }
-        if useVLC { current = seconds; return } // VLC seeks once on release
+        if useVLC {
+            current = seconds
+            // Throttle + dedupe: at most one seek per 200ms and
+            // only when the thumb moved >1s from the last
+            // preview frame; faster VLC seeks stutter/black out.
+            guard abs(seconds - lastPreviewSeekTarget) > 1.0 else { return }
+            let elapsed = Date().timeIntervalSince(lastPreviewSeek)
+            if elapsed >= 0.2 {
+                previewSeekWork?.cancel(); previewSeekWork = nil
+                performVLCPreviewSeek(to: seconds)
+            } else {
+                // Trailing seek: if the thumb stops inside the
+                // throttle window, still land the frame on the
+                // final drag position instead of a stale one.
+                previewSeekWork?.cancel()
+                let work = DispatchWorkItem { [self] in
+                    guard scrubbing, useVLC,
+                          abs(scrubValue - lastPreviewSeekTarget) > 1.0
+                    else { return }
+                    performVLCPreviewSeek(to: scrubValue)
+                }
+                previewSeekWork = work
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + (0.2 - elapsed), execute: work)
+            }
+            return
+        }
         let now = Date()
         guard now.timeIntervalSince(lastPreviewSeek) > 0.25 else { return }
         lastPreviewSeek = now
@@ -4211,6 +4721,7 @@ struct LivePlayerView: View {
         }
     }
     private func endScrub() {
+        previewSeekWork?.cancel(); previewSeekWork = nil
         scrubbing = false
         vlcEngine.alignmentSuspended = false
         // Dragging to exactly 0 stalls VLC at time 0 (user log
@@ -4223,7 +4734,7 @@ struct LivePlayerView: View {
             seekBaselineAt = Date()
             translateSeq += 1; translateDebounce?.cancel()
             controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""
-            AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) wasPlaying=\(wasPlayingBeforeScrub)")
+            AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) wasPlaying=\(wasPlayingBeforeScrub) previewSeeks=\(previewSeekCount)")
             // Engine seek re-anchors PCM pacing at the target and
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the

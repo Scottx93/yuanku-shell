@@ -255,11 +255,18 @@ enum PregenTranscriber {
     /// on the local file. SMB/file assets read directly with one
     /// fresh-asset retry on cancellation. Underlying errors are
     /// never wrapped before the retry decision.
+    /// onCues (build 33 pipeline): each 30s chunk's cues are
+    /// handed out as soon as they are recognized so translation
+    /// overlaps recognition instead of waiting for the whole
+    /// file. A retry attempt re-emits its cues; the consumer
+    /// dedupes by start+text. The full sorted list is still
+    /// returned as before.
     static func transcribe(sourceURL: URL, makeAsset: @escaping () -> AVAsset,
                            lang: String, model: WhisperModel,
                            isCancelled: @escaping () -> Bool,
                            progress: @escaping (Double) -> Void,
-                           phase: @escaping (String) -> Void = { _ in }) async throws -> [PregenCue] {
+                           phase: @escaping (String) -> Void = { _ in },
+                           onCues: @escaping ([PregenCue]) -> Void = { _ in }) async throws -> [PregenCue] {
         let genT0 = Date()
         AppLog.write("pregen", "whisper generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu")")
         defer {
@@ -302,7 +309,8 @@ enum PregenTranscriber {
                     return try await transcribeOnce(
                         asset: AVURLAsset(url: temp), attempt: 0,
                         lang: lang, model: model, isCancelled: isCancelled,
-                        progress: { progress(0.25 + 0.60 * ($0 / 0.85)) })
+                        progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
+                        onCues: onCues)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .modelMissing { throw e }
@@ -336,7 +344,8 @@ enum PregenTranscriber {
                     return try await transcribeOnce(
                         asset: AVURLAsset(url: temp), attempt: attempt,
                         lang: lang, model: model, isCancelled: isCancelled,
-                        progress: { progress(0.25 + 0.60 * ($0 / 0.85)) })
+                        progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
+                        onCues: onCues)
                 } catch {
                     if isCancelled() { throw PregenError.cancelled }
                     if let e = error as? PregenError, e == .cancelled || e == .noAudioTrack || e == .modelMissing { throw e }
@@ -358,7 +367,8 @@ enum PregenTranscriber {
             do {
                 return try await transcribeOnce(asset: makeAsset(), attempt: attempt,
                                                 lang: lang, model: model,
-                                                isCancelled: isCancelled, progress: progress)
+                                                isCancelled: isCancelled, progress: progress,
+                                                onCues: onCues)
             } catch {
                 if isCancelled() { throw PregenError.cancelled }
                 if let e = error as? PregenError { throw e }
@@ -560,7 +570,8 @@ enum PregenTranscriber {
     private static func transcribeOnce(asset: AVAsset, attempt: Int, lang: String,
                                        model: WhisperModel,
                                        isCancelled: @escaping () -> Bool,
-                                       progress: @escaping (Double) -> Void) async throws -> [PregenCue] {
+                                       progress: @escaping (Double) -> Void,
+                                       onCues: @escaping ([PregenCue]) -> Void = { _ in }) async throws -> [PregenCue] {
         AppLog.write("pregen", "reader attempt=\(attempt) loading tracks")
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw PregenError.noAudioTrack }
@@ -619,15 +630,20 @@ enum PregenTranscriber {
             let doneSec = Double(totalSamples) / 16000.0
             let pct = (duration.isFinite && duration > 0)
                 ? Int(min(100, doneSec / duration * 100)) : -1
-            AppLog.write("pregen", "whisper chunk index=\(chunkIndex) offsetSec=\(String(format: "%.1f", offset)) audioSec=\(String(format: "%.1f", audioSec)) inferSec=\(String(format: "%.2f", inferSec)) speedX=\(inferSec > 0 ? String(format: "%.1f", audioSec / inferSec) : "?") segments=\(segments.count) cuesSoFar=\(cues.count) progressPct=\(pct) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(readerT0)))")
+            var newCues: [PregenCue] = []
             for seg in segments {
                 let text = PregenCue.clean(seg.text)
                 guard !text.isEmpty else { continue }
                 let start = offset + seg.start
                 var end = offset + seg.end
                 if end <= start { end = start + 2 }
-                cues.append(PregenCue(start: start, end: end, original: text, translated: ""))
+                newCues.append(PregenCue(start: start, end: end, original: text, translated: ""))
             }
+            cues.append(contentsOf: newCues)
+            AppLog.write("pregen", "whisper chunk index=\(chunkIndex) offsetSec=\(String(format: "%.1f", offset)) audioSec=\(String(format: "%.1f", audioSec)) inferSec=\(String(format: "%.2f", inferSec)) speedX=\(inferSec > 0 ? String(format: "%.1f", audioSec / inferSec) : "?") segments=\(segments.count) cuesSoFar=\(cues.count) progressPct=\(pct) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(readerT0)))")
+            // Pipeline hand-off (build 33): translate this
+            // chunk's cues while the next chunk recognizes.
+            if !newCues.isEmpty { onCues(newCues) }
             if duration.isFinite, duration > 0 {
                 progress(min(0.85, 0.85 * Double(totalSamples) / 16000.0 / duration))
             }
