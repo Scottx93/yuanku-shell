@@ -17,6 +17,67 @@ private extension View {
     }
 }
 
+/// Build 42 settings group icons: 38×38 black rounded square,
+/// white line/fill glyph (same tile as the 源库 card).
+private struct SettingsIconTile<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        ZStack { content() }
+            .frame(width: 38, height: 38)
+            .background(Color.black, in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityHidden(true)
+    }
+}
+
+/// 源库 C 版图标：黑底白线 Y（两斜线汇合 + 竖线），自绘 Path。
+private struct YuanKuYIcon: View {
+    var body: some View {
+        SettingsIconTile {
+            Path { p in
+                p.move(to: CGPoint(x: 11, y: 10))
+                p.addLine(to: CGPoint(x: 19, y: 19))
+                p.addLine(to: CGPoint(x: 27, y: 10))
+                p.move(to: CGPoint(x: 19, y: 19))
+                p.addLine(to: CGPoint(x: 19, y: 29))
+            }
+            .stroke(Color.white,
+                    style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
+            .frame(width: 38, height: 38)
+        }
+    }
+}
+
+/// 字幕图标：黑底白线字幕框（圆角矩形 + 两条横线）。
+private struct SubtitleGroupIcon: View {
+    var body: some View {
+        SettingsIconTile {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color.white, lineWidth: 2.2)
+                    .frame(width: 24, height: 17)
+                VStack(alignment: .leading, spacing: 3.5) {
+                    Capsule().fill(Color.white).frame(width: 14, height: 2.2)
+                    Capsule().fill(Color.white).frame(width: 9, height: 2.2)
+                }
+                .frame(width: 24, alignment: .leading)
+                .padding(.leading, 4)
+            }
+        }
+    }
+}
+
+/// 播放图标：黑底白三角。
+private struct PlaybackGroupIcon: View {
+    var body: some View {
+        SettingsIconTile {
+            Image(systemName: "play.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(.white)
+                .offset(x: 1)
+        }
+    }
+}
+
 enum ShellTab: Hashable {
     case library
     case smb
@@ -35,6 +96,16 @@ enum ShellTab: Hashable {
 /// back (whole-object replace, never a patch).
 final class WebBridge: ObservableObject {
     weak var webView: WKWebView?
+    /// Build 42: the 资源库 WKWebView is kept alive across tab
+    /// switches / representable remakes so returning to 资源库
+    /// never reloads or flashes white. The bridge (a root
+    /// StateObject, app-lifetime) owns the cached view and its
+    /// coordinator; an explicit reload (new reloadToken) or a
+    /// serverURL change still loads fresh in makeUIView.
+    var cachedWebView: WKWebView?
+    var cachedCoordinator: WebView.Coordinator?
+    var cachedServerURL: String?
+    var cachedReloadToken: UUID?
 
     func eval(_ js: String, arguments: [String: Any] = [:]) async throws -> String {
         guard let webView else { throw NSError(domain: "源库", code: 1, userInfo: [NSLocalizedDescriptionKey: "网页尚未加载，请先打开资源库并登录"]) }
@@ -125,7 +196,7 @@ struct ContentView: View {
                             .higTextTapTarget()
                     }
                 } else {
-                WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme)
+                WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme, reloadToken: reloadToken)
                     .id(reloadToken)
                     // Full-bleed: page bg runs under the status bar
                     // (no white/grey split); web header/backbar pad
@@ -322,10 +393,49 @@ struct GenerationTasksView: View {
     var onBrowseLibrary: () -> Void = {}
     @ObservedObject private var pregenManager = PregenManager.shared
     @State private var confirmClearCompletedTasks = false
+    @State private var confirmClearFailedTasks = false
     @State private var confirmCancelGeneration = false
     @State private var confirmDismissRetained = false
     @State private var queuedIndexToCancel: Int? = nil
     @State private var queuedTitleToCancel: String = ""
+
+    private var failedTaskCount: Int {
+        pregenManager.recentTasks.filter { $0.status == "失败" }.count
+    }
+
+    /// Build 42: duplicate failed records (same title + status)
+    /// collapse into one row with a count; other statuses pass
+    /// through unchanged, newest first.
+    private var dedupedRecords: [(record: PregenManager.TaskRecord, count: Int)] {
+        var result: [(record: PregenManager.TaskRecord, count: Int)] = []
+        var failedIndexByKey: [String: Int] = [:]
+        for rec in pregenManager.recentTasks {
+            guard rec.status == "失败" else {
+                result.append((record: rec, count: 1))
+                continue
+            }
+            let key = rec.title + "\u{1}" + rec.status
+            if let idx = failedIndexByKey[key] {
+                result[idx].count += 1
+            } else {
+                failedIndexByKey[key] = result.count
+                result.append((record: rec, count: 1))
+            }
+        }
+        return result
+    }
+
+    /// Swipe-delete one (deduped) failed row: removes every
+    /// record folded into that row so it does not reappear with
+    /// a smaller count. Assumed PregenManager API (build 42,
+    /// implemented in LiveTranslate.swift by the other lane):
+    /// deleteRecord(id:) / clearFailedRecords().
+    private func deleteFailedRecord(_ rec: PregenManager.TaskRecord) {
+        let ids = pregenManager.recentTasks
+            .filter { $0.status == "失败" && $0.title == rec.title }
+            .map(\.id)
+        for id in ids { pregenManager.deleteRecord(id: id) }
+    }
 
     private var isCompletelyEmpty: Bool {
         pregenManager.recentTasks.isEmpty
@@ -474,16 +584,19 @@ struct GenerationTasksView: View {
                     }
                 }
                 Section {
-                    ForEach(pregenManager.recentTasks) { rec in
+                    ForEach(dedupedRecords, id: \.record.id) { entry in
+                        let rec = entry.record
                         HStack(spacing: 10) {
                             Image(systemName: rec.status == "已完成"
                                   ? "checkmark.circle.fill"
                                   : "exclamationmark.circle.fill")
                                 .foregroundColor(rec.status == "已完成"
                                                  ? .green : .orange)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(rec.title).font(.subheadline).lineLimit(2)
-                                Text("\(rec.status) · \(rec.model)")
+                                Text("\(rec.status) · \(rec.model)"
+                                     + (entry.count > 1 ? " · \(entry.count) 次" : ""))
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                             Spacer()
@@ -504,6 +617,21 @@ struct GenerationTasksView: View {
                                 .accessibilityLabel("分享字幕 SRT，\(rec.title)")
                             }
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if rec.status == "失败" {
+                                Button("删除", role: .destructive) {
+                                    deleteFailedRecord(rec)
+                                }
+                                .accessibilityLabel("删除失败记录，\(rec.title)")
+                            }
+                        }
+                        .contextMenu {
+                            if rec.status == "失败" {
+                                Button("删除失败记录", role: .destructive) {
+                                    deleteFailedRecord(rec)
+                                }
+                            }
+                        }
                     }
                     if !pregenManager.taskListMessage.isEmpty {
                         Text(pregenManager.taskListMessage)
@@ -513,10 +641,17 @@ struct GenerationTasksView: View {
                     HStack {
                         Text("生成记录")
                         Spacer()
-                        // Clear completed records (build 40):
-                        // trash icon only when there is
-                        // something to clear; failed rows
-                        // (redo) are never removed.
+                        // Build 42: 清除失败 (only failed) and
+                        // the trash icon (only completed) sit
+                        // beside the header when applicable.
+                        if failedTaskCount > 0 {
+                            Button("清除失败", role: .destructive) {
+                                confirmClearFailedTasks = true
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .higTextTapTarget()
+                            .accessibilityLabel("清除失败任务记录，共 \(failedTaskCount) 条")
+                        }
                         if pregenManager.completedTaskCount > 0 {
                             Button {
                                 confirmClearCompletedTasks = true
@@ -542,7 +677,19 @@ struct GenerationTasksView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("只清除已完成记录；失败记录保留，可继续点重做。已生成的字幕文件不受影响。")
+                Text("只清除已完成记录，失败记录保留；已生成字幕不受影响。")
+            }
+            .confirmationDialog(
+                "清除失败记录？",
+                isPresented: $confirmClearFailedTasks,
+                titleVisibility: .visible) {
+                Button("清除 \(failedTaskCount) 条失败记录",
+                       role: .destructive) {
+                    pregenManager.clearFailedRecords()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只清除失败记录；已完成记录和已生成字幕不受影响。")
             }
             .confirmationDialog(
                 pregenManager.batchActive ? "取消整批生成？" : "取消生成？",
@@ -555,8 +702,8 @@ struct GenerationTasksView: View {
                 Button("继续生成", role: .cancel) {}
             } message: {
                 Text(pregenManager.batchActive
-                     ? "当前生成进度将停止，排队中的任务也会一并取消；已完成的字幕不受影响。"
-                     : "当前生成进度将停止；已完成的字幕不受影响。")
+                     ? "当前与排队任务都会取消；已完成字幕不受影响。"
+                     : "当前生成将停止；已完成字幕不受影响。")
             }
             .confirmationDialog(
                 "取消这个未完成任务？",
@@ -567,7 +714,7 @@ struct GenerationTasksView: View {
                 }
                 Button("保留任务", role: .cancel) {}
             } message: {
-                Text("任务记录将被移除，之后需要重新从视频开始生成；已完成的字幕不受影响。")
+                Text("任务记录将被移除；已完成字幕不受影响。")
             }
             .confirmationDialog(
                 "取消排队任务？",
@@ -585,7 +732,7 @@ struct GenerationTasksView: View {
                 }
                 Button("保留排队", role: .cancel) { queuedIndexToCancel = nil }
             } message: {
-                Text("该视频将从生成队列移除，不影响正在生成和已完成的任务。")
+                Text("该视频将从生成队列移除。")
             }
         }
     }
@@ -646,18 +793,13 @@ struct SettingsTabView: View {
     @State private var newUserCustomDate: Date = Date().addingTimeInterval(30 * 86400)
     @State private var expiryDuration: [String: String] = [:]
     @State private var expiryDate: [String: Date] = [:]
-    // Cache (v1.0.3, Infuse-style): streaming cache automatic,
-    // only 预缓存图片 is a user switch. Options stay folded
-    // until 缓存管理 is tapped.
-    @AppStorage("preCacheImagesEnabled") private var preCacheImagesEnabled: Bool = true
-    // dd-style cache limits (v2.0).
-    @AppStorage("preCacheWiFiSizeMB") private var preCacheWiFiSizeMB: Int = 2048
-    @AppStorage("preCacheCellularSizeMB") private var preCacheCellularSizeMB: Int = 256
-    @AppStorage("imageCacheSizeMB") private var imageCacheSizeMB: Int = 200
-    @ObservedObject private var preCache = PlayerPrecacheManager.shared
-    @State private var imageCacheBytes: Int64 = 0
-    @State private var showCacheOptions = false
-    @State private var showEngineInfo = false
+    // Build 42: 缓存管理 only shows the persistent image cache
+    // (usage + one-tap clear). The temporary video/image
+    // precache logic keeps running with its stored defaults;
+    // it is simply no longer managed from Settings.
+    @ObservedObject private var persistentImages = PersistentImageCache.shared
+    @State private var showSubtitleSettings = false
+    @State private var showPlaybackSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -670,8 +812,7 @@ struct SettingsTabView: View {
     @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var confirmClearVideoCache = false
-    @State private var confirmClearImageCache = false
+    @State private var confirmClearPersistentImages = false
     @State private var sourceToRemove: String = ""
     @State private var confirmRemoveSource = false
     @State private var confirmLogout = false
@@ -736,25 +877,30 @@ struct SettingsTabView: View {
                         }
                         .pickerStyle(.segmented)
                         .frame(minHeight: 44)
-                                                Text("夜间模式为深色外观；默认跟随系统。外观同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
+                                                Text("同时作用于资源库页面。").font(.footnote).foregroundColor(.secondary)
                     }
 
+                    collapsibleHeader(title: "字幕",
+                                      subtitle: "翻译、原文对照与模型",
+                                      expanded: showSubtitleSettings,
+                                      icon: { SubtitleGroupIcon() }) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showSubtitleSettings.toggle()
+                        }
+                    }
+
+                    if showSubtitleSettings {
                     card {
-                        Label("AI 字幕翻译", systemImage: "sparkles").font(.headline)
-                        Text("播放时在本机识别原声并翻译为简体或繁体中文字幕。")
-                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
-                        Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
+                        Toggle("原文对照", isOn: $showOriginalSubtitle)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
                         Button { showPregenManage = true } label: {
                             HStack(spacing: 12) {
                                 Text("字幕管理").foregroundColor(.primary)
                                 Spacer()
-                                Text("管理")
-                                    .font(.footnote).foregroundColor(.secondary)
                                 Image(systemName: "chevron.right")
                                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                             }
@@ -762,8 +908,7 @@ struct SettingsTabView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
-                            .font(.footnote).foregroundColor(.secondary)
+                        .accessibilityHint("管理本机已生成的字幕")
                         Button { showAISubtitles = true } label: {
                             HStack(spacing: 12) {
                                 Text("端侧翻译模型").foregroundColor(.primary)
@@ -775,129 +920,60 @@ struct SettingsTabView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint("管理识别与翻译模型")
+                    }
                     }
 
-                    card {
-                        Label("播放", systemImage: "play.rectangle").font(.headline)
+                    collapsibleHeader(title: "播放",
+                                      subtitle: "视频小窗与任务小窗",
+                                      expanded: showPlaybackSettings,
+                                      icon: { PlaybackGroupIcon() }) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showPlaybackSettings.toggle()
+                        }
+                    }
 
-                        Text("播放控制栏").font(.subheadline.weight(.semibold))
-                        Toggle("视频小窗模式", isOn: $videoPiPEnabled)
+                    if showPlaybackSettings {
+                    card {
+                        Toggle("视频小窗", isOn: $videoPiPEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: videoPiPEnabled)
                         Toggle("任务小窗", isOn: $pregenPiPEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
-                        .onChange(of: pregenPiPEnabled) { _, on in
-                            PregenManager.shared.autoPiPToggleChanged(enabled: on)
-                        }
-                        Text("视频小窗：只能手动点小窗图标开启（小窗只显示画面）；切到后台时默认暂停播放，只有手动进入小窗才继续。任务小窗：默认只要任务栏有活动任务就自动开启保活（上方开关可关），任务全部结束/取消后自动关闭；如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。手动关闭小窗后切到后台会自动再开。显示标题和生成百分比，不会抢占手动开启的视频小窗（视频小窗关闭后任务小窗自动接上）；任务小窗开启失败不影响生成，任务页会提示手动开启。生成进度在底部导航「任务」页看（导航角标显示如 4/13），播放页字幕菜单里也能看；生成失败或意外结束会保留任务，可继续、重新生成或取消。")
+                            .onChange(of: pregenPiPEnabled) { _, on in
+                                PregenManager.shared.autoPiPToggleChanged(enabled: on)
+                            }
+                        Text("关闭任务小窗后，切后台无法保持生成持续。")
                             .font(.footnote).foregroundColor(.secondary)
 
                         Divider()
 
-                        Button {
-                            withAnimation(reduceMotion ? nil : .default) { showEngineInfo.toggle() }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text("播放引擎").font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: showEngineInfo ? "chevron.down" : "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                        Text("缓存管理").font(.subheadline.weight(.semibold))
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("持久图片").foregroundColor(.primary)
+                                if !persistentImages.detailText.isEmpty {
+                                    Text(persistentImages.detailText)
+                                        .font(.footnote).foregroundColor(.secondary)
+                                }
                             }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        if showEngineInfo {
-                            Text("VLC 画面 + FFmpeg 音频管线（2.0）").foregroundColor(.primary)
-                            Text("VLC（VLCKit 4）只负责画面和声音；独立 FFmpeg 管线打开同一媒体、只解码音频、带真实时间戳喂实时 AI 字幕识别（保留预热），拖动时间轴时字幕管线独立 seek/取消，不被画面缓冲拖累。源库（媒体协议）、SMB、本机档案都支持，含 MKV/WMV/AVI/TS 等广格式和小窗。FFmpeg 打开失败时自动回退旧音频通道。")
+                            Spacer()
+                            Text(persistentImages.usageText)
                                 .font(.footnote).foregroundColor(.secondary)
                         }
-
-                        Divider()
-
-                        Button {
-                            withAnimation(reduceMotion ? nil : .default) { showCacheOptions.toggle() }
-                            if showCacheOptions {
-                                preCache.refreshUsage()
-                                imageCacheBytes = SMBThumbnails.usageBytes()
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text("缓存管理").font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Image(systemName: showCacheOptions ? "chevron.down" : "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        .frame(minHeight: 44)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
+                        Button("清理持久图片", role: .destructive) {
+                            confirmClearPersistentImages = true
                         }
-                        .buttonStyle(.plain)
-
-                        if showCacheOptions {
-                            Toggle("预缓存图片", isOn: $preCacheImagesEnabled)
-                                .font(.body).higTextTapTarget()
-                                .sensoryFeedback(.selection, trigger: preCacheImagesEnabled)
-                            Text("开启后 SMB 视频缩略图会提前生成并保存在本机，浏览更快；关闭后只在需要时生成、不写入本机（已缓存的图片保留，可在下面清理）。")
-                                .font(.footnote).foregroundColor(.secondary)
-
-                            Divider()
-
-                            // dd-style cache management (v2.0):
-                            // usage/limit/progress per class,
-                            // Wi-Fi vs cellular caps, clear.
-                            HStack {
-                                Text("影片预缓存").foregroundColor(.primary)
-                                Spacer()
-                                Text("\(preCache.usageText) / \(preCache.limitText)")
-                                    .font(.footnote).foregroundColor(.secondary)
-                            }
-                            ProgressView(value: preCache.usageFraction)
-                            Picker("Wi-Fi 上限", selection: $preCacheWiFiSizeMB) {
-                                Text("512 MB").tag(512)
-                                Text("1 GB").tag(1024)
-                                Text("2 GB").tag(2048)
-                                Text("4 GB").tag(4096)
-                            }
-                            .font(.body).frame(minHeight: 44)
-                            Picker("行动数据上限", selection: $preCacheCellularSizeMB) {
-                                Text("128 MB").tag(128)
-                                Text("256 MB").tag(256)
-                                Text("512 MB").tag(512)
-                                Text("1 GB").tag(1024)
-                            }
-                            .font(.body).frame(minHeight: 44)
-                            Button("清理影片预缓存", role: .destructive) {
-                                confirmClearVideoCache = true
-                            }
-                            .higTextTapTarget()
-                            Divider()
-                            HStack {
-                                Text("图片缓存").foregroundColor(.primary)
-                                Spacer()
-                                Text(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))
-                                    .font(.footnote).foregroundColor(.secondary)
-                            }
-                            Picker("图片缓存上限", selection: $imageCacheSizeMB) {
-                                Text("200 MB").tag(200)
-                                Text("500 MB").tag(500)
-                                Text("1 GB").tag(1024)
-                                Text("2 GB").tag(2048)
-                            }
-                            .font(.body).frame(minHeight: 44)
-                            Button("清理图片缓存", role: .destructive) {
-                                confirmClearImageCache = true
-                            }
-                            .higTextTapTarget()
-                            Text("影片预缓存按当前网络自动切换上限（Wi-Fi/行动数据）：播放与字幕音频管线的分段缓存、下一部开头预准备都计入，超限自动清理最旧片段，只缓存片段不缓存整部视频。")
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
+                        .higTextTapTarget()
                     }
                     .onAppear {
-                        preCache.refreshUsage()
-                        imageCacheBytes = SMBThumbnails.usageBytes()
+                        persistentImages.start(serverURL: serverURL)
+                        persistentImages.refreshUsage()
+                    }
                     }
 
                     card {
@@ -915,28 +991,15 @@ struct SettingsTabView: View {
                         .buttonStyle(.plain)
                     }
 
-                    categoryHeader("媒体服务器", "点源库查看源库媒体服务器的设置，与网页设置同步。")
+                    categoryHeader("媒体服务器", "与网页设置同步。")
 
-                    card {
-                        Button { withAnimation(reduceMotion ? nil : .default) { showYuanKuSettings.toggle() } } label: {
-                            HStack(spacing: 12) {
-                                Text("Y").font(.headline.weight(.bold)).foregroundColor(.white)
-                                    .accessibilityHidden(true)
-                                    .frame(width: 38, height: 38)
-                                    .background(Color.black, in: RoundedRectangle(cornerRadius: 9))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("源库").font(.headline).foregroundColor(.primary)
-                                    Text(serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL)
-                                        .font(.footnote).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName: showYuanKuSettings ? "chevron.down" : "chevron.right")
-                                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                    collapsibleHeader(title: "源库",
+                                      subtitle: serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL,
+                                      expanded: showYuanKuSettings,
+                                      icon: { YuanKuYIcon() }) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showYuanKuSettings.toggle()
                         }
-                        .buttonStyle(.plain)
                     }
 
                     if showYuanKuSettings {
@@ -947,7 +1010,7 @@ struct SettingsTabView: View {
                             .textContentType(.URL)
                             .accessibilityLabel("源库服务器地址")
                             .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                        Text("填你自己源库服务器的 IP:端口（如 192.168.1.10:8765）或完整网址。保存后立即重新加载资源库。")
+                        Text("保存后立即重新加载资源库。")
                             .font(.footnote).foregroundColor(.secondary)
                         HStack {
                             Button("清除") { draft = "" }
@@ -993,7 +1056,7 @@ struct SettingsTabView: View {
                         if meRole != "user" {
                         Text("来源文件夹").font(.subheadline.weight(.semibold))
                         if sources.isEmpty {
-                            Text("离线显示默认来源；电脑开机并登录后自动同步。").font(.footnote).foregroundColor(.secondary)
+                            Text("登录后自动同步。").font(.footnote).foregroundColor(.secondary)
                         }
                         ForEach(sources, id: \.self) { src in
                             HStack {
@@ -1058,13 +1121,13 @@ struct SettingsTabView: View {
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                         }
-                        Text("完整备份在服务端生成，含图片、评价、标签和封面，一并备份。")
+                        Text("含图片、评价、标签和封面。")
                             .font(.footnote).foregroundColor(.secondary)
                     } }
 
                     card {
                         Label("如何用 Muse 操作", systemImage: "doc.on.doc.fill").font(.headline)
-                        Text("把下面整段说明复制给你的 Muse，它就能帮你操作你自己的源库。服务器地址已自动填好，尖括号里换成你自己的。")
+                        Text("复制给你的 Muse 即可；尖括号换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
                             UIPasteboard.general.string = museGuideText
@@ -1107,27 +1170,16 @@ struct SettingsTabView: View {
             .toolbarBackground(.hidden, for: .navigationBar)
         }
         .confirmationDialog(
-            "清理影片预缓存？",
-            isPresented: $confirmClearVideoCache,
+            "清理持久图片？",
+            isPresented: $confirmClearPersistentImages,
             titleVisibility: .visible) {
-            Button("清理影片预缓存", role: .destructive) {
-                preCache.clearAll()
+            Button("清理持久图片", role: .destructive) {
+                persistentImages.clearAll()
+                persistentImages.refreshUsage()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将删除本机已缓存的影片片段（当前 \(preCache.usageText)），不删除服务器上的视频；之后播放时会重新缓存。")
-        }
-        .confirmationDialog(
-            "清理图片缓存？",
-            isPresented: $confirmClearImageCache,
-            titleVisibility: .visible) {
-            Button("清理图片缓存", role: .destructive) {
-                SMBThumbnails.clearAll()
-                imageCacheBytes = SMBThumbnails.usageBytes()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将删除本机已缓存的 SMB 缩略图（当前 \(ByteCountFormatter.string(fromByteCount: imageCacheBytes, countStyle: .file))），不删除原视频；之后浏览时会重新生成。")
+            Text("将删除本机持久图片（当前 \(persistentImages.usageText)），之后会重新下载。")
         }
         .confirmationDialog(
             "删除来源文件夹「\(sourceToRemove)」？",
@@ -1139,10 +1191,14 @@ struct SettingsTabView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("只从媒体来源中移除这个文件夹，不删除文件夹里的任何视频文件；移除后资源库将不再显示其中的视频，需要时可重新添加并扫描。")
+            Text("只移除来源，不删除视频文件。")
         }
         }
-        .onAppear { Task { await forceRefresh() } }
+        .onAppear {
+            persistentImages.start(serverURL: serverURL)
+            persistentImages.refreshUsage()
+            Task { await forceRefresh() }
+        }
         .sheet(isPresented: $showUserMgmt) { userMgmtSheet }
         .sheet(isPresented: $showAISubtitles) { AISubtitleSettingsView(bridge: bridge) }
         .sheet(isPresented: $showPregenManage) { PregenSubtitleManageView(bridge: bridge) }
@@ -1249,7 +1305,7 @@ struct SettingsTabView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("退出后需要重新登录才能浏览和播放；本机已生成的字幕和缓存不受影响。")
+            Text("退出后需重新登录；本机字幕不受影响。")
         }
         .sheet(isPresented: $showAuthMgmt) { authMgmtSheet }
         }
@@ -1338,7 +1394,7 @@ struct SettingsTabView: View {
                         }
                         .higTextTapTarget()
                     }
-                    Text("改名后该用户现有登录失效，需用新用户名重新登录。")
+                    Text("改名后该用户需重新登录。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 if !resetUserName.isEmpty {
@@ -1447,7 +1503,7 @@ struct SettingsTabView: View {
                     .font(.body.weight(.semibold))
                     .higTextTapTarget()
                 }
-                Text("普通用户可浏览、播放、评分和报告问题；删除视频、来源文件夹、备份和用户管理仅管理员。授权到期后普通用户不能登录，现有会话立即失效。")
+                Text("普通用户可浏览、播放、评分；管理功能仅管理员。")
                     .font(.footnote).foregroundColor(.secondary)
             }
             .padding(20)
@@ -1472,6 +1528,40 @@ struct SettingsTabView: View {
             }
         }
         .padding(.top, 10)
+    }
+
+    /// Build 42 folded group card （字幕 / 播放 / 源库）: 38×38
+    /// black icon tile + title + subtitle + chevron; tapping
+    /// expands the group's settings card below, tapping again
+    /// collapses. Starts collapsed; callers animate with
+    /// reduceMotion respected.
+    private func collapsibleHeader<Icon: View>(
+        title: String, subtitle: String, expanded: Bool,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
+        card {
+            Button(action: action) {
+                HStack(spacing: 12) {
+                    icon()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.headline).foregroundColor(.primary)
+                        Text(subtitle)
+                            .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityHint(expanded ? "点按收起" : "点按展开")
+        }
     }
 
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -1516,7 +1606,8 @@ struct SettingsTabView: View {
         repeat {
             forceRefreshPending = false
             draft = serverURL
-            preCache.refreshUsage()
+            persistentImages.start(serverURL: serverURL)
+            persistentImages.refreshUsage()
             AppLog.write("settings", "pull refresh")
             await load()
         } while forceRefreshPending
@@ -2129,8 +2220,41 @@ struct WebView: UIViewRepresentable {
     /// "light" / "dark" effective appearance; applied to the page as
     /// data-theme on <html> so page colors follow the App setting.
     let webTheme: String
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    /// Explicit reload identity: only a new token (save / retry)
+    /// or a serverURL change reloads the kept-alive web view.
+    let reloadToken: UUID
+    func makeCoordinator() -> Coordinator {
+        // Reuse the kept-alive coordinator so its message
+        // handlers / delegate stay valid across remakes.
+        if let cached = bridge.cachedCoordinator {
+            cached.parent = self
+            return cached
+        }
+        let coordinator = Coordinator(self)
+        bridge.cachedCoordinator = coordinator
+        return coordinator
+    }
     func makeUIView(context: Context) -> WKWebView {
+        // Build 42 keep-alive: tab switches / representable
+        // remakes return the same WKWebView (no reload, no
+        // white flash); only an explicit reload token or a
+        // server change loads fresh, with the themed
+        // background already in place.
+        if let wv = bridge.cachedWebView {
+            context.coordinator.parent = self
+            wv.navigationDelegate = context.coordinator
+            applyTheme(to: wv)
+            bridge.webView = wv
+            if bridge.cachedServerURL != serverURL
+                || bridge.cachedReloadToken != reloadToken {
+                bridge.cachedServerURL = serverURL
+                bridge.cachedReloadToken = reloadToken
+                if let url = URL(string: serverURL) {
+                    wv.load(URLRequest(url: url))
+                }
+            }
+            return wv
+        }
         let cfg = WKWebViewConfiguration()
         // In-app only: hide the web page's own 设置 button (#settingsBtn),
         // since web settings are integrated into the App 设置 tab.
@@ -2147,7 +2271,9 @@ struct WebView: UIViewRepresentable {
             }
           };
           window.__yuankuSetTheme('\(webTheme)');
-          var css = '#settingsBtn{display:none !important;}';
+          var css = '#settingsBtn{display:none !important;}'
+            + 'html{background:#111318;}'
+            + 'html[data-theme="light"]{background:#f4f5f7;}';
           function inject(){
             if (document.getElementById('yuanku-shell-hide-settings')) return;
             var s = document.createElement('style');
@@ -2284,25 +2410,43 @@ struct WebView: UIViewRepresentable {
         refresh.addTarget(context.coordinator, action: #selector(Coordinator.pullRefresh(_:)), for: .valueChanged)
         wv.scrollView.refreshControl = refresh
         context.coordinator.refreshControl = refresh
+        // Themed background is set before the first load so
+        // the page never paints over white.
         applyTheme(to: wv)
         bridge.webView = wv
+        bridge.cachedWebView = wv
+        bridge.cachedServerURL = serverURL
+        bridge.cachedReloadToken = reloadToken
         if let url = URL(string: serverURL) { wv.load(URLRequest(url: url)) }
         return wv
     }
-    func applyTheme(to wv: WKWebView) {
-        // Match the page background so there is no white/black flash
-        // behind the page while it loads or switches appearance.
+    /// Preset every surface behind/around the page to the
+    /// themed page background (#111318 dark / #f4f5f7 light)
+    /// so loading, tab switches and overscroll never flash
+    /// white. isOpaque=false lets the container's pageBg show
+    /// through until the page paints.
+    func applyBackground(to wv: WKWebView) {
         let bg: UIColor = webTheme == "dark"
             ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1)   // #111318
             : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1)   // #f4f5f7
-        wv.isOpaque = true
+        wv.isOpaque = false
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
         wv.underPageBackgroundColor = bg
+        wv.overrideUserInterfaceStyle = webTheme == "dark" ? .dark : .light
+        wv.scrollView.refreshControl?.backgroundColor = bg
+    }
+    func applyTheme(to wv: WKWebView) {
+        applyBackground(to: wv)
         wv.evaluateJavaScript("window.__yuankuSetTheme && window.__yuankuSetTheme('\(webTheme)')", completionHandler: nil)
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.parent = self
         bridge.webView = uiView
+        // Re-assert the themed background on every update
+        // (cheap, no JS): re-attachment after a tab switch
+        // must never expose a white surface.
+        applyBackground(to: uiView)
         // Appearance changed in 设置 (or iOS scheme changed while
         // following the system): re-theme the loaded page immediately,
         // no reload needed.

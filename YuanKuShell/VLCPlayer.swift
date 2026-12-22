@@ -133,6 +133,236 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var pendingRate: Float = 1
 
     private var pendingSMB: SMBMediaDescriptor?
+    // Position-discontinuity guard (build 42, log
+    // 2026-12-23 01:49:19: picture clock jumped
+    // 22.8 -> 1478.0 in <0.4s with NO seek in the log --
+    // no scrub, no step, no PiP seek, no resume applied
+    // (load was t=0), FFmpeg audio kept going at ~35s.
+    // Root cause is inside VLC/HTTP demux (reconnect /
+    // range handling), not an app seek: every app
+    // player.time assignment logs, and none fired).
+    // Defence: remember the last sane position; every
+    // authorized position change (load/resume, seek,
+    // preview seek, correction) marks an expected target
+    // with a grace window; any other >5s jump from the
+    // naturally-advanced expected position is seeked
+    // straight back (picture only -- FFmpeg audio and
+    // PCM pacing never jumped, so they are not touched)
+    // and logged with the state needed to identify the
+    // cause. Bounded: max 5 corrections/minute, then
+    // the new position is accepted instead of looping.
+    private var lastGoodPosition: Double?
+    private var lastGoodAt = Date.distantPast
+    private var expectedSeekTarget: Double?
+    private var expectedSeekMarkedAt = Date.distantPast
+    private var expectedSeekUntil = Date.distantPast
+    private var expectedSeekIsCorrection = false
+    /// First raw clock seen inside the current expected
+    /// window, and whether it has moved >1.5s from there.
+    /// Grace expiry may only accept the real clock once it
+    /// has actually advanced away from where it sat when
+    /// the window opened; a frozen clock is a load/seek
+    /// still travelling, not a missed one (build 42 audit).
+    private var expectedSeekFirstRaw: Double?
+    private var expectedSeekClockMoved = false
+    private var expectedSeekExtensionLogged = false
+    private var jumpCorrections: [Date] = []
+    private var lastJumpCorrectionAt = Date.distantPast
+    /// Mark an authorized position change. Resume/start
+    /// positions are applied exactly once, inside this
+    /// load window (media :start-time); after the grace
+    /// expires the real clock is accepted as-is -- but
+    /// only once it has actually advanced (see the
+    /// extension in checkPositionDiscontinuity), so a
+    /// resume VLC missed can never land as a late seek
+    /// seconds into playback, and a slow SMB open can
+    /// never be mistaken for a missed resume (build 42).
+    private func markExpectedSeek(to target: Double,
+                                  grace: TimeInterval,
+                                  correction: Bool = false) {
+        expectedSeekTarget = target
+        expectedSeekIsCorrection = correction
+        expectedSeekFirstRaw = nil
+        expectedSeekClockMoved = false
+        expectedSeekExtensionLogged = false
+        expectedSeekMarkedAt = Date()
+        expectedSeekUntil = Date().addingTimeInterval(grace)
+        lastGoodPosition = target
+        lastGoodAt = Date()
+    }
+    /// Returns the position tick should trust: the raw
+    /// clock, or the restored position when an
+    /// unauthorized jump was just corrected.
+    private func checkPositionDiscontinuity(rawNow: Double,
+                                            now: Date) -> Double {
+        guard !fallbackStopped,
+              rawNow.isFinite, rawNow >= 0 else { return rawNow }
+        // 切集/重载加载中 (build 42 audit): the clock still
+        // belongs to the previous media (or nothing yet);
+        // pass it through untouched -- never correct it
+        // against the old anchor, never move the anchor.
+        // sync()/load() (re)mark the expected target for
+        // the new media around this window.
+        if loadingURL != nil { return rawNow }
+        guard currentURL != nil else { return rawNow }
+        // 片尾归零/停止/出错 (build 42 audit): at end of
+        // media VLC stops and its clock resets to 0;
+        // correcting that "jump" seeks back to the end,
+        // which ends and resets again -- a loop. Skip the
+        // guard in stopped/stopping/error without moving
+        // the sane anchor (the stall watchdog reloads
+        // from it after an error). A genuine end reset
+        // (raw 0, anchor near the media length, no
+        // expected target pending) re-anchors at 0 so a
+        // replay from the start is not corrected back to
+        // the end either. The expected-target check
+        // protects a slow opening whose resume point is
+        // near the end (raw still 0, not yet landed).
+        let mediaLength = Double(player.media?.length.intValue ?? 0) / 1000
+        let anchorNearEnd = mediaLength > 0
+            && (lastGoodPosition ?? -1) >= mediaLength - 10
+        let endReset = rawNow == 0 && anchorNearEnd
+            && expectedSeekTarget == nil
+        if player.state == .stopped || player.state == .stopping
+            || player.state == .error {
+            // Stopped time must not eat the expected
+            // window's 60s cap (paused load played minutes
+            // later): slide the mark so the cap runs from
+            // when the clock can actually move.
+            if expectedSeekTarget != nil {
+                expectedSeekMarkedAt = max(expectedSeekMarkedAt,
+                                           now.addingTimeInterval(-10))
+            }
+            if endReset {
+                lastGoodPosition = rawNow
+                lastGoodAt = now
+            }
+            return rawNow
+        }
+        if endReset {
+            lastGoodPosition = rawNow
+            lastGoodAt = now
+            return rawNow
+        }
+        if let target = expectedSeekTarget {
+            if let firstRaw = expectedSeekFirstRaw {
+                if abs(rawNow - firstRaw) > 1.5 {
+                    expectedSeekClockMoved = true
+                }
+            } else {
+                expectedSeekFirstRaw = rawNow
+            }
+            let sinceMark = now.timeIntervalSince(expectedSeekMarkedAt)
+            let landedCeiling = target
+                + max(6, sinceMark * Double(max(pendingRate, 0)) + 3)
+            if rawNow >= target - 6, rawNow <= landedCeiling {
+                // Landed (or advancing from the target).
+                if rawNow >= target - 1 {
+                    expectedSeekTarget = nil
+                    expectedSeekIsCorrection = false
+                }
+                lastGoodPosition = rawNow
+                lastGoodAt = now
+                return rawNow
+            }
+            if now < expectedSeekUntil {
+                // Still travelling/buffering toward the
+                // target: do not update the sane anchor,
+                // do not correct. A correction reports the
+                // restore position so the UI clock does
+                // not sit at the jumped position meanwhile.
+                return expectedSeekIsCorrection ? target : rawNow
+            }
+            // Grace expired without landing. Accept the
+            // real clock ONLY if it has actually advanced
+            // far from the target (missed resume/seek must
+            // not be applied late; stall watchdog owns
+            // retries). If it has not -- still opening
+            // (SMB open can take >12s with raw pinned at
+            // 0), clock not started (raw ~0, target >6),
+            // clock frozen where the window opened (seek
+            // still travelling/buffering), or a seek made
+            // while paused landing slowly -- accepting
+            // would anchor at the pre-landing position,
+            // and the eventual landing at the target
+            // would then be "corrected" straight back
+            // there (build 42 audit). Extend the grace
+            // instead, capped at 60s from the mark; a
+            // paused seek is exempt from the cap while it
+            // stays paused (the clock cannot advance, so
+            // expiry could only ever accept the wrong
+            // anchor, and the mark slides so paused time
+            // does not count -- once playing resumes, the
+            // cap applies from there and a missed seek is
+            // accepted as soon as the clock advances).
+            let pausedSeek = player.state == .paused && !userPlaying
+            let notYetLanded = player.state == .opening
+                || (rawNow <= 1 && target > 6)
+                || !expectedSeekClockMoved
+            if pausedSeek || (notYetLanded && sinceMark < 60) {
+                if pausedSeek {
+                    expectedSeekMarkedAt = max(expectedSeekMarkedAt,
+                                               now.addingTimeInterval(-10))
+                }
+                expectedSeekUntil = pausedSeek
+                    ? now.addingTimeInterval(10)
+                    : min(now.addingTimeInterval(10),
+                          expectedSeekMarkedAt.addingTimeInterval(60))
+                if !expectedSeekExtensionLogged {
+                    expectedSeekExtensionLogged = true
+                    AppLog.write("player", "vlc expected seek grace extended target=\(String(format: "%.1f", target)) actual=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state)) pausedSeek=\(pausedSeek) clockMoved=\(expectedSeekClockMoved) sinceMarkSec=\(String(format: "%.1f", sinceMark))")
+                }
+                return expectedSeekIsCorrection ? target : rawNow
+            }
+            AppLog.write("player", "vlc expected seek window expired target=\(String(format: "%.1f", target)) actual=\(String(format: "%.1f", rawNow)); accepting actual position")
+            expectedSeekTarget = nil
+            expectedSeekIsCorrection = false
+            lastGoodPosition = rawNow
+            lastGoodAt = now
+            return rawNow
+        }
+        guard let last = lastGoodPosition else {
+            lastGoodPosition = rawNow
+            lastGoodAt = now
+            return rawNow
+        }
+        let elapsed = now.timeIntervalSince(lastGoodAt)
+        let playing = userPlaying
+            && (player.state == .playing || player.isPlaying)
+        let expected = last + (playing
+            ? Double(max(pendingRate, 0)) * elapsed : 0)
+        let delta = rawNow - expected
+        if abs(delta) <= 5 || alignmentSuspended {
+            // Natural advance / buffering / scrubbing
+            // (preview seeks mark expected targets, this
+            // is only a belt-and-braces accept).
+            lastGoodPosition = rawNow
+            lastGoodAt = now
+            return rawNow
+        }
+        // Unauthorized jump.
+        jumpCorrections = jumpCorrections.filter {
+            now.timeIntervalSince($0) < 60
+        }
+        if jumpCorrections.count >= 5 {
+            AppLog.write("player", "vlc position jump NOT corrected (5 corrections in 60s, accepting) expected=\(String(format: "%.1f", expected)) actual=\(String(format: "%.1f", rawNow)) delta=\(String(format: "%.1f", delta))")
+            lastGoodPosition = rawNow
+            lastGoodAt = now
+            return rawNow
+        }
+        if now.timeIntervalSince(lastJumpCorrectionAt) < 2 {
+            // Seek-back already in flight; report the
+            // expected position to the UI meanwhile.
+            return expected
+        }
+        let restore = max(expected, 0.5)
+        AppLog.write("player", "vlc position jump detected expected=\(String(format: "%.1f", expected)) actual=\(String(format: "%.1f", rawNow)) delta=\(String(format: "%.1f", delta)) state=\(Self.stateName(player.state)) rate=\(pendingRate) userPlaying=\(userPlaying) pip=\(isPiPActive) sinceLoadSec=\(String(format: "%.1f", now.timeIntervalSince(loadedAt))) sinceSeekSec=\(String(format: "%.1f", now.timeIntervalSince(lastSeekAt))) seekTarget=\(seekTarget.map { String(format: "%.1f", $0) } ?? "none"); seeking back to \(String(format: "%.1f", restore)) (picture only, ffmpeg/pacing untouched)")
+        lastJumpCorrectionAt = now
+        jumpCorrections.append(now)
+        player.time = VLCTime(int: Int32(restore * 1000))
+        markExpectedSeek(to: restore, grace: 10, correction: true)
+        return restore
+    }
     /// AVPlayer fallback owns picture+sound: VLC must stay
     /// muted+stopped and no watchdog/PiP/load completion may
     /// restart it (double audio, user 2026-12-22). Cleared by
@@ -179,6 +409,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             subtitleAudioBox.resetPacing(baseTime: max(time, 0))
             subtitleAudioBox.buffering = true
             seekTarget = nil; seekStage = 0
+            // Resume/start position: authorized once, in
+            // this load window only (build 42).
+            jumpCorrections = []
+            markExpectedSeek(to: max(time, 0), grace: 12)
             lastClockValue = -1; lastClockAdvanceAt = Date()
             if isHoldingAV { avSetPlaying?(true, rate) }
             isHoldingAV = false
@@ -188,9 +422,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             holdDisabledUntil = .distantPast
             lastVlcTime = 0
             lastVlcAdvanceAt = .distantPast
-            load(url: url)
+            load(url: url, startTime: max(time, 0))
             return
         }
+        // Same video: sync never seeks (build 42) -- a
+        // resume position can only enter through the
+        // new-video load above, never late into playback.
         if player.rate != rate { player.rate = rate }
         if playing && !player.isPlaying
             && (player.state == .paused || player.state == .stopped
@@ -243,6 +480,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         subtitleAudioBox.resetPacing(baseTime: max(seconds, 0), seekBoost: true)
         subtitleAudioBox.buffering = true
         seekTarget = max(seconds, 0)
+        markExpectedSeek(to: seconds, grace: 10)
         seekArmedAt = Date()
         seekStage = 0
         lastClockValue = -1
@@ -269,6 +507,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard !fallbackStopped else { return }
         let seconds = max(seconds, 0.5)
         pendingTime = seconds
+        markExpectedSeek(to: seconds, grace: 10)
         lastSeekAt = Date()
         player.time = VLCTime(int: Int32(seconds * 1000))
     }
@@ -310,8 +549,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
                 if !started {
                     self.pipDrawable.attachPendingVideoView()
-                    // Slot released: generation keep-alive PiP
-                    // (build 40) takes over if a task is active.
+                    // Slot released. Build 42: foreground
+                    // reconcile does not pop the task PiP
+                    // (it opens on backgrounding); this
+                    // only refreshes/closes as appropriate.
                     PregenManager.shared.reconcileAutoPiP(reason: "vlc-pip-stopped")
                 }
                 AppLog.write("player", "vlc pip \(started ? "will start" : "did stop")")
@@ -322,6 +563,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip controller ready")
     }
 
+    /// Manual only (build 42 re-confirmed): this toggle
+    /// is the sole startPictureInPicture call site for
+    /// the VLC video PiP -- nothing starts it on
+    /// backgrounding, and the VLCPictureInPictureWindow
+    /// Controlling protocol exposes no auto-from-inline
+    /// switch to set (AVPlayer PiP sets
+    /// canStartPictureInPictureAutomaticallyFromInline
+    /// = false in PiPManager.attach).
     @MainActor func togglePiP() {
         guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
             AppLog.write("player", "vlc pip toggle ignored: video PiP disabled in settings")
@@ -419,7 +668,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             pipController?.invalidatePlaybackState()
         }
         guard let url = currentURL ?? loadingURL else { return }
-        let vlcNow = Double(player.time.intValue) / 1000
+        // Discontinuity guard first (build 42): an
+        // unauthorized jump is seeked back before the UI
+        // clock / stall watchdog ever see the jumped
+        // position as truth.
+        let vlcNow = checkPositionDiscontinuity(
+            rawNow: Double(player.time.intValue) / 1000, now: Date())
         let vlcDuration = Double(player.media?.length.intValue ?? 0) / 1000
         onClock?(vlcNow, vlcDuration,
                  player.state == .playing || player.isPlaying)
@@ -444,6 +698,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     AppLog.write("player", "vlc seek stall nudge play target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", elapsed))")
                 } else if elapsed > 8, seekStage == 1 {
                     seekStage = 2
+                    markExpectedSeek(to: target, grace: 10)
                     player.time = VLCTime(int: Int32(target * 1000))
                     player.play()
                     lastSeekAt = now
@@ -484,7 +739,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 AppLog.write("player", "vlc-only watchdog reload \(retries) state=\(Self.stateName(player.state)) length=\(Int(vlcDuration))")
                 loadingURL = url
                 currentURL = nil
-                load(url: url)
+                // Reload at the last sane/seek position,
+                // never a stale pendingTime (build 42).
+                load(url: url, startTime: max(
+                    seekTarget ?? lastGoodPosition ?? pendingTime, 0))
             } else if currentURL == url && deadState && vlcDuration <= 0
                         && clockFrozen && sinceLoad > 30 && retries >= 2
                         && !failedNotified {
@@ -497,7 +755,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard userPlaying, !alignmentSuspended else { return }
         let av = avTimeProvider?() ?? pendingTime
         guard av.isFinite else { return }
-        let vlcTime = Double(player.time.intValue) / 1000
+        let vlcTime = vlcNow
         let now = Date()
         if vlcTime > lastVlcTime + 0.05 { lastVlcAdvanceAt = now }
         lastVlcTime = vlcTime
@@ -560,7 +818,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 AppLog.write("player", "vlc watchdog reload \(retries) state=\(player.state.rawValue) vlc=\(String(format: "%.1f", vlcTime)) av=\(String(format: "%.1f", av))")
                 loadingURL = url
                 currentURL = nil
-                load(url: url)
+                load(url: url, startTime: max(
+                    seekTarget ?? lastGoodPosition ?? av, 0))
                 return
             }
             // VLC never came up even after reloads: release the
@@ -600,6 +859,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // to the held AV clock instead of waiting seconds
                 // for it to catch up with subtitles frozen.
                 lastSeekAt = now
+                markExpectedSeek(to: max(av, 0), grace: 10)
                 player.time = VLCTime(int: Int32(max(av, 0) * 1000))
                 AppLog.write("player", "vlc seek to av (held) vlc=\(String(format: "%.1f", vlcTime)) av=\(String(format: "%.1f", av))")
             } else if diff < 0.4 {
@@ -615,6 +875,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // VLC ahead must not seek here (v6.1 loop).
             if now.timeIntervalSince(lastSeekAt) > 2 {
                 lastSeekAt = now
+                markExpectedSeek(to: max(av, 0), grace: 10)
                 player.time = VLCTime(int: Int32(max(av, 0) * 1000))
                 AppLog.write("player", "vlc seek to av vlc=\(String(format: "%.1f", vlcTime)) av=\(String(format: "%.1f", av))")
             }
@@ -633,6 +894,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // seeking VLC to a frozen AV clock looped forever
             // in v6.1, so avAdvancing is required here.
             lastSeekAt = now
+            markExpectedSeek(to: max(av, 0), grace: 10)
             player.time = VLCTime(int: Int32(max(av, 0) * 1000))
             AppLog.write("player", "vlc drift correct vlc=\(String(format: "%.1f", vlcTime)) av=\(String(format: "%.1f", av))")
         }
@@ -644,7 +906,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// required, 2s cap); every later play starts instantly and
     /// refreshes the cache in the background.
     private static var cookieCache: [String: [HTTPCookie]] = [:]
-    private func load(url: URL) {
+    /// startTime is captured by the caller at sync/reload
+    /// time (build 42): the async cookie fetch must not
+    /// pick up a pendingTime some later sync overwrote,
+    /// which would apply a resume position late.
+    private func load(url: URL, startTime: Double) {
         Task { @MainActor in
             let isHTTP = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
             var cookies: [HTTPCookie] = []
@@ -706,7 +972,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 return media
             }
             guard let media = makeMedia(soutFIFO: nil,
-                                        startTime: self.pendingTime) else {
+                                        startTime: startTime) else {
                 AppLog.write("player", "vlc media nil \(url.lastPathComponent)")
                 return
             }
@@ -731,8 +997,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.lastSeekAt = Date()
             self.lastVlcTime = 0
             self.lastVlcAdvanceAt = Date()
+            // Re-arm the load window from actual play
+            // start (cookie fetch may have eaten part of
+            // the sync-time grace); still one application,
+            // via :start-time in the media options.
+            self.markExpectedSeek(to: startTime, grace: 12)
             if self.pendingPlaying { self.player.play() }
-            AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", self.pendingTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil) cacheMs=\(cacheMs)")
+            AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", startTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil) cacheMs=\(cacheMs)")
 
             self.ffmpegAudio.stop()
             self.ffmpegActive = false
@@ -753,7 +1024,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.ffmpegAudio.onPCM = { data, pts in
                 box.emitPCM16(data, pts: pts)
             }
-            let startAt = self.pendingTime
+            let startAt = startTime
             var startFFmpeg: ((Int) -> Void)!
             startFFmpeg = { [weak self] attempt in
                 guard let self else { return }
@@ -797,6 +1068,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                             return
                         }
                         self.startAudioTail(path: fifo)
+                        // Authorized reload at the current
+                        // position (build 42 guard).
+                        self.markExpectedSeek(
+                            to: max(Double(self.player.time.intValue) / 1000, startAt),
+                            grace: 12)
                         self.player.media = soutMedia
                         self.player.rate = self.pendingRate
                         self.player.audio?.isMuted = false
@@ -901,6 +1177,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         subtitleAudioBox.clearPending()
         subtitleAudioBox.resetPacing(baseTime: nil)
         seekTarget = nil; seekStage = 0
+        lastGoodPosition = nil
+        expectedSeekTarget = nil
+        expectedSeekIsCorrection = false
+        jumpCorrections = []
         stopPiP()
         pipController = nil
         timer?.invalidate()

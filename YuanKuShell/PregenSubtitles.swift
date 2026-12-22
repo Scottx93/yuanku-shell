@@ -382,12 +382,16 @@ enum PregenTranscriber {
         try? FileManager.default.removeItem(at: file.appendingPathExtension("url"))
     }
     /// Reader interruption (suspension: -11847 Operation
-    /// Interrupted, -11838 Operation Stopped) retries the
-    /// SAME local file up to 3 times with backoff instead of
-    /// failing the job. Suspension pauses the sleep itself,
-    /// so the retry effectively runs on resume; with PiP
-    /// keep-alive up it also retries in the background.
-    /// Re-emitted cues are deduped by the consumer.
+    /// Interrupted, -11838 Operation Stopped) and reader
+    /// timeout (-1001 NSURLErrorTimedOut, build 42) retry
+    /// the SAME local file up to 3 times with backoff
+    /// instead of failing the job -- the download cache is
+    /// reused, never re-downloaded. Suspension pauses the
+    /// sleep itself, so the retry effectively runs on
+    /// resume; with PiP keep-alive up it also retries in
+    /// the background. Re-emitted cues are deduped by the
+    /// consumer. Only after the retries are exhausted does
+    /// the error surface and the task get retained.
     private static func transcribeLocalWithRetry(
         file: URL, attempt: Int, lang: String, model: WhisperModel,
         isCancelled: @escaping () -> Bool,
@@ -409,6 +413,7 @@ enum PregenTranscriber {
                 lastError = error
                 let interrupted = ns.code == -11847 || ns.code == -11838
                     || ns.code == NSURLErrorCancelled
+                    || ns.code == NSURLErrorTimedOut
                 guard interrupted, retry < 3 else { throw error }
                 let delay = [2.0, 5.0, 10.0][retry]
                 AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry same local file (\(retry + 1)/3) delaySec=\(delay)")
@@ -471,8 +476,12 @@ enum PregenTranscriber {
                                               isCancelled: isCancelled,
                                               progress: { progress(0.25 * $0) })
                     phase("Whisper 识别中")
-                    return try await transcribeOnce(
-                        asset: AVURLAsset(url: temp), attempt: 0,
+                    // Build 42: same reader retry as the other
+                    // local-file paths (-11847/-11838/-1001
+                    // timeout, backoff, same extracted WAV --
+                    // no re-extract, no re-download).
+                    return try await transcribeLocalWithRetry(
+                        file: temp, attempt: 0,
                         lang: lang, model: model, isCancelled: isCancelled,
                         progress: { progress(0.25 + 0.60 * ($0 / 0.85)) },
                         onCues: onCues, waitIfPaused: waitIfPaused)
@@ -571,11 +580,17 @@ enum PregenTranscriber {
                 let ns = error as NSError
                 AppLog.write("pregen", "attempt=\(attempt) failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
                 lastError = error
+                // Build 42: -1001 timeout retries like
+                // -11847 interruption (total 3 attempts,
+                // backoff below); only then does the task
+                // get retained for the user.
                 let retryable = ns.code == AVError.Code.operationCancelled.rawValue
                     || ns.code == -11847 || ns.code == -11838
-                    || ns.code == NSURLErrorCancelled || error is CancellationError
+                    || ns.code == NSURLErrorCancelled
+                    || ns.code == NSURLErrorTimedOut
+                    || error is CancellationError
                 guard retryable, attempt < 3 else { throw error }
-                AppLog.write("pregen", "reader interrupted code=\(ns.code); auto-retry fresh asset (\(attempt)/2)")
+                AppLog.write("pregen", "reader interrupted/timeout code=\(ns.code); auto-retry fresh asset (\(attempt)/2)")
                 try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
             }
         }

@@ -172,19 +172,14 @@ struct AISubtitleSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var enabledLanguagesRaw: String = "en,ja,ko,zh"
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
-     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("whisperModel") private var whisperModelRaw: String = "base"
     @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
-    @AppStorage("pregenPiPEnabled") private var pregenPiPEnabled: Bool = true
-    @State private var pregenCacheText = PregenSubtitleCache.usageText
     @ObservedObject private var whisperModel = WhisperModelManager.shared
     @State private var states: [String: AIModelState] = [:]
     @State private var downloading: Set<String> = []
     @State private var alertMessage: String?
-    @State private var confirmClearCache = false
     @State private var modelPendingDeletion: WhisperModel?
     #if canImport(Translation)
     @State private var prepareConfig: TranslationSession.Configuration?
@@ -226,7 +221,7 @@ struct AISubtitleSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("AI 字幕", systemImage: "sparkles")
                             .font(.title2.weight(.semibold))
-                        Text("端侧语音识别与翻译模型由系统管理，只在本机运行。")
+                        Text("模型只在本机运行。")
                             .higFootnote()
                     }
 
@@ -247,62 +242,11 @@ struct AISubtitleSettingsView: View {
                             .frame(minHeight: 44)
                             .accessibilityLabel("将字幕翻译为")
                         }
-                        Divider().padding(.vertical, 6)
-                        Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                            .font(.body)
-                            .frame(minHeight: 44)
-                        Text("打开视频先预热字幕管线并立即播放，字幕随后跟上，不会默认暂停等待。")
-                            .higFootnote()
-                        Divider().padding(.vertical, 6)
-                        Toggle("显示源语言字幕", isOn: $showOriginalSubtitle)
-                            .font(.body)
-                            .frame(minHeight: 44)
-                        Text("关闭后只显示翻译后的中文字幕。")
-                            .higFootnote()
-                        Divider().padding(.vertical, 6)
-                        NavigationLink {
-                            PregenSubtitleManageView(bridge: bridge, isPushed: true)
-                        } label: {
-                            HStack {
-                                Text("字幕管理")
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                            }
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .accessibilityHint("管理本机已生成的字幕")
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("点开管理本机已生成的字幕（模型等级、删除）。")
-                            Text("预生成只在播放器点「生成字幕」时进行，不会自动生成。")
-                        }
-                        .higFootnote()
-                        Divider().padding(.vertical, 6)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("实时字幕：苹果端侧流式识别，边播边出字幕；模型由系统管理。")
-                            Text("Whisper 只用于预生成字幕；已有本机预生成字幕时优先显示它。")
-                        }
-                        .higFootnote()
                     }
 
                     GroupBox {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
-                                Text("Whisper 所选模型只用于预生成字幕。")
-                                    .higFootnote()
-                                Toggle("任务小窗", isOn: $pregenPiPEnabled)
-                                    .font(.body)
-                                    .frame(minHeight: 44)
-                                    .onChange(of: pregenPiPEnabled) { _, on in
-                                        PregenManager.shared.autoPiPToggleChanged(enabled: on)
-                                    }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("默认开启：只要有活动生成任务就自动浮出任务小窗保活，任务结束/取消后自动关闭。")
-                                    Text("如果关闭此开关，切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断（仍可手动点小窗图标开启保活）。")
-                                    Text("视频小窗始终只能手动开启，且优先于任务小窗。")
-                                }
-                                .higFootnote()
                                 Text("预生成引擎").font(.body)
                                 Picker("预生成引擎", selection: $pregenEngine) {
                                     Text("Whisper.cpp").tag("whispercpp")
@@ -312,8 +256,8 @@ struct AISubtitleSettingsView: View {
                                 .frame(minHeight: 44)
                                 .accessibilityLabel("预生成引擎")
                                 Text(pregenEngine == "whisperkit"
-                                     ? "WhisperKit（CoreML 神经引擎，v1.2.0）：首次生成自动下载对应模型，整段消失问题已修复；与 Whisper.cpp 二选一，不冲突。"
-                                     : "Whisper.cpp：使用下面已下载的 ggml 模型 + CoreML 加速包。")
+                                     ? "WhisperKit：神经引擎，首次生成自动下载模型。"
+                                     : "Whisper.cpp：使用下方 ggml 模型。")
                                     .higFootnote()
                                 ForEach(WhisperModel.allCases) { model in
                                     HStack(spacing: 10) {
@@ -432,35 +376,15 @@ struct AISubtitleSettingsView: View {
                                     .font(.footnote)
                                     .lineSpacing(3)
                                 }
-                                Divider()
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("本机字幕缓存").font(.body)
-                                        Text(pregenCacheText).higFootnote()
-                                    }
-                                    Spacer()
-                                    Button(role: .destructive) {
-                                        confirmClearCache = true
-                                    } label: {
-                                        Text("清空缓存")
-                                            .font(.footnote)
-                                            .higTouchTarget()
-                                    }
-                                    .accessibilityHint("删除全部本机预生成字幕")
-                                }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("模型与 CoreML 加速包从 whisper.cpp 官方 HuggingFace 下载，只存本机；识别在本机运行，不上传音频。")
-                                    Text("CoreML 把编码器放到神经引擎，明显提速；加速包缺失或失败时自动用 CPU。")
-                                    Text("whisper.cpp / Whisper 模型 / SwiftWhisper 均为 MIT 许可。")
-                                }
-                                .higFootnote()
+                                Text("模型从 HuggingFace 下载，只存本机；MIT 许可。")
+                                    .higFootnote()
                             }
                         }
-                        .onAppear { whisperModel.refresh(); pregenCacheText = PregenSubtitleCache.usageText }
+                        .onAppear { whisperModel.refresh() }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("端侧识别与翻译模型").font(.headline)
-                        Text("状态来自系统 AssetInventory 与翻译语言可用性；点卡片启用或停用该语言。")
+                        Text("点卡片启用或停用该语言。")
                             .higFootnote()
                     }
                     // One column at accessibility Dynamic Type
@@ -473,11 +397,8 @@ struct AISubtitleSettingsView: View {
                             modelCard(lang)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("下载会预留该语言并安装系统模型；已启用语言会自动保持预留。")
-                        Text("系统模型无法在 App 内删除，长期不用时系统自行清理。")
-                    }
-                    .higFootnote()
+                    Text("系统模型无法在 App 内删除，由系统自行清理。")
+                        .higFootnote()
                 }
                 .padding(20)
             }
@@ -504,17 +425,6 @@ struct AISubtitleSettingsView: View {
                 Text(alertMessage ?? "")
             }
             .confirmationDialog(
-                "清空本机字幕缓存？",
-                isPresented: $confirmClearCache, titleVisibility: .visible) {
-                Button("清空缓存", role: .destructive) {
-                    PregenSubtitleCache.clearAll()
-                    pregenCacheText = PregenSubtitleCache.usageText
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("当前缓存：\(pregenCacheText)。将删除全部本机预生成字幕，之后需在播放器里重新生成；不影响视频本身、服务端和已下载的模型。")
-            }
-            .confirmationDialog(
                 "删除 Whisper 模型？",
                 isPresented: Binding(
                     get: { modelPendingDeletion != nil },
@@ -530,10 +440,7 @@ struct AISubtitleSettingsView: View {
                 Text("将删除 \(model.displayName) 模型"
                      + (whisperModel.coremlModels.contains(model)
                         ? "及 CoreML 加速包" : "")
-                     + "。再次使用需重新下载模型（\(model.approxSize)）"
-                     + (whisperModel.coremlModels.contains(model)
-                        ? "和加速包（\(model.coremlZipSize)）" : "")
-                     + "；已生成的本机字幕不受影响。")
+                     + "，再次使用需重新下载；已生成字幕不受影响。")
             }
             #if canImport(Translation)
             .translationTask(prepareConfig) { session in
@@ -783,6 +690,11 @@ struct PregenSubtitleManageView: View {
     /// and 关闭 button.
     var isPushed: Bool = false
     @State private var localTracks: [PregenSubtitleCache.Entry] = []
+    @State private var cacheUsageText = ""
+    private func refreshLocal() {
+        localTracks = PregenSubtitleCache.listLocal()
+        cacheUsageText = PregenSubtitleCache.usageText
+    }
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var shareURLs: [URL] = []
@@ -838,19 +750,15 @@ struct PregenSubtitleManageView: View {
     private var content: some View {
         List {
             Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("字幕不会自动生成：只有在播放器里点「生成字幕」才会暂停播放、用 Whisper 转写完整音频并逐句翻译、显示生成进度。")
-                    Text("正常播放始终使用苹果流式实时字幕。")
-                    Text("生成的字幕只保存在本机，不上传服务端。")
-                }
-                .higFootnote()
+                Text("字幕只在播放器点「生成字幕」时生成，保存在本机。")
+                    .higFootnote()
             }
-            Section("本机字幕（\(localTracks.count)）") {
+            Section {
                 if localTracks.isEmpty {
                     ContentUnavailableView {
                         Label("暂无本机字幕", systemImage: "captions.bubble")
                     } description: {
-                        Text("在播放器中点「生成字幕」后，生成的字幕会保存在本机并显示在这里。")
+                        Text("生成的字幕会保存在本机并显示在这里。")
                     } actions: {
                         Button {
                             dismiss()
@@ -886,7 +794,7 @@ struct PregenSubtitleManageView: View {
                         if !selecting {
                             Button("删除", role: .destructive) {
                                 PregenSubtitleCache.delete(key: entry.key)
-                                localTracks = PregenSubtitleCache.listLocal()
+                                refreshLocal()
                             }
                         }
                     }
@@ -900,6 +808,12 @@ struct PregenSubtitleManageView: View {
                                    alignment: .leading)
                             .contentShape(Rectangle())
                     }
+                }
+            } header: {
+                Text("本机字幕（\(localTracks.count)）")
+            } footer: {
+                if !localTracks.isEmpty {
+                    Text("占用 \(cacheUsageText)")
                 }
             }
         }
@@ -970,25 +884,25 @@ struct PregenSubtitleManageView: View {
                 for key in selected {
                     PregenSubtitleCache.delete(key: key)
                 }
-                localTracks = PregenSubtitleCache.listLocal()
+                refreshLocal()
                 exitSelecting()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
+            Text("只删除本机字幕文件，不影响视频和服务端。")
         }
         .confirmationDialog(
             "清空全部 \(localTracks.count) 部本机字幕？",
             isPresented: $confirmClearAll, titleVisibility: .visible) {
             Button("清空", role: .destructive) {
                 PregenSubtitleCache.clearAll()
-                localTracks = []
+                refreshLocal()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("只删除本机保存的字幕文件，不影响视频本身和服务端。")
+            Text("只删除本机字幕文件，不影响视频和服务端。")
         }
-        .task { localTracks = PregenSubtitleCache.listLocal() }
+        .task { refreshLocal() }
     }
 
     @ViewBuilder

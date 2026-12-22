@@ -1746,6 +1746,41 @@ final class TapBox {
     /// Hard bound on held audio; beyond it the oldest is dropped
     /// (picture stalled far longer than any cache).
     private let pacingCapSec = 15.0
+    /// Clock-discontinuity clamp (build 42, log 2026-12-23
+    /// 01:49: VLC picture clock jumped 22.8 -> 1478 with no
+    /// seek; pacing instantly released the whole held queue
+    /// and FFmpeg PCM raced minutes ahead into the
+    /// recognizer). The release clock may not move more
+    /// than natural playback advance + 5s from the last
+    /// sane reading; beyond that it is clamped to the
+    /// expected position so the queue stays held while
+    /// VLCEngine's discontinuity guard seeks the picture
+    /// back. Authorized position changes re-anchor via
+    /// resetPacing (load/seek), so user seeks are never
+    /// clamped. If the clock stays displaced >10s (guard
+    /// could not restore), the new position is accepted
+    /// rather than starving subtitles forever. 10s
+    /// matches VLCEngine's correction grace (build 42
+    /// audit): at the old 3s, a correction landing
+    /// slowly let pacing accept the jumped clock and
+    /// release misaligned audio first. While clamped
+    /// the release clock still advances at 1x from the
+    /// anchor, so subtitles keep flowing on the sane
+    /// timeline; only a displacement sustained past
+    /// the full window is accepted. All fields
+    /// are touched only under pacingLock.
+    private var clockAnchor: Double?
+    private var clockAnchorAt = Date.distantPast
+    private var clockDisplacedSince: Date?
+    /// Anchor came from resetPacing (load/seek) and the
+    /// picture clock has not landed near it yet: readings
+    /// far from the anchor are the clock travelling, not
+    /// a discontinuity -- use them raw (seek boost covers
+    /// release) and never clamp UP to a resume position
+    /// the picture has not reached. Clears on the first
+    /// sane reading, or after 15s (resume/seek missed:
+    /// follow the real clock).
+    private var clockAnchorPending = false
 
     /// Re-anchor the content timeline (new video / seek target)
     /// and drop everything queued from the old position.
@@ -1755,6 +1790,13 @@ final class TapBox {
         pacingNextContent = baseTime
         pacingBase = baseTime
         pacingBaseAt = Date()
+        // Authorized re-anchor (load/seek): the clamp
+        // anchor moves with it, so a user seek is never
+        // treated as a discontinuity.
+        clockAnchor = baseTime
+        clockAnchorAt = Date()
+        clockDisplacedSince = nil
+        clockAnchorPending = baseTime != nil
         // Boost (8s lead) only after a seek; initial load uses
         // the normal 2s lead or subtitles race ahead of a
         // still-buffering picture (build 18).
@@ -1891,6 +1933,56 @@ final class TapBox {
     private func collectReleasableLocked()
         -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
         var clock = clockProvider?() ?? .infinity
+        // Discontinuity clamp (build 42): see clockAnchor.
+        // Rate is at most 2x, so natural advance between
+        // readings is bounded; +5s absorbs clock jitter
+        // and buffering catch-up. A displaced clock is
+        // clamped to the expected 1x position (releases a
+        // little conservatively at 2x for at most 10s,
+        // matching the guard's correction grace).
+        if clock.isFinite {
+            let now = Date()
+            if let anchor = clockAnchor {
+                let elapsed = now.timeIntervalSince(clockAnchorAt)
+                let maxAdvance = elapsed * 2.5 + 5
+                if clockAnchorPending {
+                    if clock >= anchor - 5,
+                       clock <= anchor + maxAdvance {
+                        clockAnchorPending = false
+                        clockAnchor = clock
+                        clockAnchorAt = now
+                    } else if elapsed > 15 {
+                        AppLog.write("subtitle", "pcm pacing clock anchor pending expired anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock)); following real clock")
+                        clockAnchorPending = false
+                        clockAnchor = clock
+                        clockAnchorAt = now
+                    }
+                    // Travelling: raw clock stands (boost
+                    // estimate below may raise it on seek).
+                } else if clock > anchor + maxAdvance || clock < anchor - 5 {
+                    if clockDisplacedSince == nil {
+                        clockDisplacedSince = now
+                        AppLog.write("subtitle", "pcm pacing clock discontinuity anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock)); clamping release clock")
+                    }
+                    if let since = clockDisplacedSince,
+                       now.timeIntervalSince(since) > 10 {
+                        AppLog.write("subtitle", "pcm pacing clock discontinuity accepted after 10s anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock))")
+                        clockAnchor = clock
+                        clockAnchorAt = now
+                        clockDisplacedSince = nil
+                    } else {
+                        clock = anchor + elapsed
+                    }
+                } else {
+                    clockAnchor = clock
+                    clockAnchorAt = now
+                    clockDisplacedSince = nil
+                }
+            } else {
+                clockAnchor = clock
+                clockAnchorAt = now
+            }
+        }
         let boosting = Date() < seekBoostUntil
         if boosting, let pacingBase {
             // Drag point is the new start baseline (build 28):
@@ -2107,10 +2199,12 @@ func convert(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCM
 }
 
 /// 小窗播放 (PiP): retains the player layer's view + controller so
-/// the floating window survives leaving the app. Auto-PiP from
-/// inline is enabled, so swiping home / switching apps floats the
-/// video; the top-bar button toggles it manually. Explicit close
-/// (✕) stops PiP first — closing means ending playback.
+/// the floating window survives leaving the app. Manual only
+/// (build 42 re-confirmed): canStartPictureInPictureAutomatically
+/// FromInline = false in attach(), so backgrounding never floats
+/// the video by itself; only the top-bar button (toggle) starts
+/// it. Explicit close (✕) stops PiP first — closing means ending
+/// playback.
 @MainActor
 final class PiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     static let shared = PiPManager()
@@ -2208,9 +2302,10 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.isActive = false; self.startRequested = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip did stop")
-            // Video PiP released the single PiP slot: if a
-            // generation task is active, its keep-alive PiP
-            // (build 40, default on) takes over now.
+            // Video PiP released the single PiP slot.
+            // Build 42: foreground reconcile does not pop
+            // the task PiP (it opens on backgrounding);
+            // this only refreshes/closes as appropriate.
             PregenManager.shared.reconcileAutoPiP(reason: "video-pip-stopped")
         }
     }
@@ -2400,6 +2495,16 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         AppLog.write("pregen", "pregen pip start percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
     }
     func update(percent: Int) { self.percent = percent; if isActive { enqueueFrame() } }
+    /// Build 42: refresh an already-floating window's
+    /// title/percent (batch cross-item) WITHOUT any start
+    /// path -- foreground reconcile must never pop a new
+    /// window, and a stuck start must not be force-retried
+    /// from a foreground refresh either.
+    func refresh(percent: Int, title: String) {
+        self.percent = percent
+        if !title.isEmpty { self.title = title }
+        if isActive { enqueueFrame() }
+    }
     private func tryStart() {
         guard pendingStart, !startRequested, let controller,
               !controller.isPictureInPictureActive else { return }
@@ -2734,16 +2839,27 @@ final class PregenManager: ObservableObject {
     /// an unexpected end (app killed mid-generation) also comes
     /// back as a retained task instead of vanishing.
     @Published private(set) var retainedFailed = false
-    /// Build 40 (user asked): by default, whenever the task
-    /// bar has an active generation the generation PiP opens
-    /// automatically as keep-alive, and closes when no task
-    /// is active. pipNotice explains on the task page when
-    /// it could not open (video PiP occupying the slot,
-    /// start failure, user closed it, auto disabled).
+    /// Build 40 (user asked), timing revised build 42:
+    /// the generation PiP is background keep-alive only.
+    /// Foreground generation never pops it (job start,
+    /// batch cross-item and foreground reconciles do not
+    /// open it); leaving the app (willResignActive /
+    /// scene inactive) with an active task opens it
+    /// automatically. Returning to the foreground does
+    /// not force it closed -- the user may close it
+    /// manually, and it then stays closed for that
+    /// foreground session and reopens on the next
+    /// backgrounding. It still auto-closes when no task
+    /// is active (finished / cancelled / failed).
+    /// pipNotice explains on the task page when it could
+    /// not open (video PiP occupying the slot, start
+    /// failure, user closed it, auto disabled).
     @Published private(set) var pipNotice = ""
     /// Job (generation id) whose auto PiP failed or was
-    /// closed by the user: do not auto-reopen for that job;
-    /// manual tap, the next job, or backgrounding retries.
+    /// closed by the user: do not auto-reopen for that
+    /// job in this foreground session; manual tap or the
+    /// next backgrounding (appWillResignActive clears it)
+    /// retries.
     private var pipSuppressedGeneration: Int?
     private var pipWindowRetry: DispatchWorkItem?
     var hasActiveTask: Bool { generating || batchActive }
@@ -2756,23 +2872,41 @@ final class PregenManager: ObservableObject {
     /// Progress, queue and the keep-alive PiP are untouched:
     /// generating stays true the whole pause.
     @Published private(set) var pausedForLive = false
+    /// Build 42 (user asked): generation paused because the
+    /// player is open -- playback wins over generation even
+    /// with realtime subtitles off, and even when the job
+    /// is generating subtitles for the very video being
+    /// played. Same boundary semantics as pausedForLive;
+    /// both flags can be true at once (realtime on inside
+    /// the player). The realtime pipeline itself is
+    /// untouched: this is only a gate signal into the same
+    /// waitWhilePausedForLive boundary wait.
+    @Published private(set) var pausedForPlayback = false
     private var liveSubtitlesActive = false
+    private var playbackActive = false
     private var appInBackground = false
     /// Resume debounce: language switch / swipe stops and
     /// restarts realtime within a second; generation must
     /// not flap resume->pause (and burn a chunk) in between.
+    /// Playback exit/reopen gets the same 1.2s debounce.
     private var liveResumeNotBefore = Date.distantPast
+    private var playbackResumeNotBefore = Date.distantPast
     private var livePauseWaiters = 0
-    /// Effective pause gate. Backgrounded with playback
+    /// Effective pause gates. Backgrounded with playback
     /// paused (no manual video PiP) realtime consumes
-    /// nothing, so generation resumes there -- that is the
-    /// batch keep-alive case. Manual video PiP playing in
-    /// the background keeps realtime alive, so stay paused.
+    /// nothing and the video is not playing, so generation
+    /// resumes there -- that is the batch keep-alive case.
+    /// Manual video PiP playing in the background keeps
+    /// both gates closed (stay paused); returning to the
+    /// foreground player re-pauses until playback exits.
+    private var videoPiPActive: Bool {
+        PiPManager.shared.isActive || VLCEngine.anyPiPActive
+    }
     private var liveGateActive: Bool {
-        liveSubtitlesActive
-            && (!appInBackground
-                || PiPManager.shared.isActive
-                || VLCEngine.anyPiPActive)
+        liveSubtitlesActive && (!appInBackground || videoPiPActive)
+    }
+    private var playbackGateActive: Bool {
+        playbackActive && (!appInBackground || videoPiPActive)
     }
     func setLiveSubtitlesActive(_ active: Bool) {
         guard liveSubtitlesActive != active else { return }
@@ -2784,32 +2918,64 @@ final class PregenManager: ObservableObject {
             AppLog.write("pregen", "realtime subtitles off: generation resumes after debounce")
         }
     }
+    /// Player opened / closed (build 42): opening the
+    /// player pauses generation at the next chunk/batch
+    /// boundary regardless of realtime subtitles; exiting
+    /// playback resumes it after the 1.2s debounce (a
+    /// quick reopen must not flap). Idempotent: the player
+    /// view reports on appear / disappear / close, and
+    /// episode swipes inside one player session never
+    /// toggle it. Backgrounding is handled by the gate
+    /// itself (no video PiP -> resume in background;
+    /// manual video PiP playing -> stay paused).
+    func setPlaybackActive(_ active: Bool) {
+        guard playbackActive != active else { return }
+        playbackActive = active
+        if active {
+            AppLog.write("pregen", "playback open: generation pauses at next chunk/batch boundary")
+        } else {
+            playbackResumeNotBefore = Date().addingTimeInterval(1.2)
+            AppLog.write("pregen", "playback closed: generation resumes after debounce")
+        }
+    }
     /// Wait at a chunk / translation-batch boundary while
-    /// realtime subtitles hold the gate. Returns false when
-    /// the job was cancelled / superseded while waiting.
+    /// realtime subtitles (build 40) or an open player
+    /// (build 42) hold the gate. Returns false when the
+    /// job was cancelled / superseded while waiting.
     /// Polling (250ms) keeps every state change -- realtime
     /// off, exit playback, backgrounding, video PiP ending,
     /// cancel -- on one simple path with no continuation
-    /// bookkeeping to leak.
+    /// bookkeeping to leak. The published reason flags are
+    /// recomputed from the gates on every poll, so a reason
+    /// ending mid-wait (realtime off, player still open)
+    /// clears only its own flag.
     func waitWhilePausedForLive(gen: Int) async -> Bool {
         var counted = false
         while !Task.isCancelled, gen == generation, generating,
-              liveGateActive || Date() < liveResumeNotBefore {
-            if liveGateActive, !counted {
-                counted = true
-                livePauseWaiters += 1
-                if !pausedForLive {
-                    pausedForLive = true
-                    AppLog.write("pregen", "generation paused: realtime subtitles in use (progress kept, pip kept)")
+              liveGateActive || playbackGateActive
+                || Date() < liveResumeNotBefore
+                || Date() < playbackResumeNotBefore {
+            let live = liveGateActive
+            let playback = playbackGateActive
+            if live || playback {
+                if !counted {
+                    counted = true
+                    livePauseWaiters += 1
+                    AppLog.write("pregen", "generation paused: \(playback ? "playback open" : "realtime subtitles in use") (progress kept, pip kept)")
+                }
+                if pausedForLive != live { pausedForLive = live }
+                if pausedForPlayback != playback {
+                    pausedForPlayback = playback
                 }
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         if counted {
             livePauseWaiters = max(livePauseWaiters - 1, 0)
-            if livePauseWaiters == 0, pausedForLive {
-                pausedForLive = false
-                AppLog.write("pregen", "generation resumed after realtime pause")
+            if livePauseWaiters == 0 {
+                if pausedForLive { pausedForLive = false }
+                if pausedForPlayback { pausedForPlayback = false }
+                AppLog.write("pregen", "generation resumed after pause")
             }
         }
         return !Task.isCancelled && gen == generation && generating
@@ -3011,11 +3177,43 @@ final class PregenManager: ObservableObject {
     @Published private(set) var taskListMessage = ""
     @Published private(set) var recentTasks: [TaskRecord] = []
     private static let recentKey = "pregenRecentTasks"
+    /// Identity keys of a record (build 42): any overlap
+    /// means same video. videoID alone was not enough --
+    /// the same video can be recorded as videoID="rel:..."
+    /// by the batch and with only rel/url by another path,
+    /// which stacked duplicate failed rows.
+    private func recordIdentityKeys(videoID: String?, rel: String?,
+                                    url: String?) -> Set<String> {
+        var keys: Set<String> = []
+        if let videoID, !videoID.isEmpty { keys.insert(videoID) }
+        if let rel, !rel.isEmpty { keys.insert("rel:" + rel) }
+        if let url, !url.isEmpty { keys.insert(url) }
+        return keys
+    }
     private func loadRecentTasks() {
         guard let data = UserDefaults.standard.data(forKey: Self.recentKey),
               let list = try? JSONDecoder().decode([TaskRecord].self, from: data)
         else { return }
-        recentTasks = list
+        // Build 42: collapse duplicates already persisted
+        // by older builds (newest first, keep the first =
+        // latest row per video; keyless legacy rows are
+        // never collapsed by title alone).
+        var seen: Set<String> = []
+        var deduped: [TaskRecord] = []
+        for rec in list {
+            let keys = recordIdentityKeys(videoID: rec.videoID,
+                                          rel: rec.rel, url: rec.url)
+            if !keys.isEmpty, !keys.isDisjoint(with: seen) {
+                continue
+            }
+            seen.formUnion(keys)
+            deduped.append(rec)
+        }
+        recentTasks = Array(deduped.prefix(20))
+        if deduped.count != list.count {
+            AppLog.write("pregen", "task records deduped on load \(list.count)->\(deduped.count)")
+            persistRecentTasks()
+        }
     }
     private func persistRecentTasks() {
         if let data = try? JSONEncoder().encode(recentTasks) {
@@ -3029,12 +3227,20 @@ final class PregenManager: ObservableObject {
                             modelRaw: String? = nil) {
         // One row per video: a redo that finishes/fails
         // again replaces its old failed row instead of
-        // stacking duplicates (build 40).
-        let identity = videoID ?? item.map { $0.rel.map { "rel:" + $0 } ?? $0.url.absoluteString }
+        // stacking duplicates (build 40; build 42 matches
+        // on ANY shared identity key -- videoID / rel /
+        // url -- so repeated failures of the same video
+        // keep only the latest row however each attempt
+        // was addressed). Keyless legacy rows fall back
+        // to the title match as before.
+        let newKeys = recordIdentityKeys(
+            videoID: videoID, rel: item?.rel,
+            url: item?.url.absoluteString)
         recentTasks.removeAll { rec in
-            if let identity, let rid = rec.videoID
-                ?? rec.rel.map({ "rel:" + $0 }) ?? rec.url {
-                return rid == identity
+            let keys = recordIdentityKeys(videoID: rec.videoID,
+                                          rel: rec.rel, url: rec.url)
+            if !newKeys.isEmpty, !keys.isEmpty {
+                return !keys.isDisjoint(with: newKeys)
             }
             return rec.title == title
         }
@@ -3121,6 +3327,36 @@ final class PregenManager: ObservableObject {
         persistRecentTasks()
         taskListMessage = "已清除 \(removed) 条已完成记录；失败记录保留，可点重做。"
         AppLog.write("pregen", "cleared \(removed) completed task records")
+    }
+    /// Failed-row count for the task page clear button
+    /// (build 42), mirroring completedTaskCount.
+    var failedTaskCount: Int {
+        recentTasks.filter { $0.status == "失败" }.count
+    }
+    /// Delete one task record by its existing id
+    /// (TaskRecord.id is a String, "\(date)-\(title)" --
+    /// not a UUID; build 42, task page swipe/button).
+    /// Only the record row goes: generated subtitle
+    /// files and any retained 未完成 task are untouched.
+    func deleteRecord(id: String) {
+        let before = recentTasks.count
+        recentTasks.removeAll { $0.id == id }
+        let removed = before - recentTasks.count
+        guard removed > 0 else { return }
+        persistRecentTasks()
+        AppLog.write("pregen", "deleted \(removed) task record(s) id=\(id)")
+    }
+    /// Clear every failed record (build 42, task page).
+    /// Completed/skipped rows and subtitle files stay;
+    /// a retained 未完成 task is separate and untouched.
+    func clearFailedRecords() {
+        let before = recentTasks.count
+        recentTasks.removeAll { $0.status == "失败" }
+        let removed = before - recentTasks.count
+        guard removed > 0 else { return }
+        persistRecentTasks()
+        taskListMessage = "已清除 \(removed) 条失败记录；已完成记录保留。"
+        AppLog.write("pregen", "cleared \(removed) failed task records")
     }
     /// Cancel one queued (not yet generating) batch item.
     func cancelQueued(at index: Int) {
@@ -3371,8 +3607,10 @@ final class PregenManager: ObservableObject {
         retainedFailed = false
         persistRetained(error: "")
         beginBackgroundTask()
-        // Build 40: active task -> PiP keep-alive by default,
-        // immediately (not only on backgrounding).
+        // Build 42: foreground job start must NOT pop the
+        // task PiP; reconcile only refreshes an already
+        // floating window (batch cross-item) and the
+        // window opens when the app leaves the foreground.
         reconcileAutoPiP(reason: "job-started")
         AppLog.write("pregen", "background start lang=\(lang) target=\(target) model=\(model.rawValue) force=\(force) title=\(item.title)")
         armTranslationWatchdog(gen: gen)
@@ -3547,10 +3785,11 @@ final class PregenManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, gen == self.generation,
                       self.generating else { return }
-                // Paused for realtime subtitles (build 40):
-                // translation is intentionally held, not
-                // stalled -- never retrigger or give up.
-                if self.pausedForLive {
+                // Paused for realtime subtitles (build 40)
+                // or an open player (build 42): translation
+                // is intentionally held, not stalled --
+                // never retrigger or give up.
+                if self.pausedForLive || self.pausedForPlayback {
                     lastDone = self.translationDoneCount
                     stalls = 0
                     continue
@@ -3786,8 +4025,9 @@ final class PregenManager: ObservableObject {
         recordTask(title: title, model: pendingModel.displayName, status: "已完成", videoID: videoID, item: pendingItem, lang: pendingLang, target: pendingTarget, modelRaw: pendingModel.rawValue)
         AppLog.write("pregen", "background generated cues=\(cues.count) saved local only title=\(title)")
         batchItemEnded(success: true)
-        // Next batch item already generating -> PiP stays up
-        // (title/percent refresh); nothing active -> it closes.
+        // Next batch item already generating -> a floating
+        // PiP stays up (title/percent refresh only, no new
+        // foreground pop); nothing active -> it closes.
         reconcileAutoPiP(reason: "job-finished")
     }
 
@@ -3835,39 +4075,61 @@ final class PregenManager: ObservableObject {
         AppLog.write("pregen", "background generation cancelled by user")
     }
 
-    /// Build 40 (user asked): global default -- while the
-    /// task bar has an active generation, the generation PiP
-    /// is on as keep-alive so the job survives in the
-    /// background; when no task is active it closes. Called
-    /// on every activity transition (job start/finish/fail,
-    /// batch drain/pause, cancel, scene phase, video PiP
-    /// ending). Batch items hand over synchronously, so the
-    /// window stays up across the whole batch. The settings
-    /// toggle (default on) only gates the automatic open;
-    /// the manual task-page button always works. Auto-open
-    /// never steals a manually started video PiP (build 27):
-    /// it waits, hints on the task page, and retries when
-    /// the video PiP ends. Failure never cancels generation.
+    /// Build 42 timing (user asked): the task PiP is
+    /// background keep-alive ONLY. It auto-opens solely
+    /// when the app is leaving the foreground
+    /// (willResignActive / scene inactive) with an active
+    /// task -- AVKit refuses new PiP once backgrounded
+    /// (-1001, log 2026-12-23), so that transition is the
+    /// last chance to float it. Foreground reconciles
+    /// (job start, batch cross-item, scene-active, video
+    /// PiP ending, toggle-on) never pop a new window:
+    /// they only refresh an already-floating one, and
+    /// returning to the foreground never force-closes it.
+    /// No active task (finished / cancelled / failed /
+    /// batch drained or paused) still auto-closes it.
+    /// The settings toggle (default on) only gates the
+    /// automatic open; the manual task-page button always
+    /// works. Auto-open never steals a manually started
+    /// video PiP (build 27). Failure never cancels
+    /// generation.
     func reconcileAutoPiP(reason: String) {
-        if generating {
-            enterPiP(auto: true)
-        } else {
+        guard generating else {
             pipWindowRetry?.cancel(); pipWindowRetry = nil
             if PregenPiPManager.shared.isStartingOrActive {
                 AppLog.write("pregen", "pregen pip auto-close (\(reason)): no active task")
             }
             PregenPiPManager.shared.stop()
             if !batchActive { pipNotice = "" }
+            return
+        }
+        // The one automatic-open moment, plus its deferred
+        // no-key-window retry while still inactive (if the
+        // user already came back to the foreground, that
+        // retry must not pop the window either).
+        let leavingForeground = reason == "will-resign-active"
+            || (reason == "window-retry"
+                && UIApplication.shared.applicationState == .inactive)
+        if leavingForeground {
+            enterPiP(auto: true)
+        } else if PregenPiPManager.shared.isStartingOrActive {
+            // Already floating (opened on backgrounding or
+            // manually): keep it, refresh title/percent
+            // for the current batch item. No start path.
+            PregenPiPManager.shared.refresh(
+                percent: Int(progress * 100), title: title)
+        } else {
+            AppLog.write("pregen", "pregen pip auto-open skipped (\(reason)): foreground generation does not pop task pip")
         }
     }
-    /// Leaving the app: retry keep-alive even if the user
-    /// closed the window while in-app (that suppression is
-    /// only for in-app browsing, not for backgrounding).
-    /// Settings toggle flipped mid-job: on -> open now;
-    /// off -> close the auto window (manual button remains).
+    /// Settings toggle flipped mid-job: on -> arm the
+    /// background auto-open (foreground still does not
+    /// pop it; manual button remains); off -> close the
+    /// floating window now (explicit user action).
     func autoPiPToggleChanged(enabled: Bool) {
         if enabled {
             pipSuppressedGeneration = nil
+            pipNotice = ""
             reconcileAutoPiP(reason: "toggle-on")
         } else if generating {
             PregenPiPManager.shared.stop()
@@ -3876,25 +4138,30 @@ final class PregenManager: ObservableObject {
         }
     }
     func appDidBackground() {
-        // Realtime gate (build 40): backgrounded playback
+        // Pause gates (build 40/42): backgrounded playback
         // pauses unless manual video PiP keeps it playing,
-        // so a generation paused for realtime resumes here
-        // (liveGateActive re-checks video PiP while waiting).
+        // so a generation paused for realtime/playback
+        // resumes here (the gates re-check video PiP while
+        // waiting). The task PiP itself had to open at
+        // willResignActive -- starting it now would be
+        // refused -- so this reconcile only refreshes a
+        // floating window / logs the skip.
         appInBackground = true
         guard generating else { return }
-        pipSuppressedGeneration = nil
         reconcileAutoPiP(reason: "backgrounded")
     }
     func appDidBecomeActive() {
         appInBackground = false
+        // Back in the foreground: do not force-close a
+        // floating task PiP and do not pop a new one
+        // (manual close stays closed this session; the
+        // next backgrounding reopens it).
         reconcileAutoPiP(reason: "scene-active")
     }
-    /// Build 40: AVKit refuses NEW PiP once backgrounded
-    /// (-1001, log 2026-12-23 9/9), so keep-alive must start
-    /// while still foreground: job start already does, and
-    /// resigning active (home swipe / app switcher) is the
-    /// last foreground chance. Manual-close suppression is
-    /// lifted here for the same reason as backgrounding.
+    /// Leaving the foreground with an active task: the
+    /// one automatic-open moment (build 42). Manual-close
+    /// / failure suppression from this foreground session
+    /// is lifted here, so backgrounding again reopens it.
     func appWillResignActive() {
         guard generating else { return }
         pipSuppressedGeneration = nil
@@ -3903,7 +4170,7 @@ final class PregenManager: ObservableObject {
     private func pipAutoFailed(_ reason: String) {
         guard generating else { return }
         pipSuppressedGeneration = generation
-        pipNotice = "任务小窗自动开启失败，生成继续进行；切到后台前请在任务页点小窗图标手动开启保活。"
+        pipNotice = "任务小窗自动开启失败，生成继续进行；回到 App 后可在任务页点小窗图标手动开启保活，下次切到后台也会再自动尝试。"
         AppLog.write("pregen", "pregen pip auto failed (\(reason)); generation continues, manual hint shown")
     }
     private func pipUserClosed() {
@@ -3927,8 +4194,8 @@ final class PregenManager: ObservableObject {
             && !PregenPiPManager.shared.recoverStuckStart() {
             // Already up (e.g. next batch item): refresh the
             // frame title/percent instead of restarting.
-            PregenPiPManager.shared.start(
-                percent: Int(progress * 100), title: title, in: nil)
+            PregenPiPManager.shared.refresh(
+                percent: Int(progress * 100), title: title)
             pipNotice = ""
             return
         }
@@ -3936,22 +4203,25 @@ final class PregenManager: ObservableObject {
         if UIApplication.shared.applicationState == .background {
             // Starting PiP from the background is refused
             // (-1001); do not burn attempts or suppress.
-            // Scene-active / will-resign-active reconciles.
-            pipNotice = "任务小窗未能开启（切后台时启动被系统拒绝），生成继续进行；回到 App 后会自动再开，或点小窗图标手动开启保活。"
+            // The next willResignActive retries (build 42:
+            // foreground return alone does not pop it).
+            pipNotice = "任务小窗未能开启（切后台时启动被系统拒绝），生成继续进行；下次切到后台时会再自动尝试，或回 App 在任务页点小窗图标手动开启保活。"
             AppLog.write("pregen", "pregen pip deferred: app backgrounded, start would be refused")
             return
         }
         if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
-            pipNotice = "视频小窗占用中，任务小窗未开启；关闭视频小窗后会自动开启，或在任务页点小窗图标。"
+            pipNotice = "视频小窗占用中，任务小窗未开启；视频小窗关闭后下次切到后台会自动开启，或在任务页点小窗图标手动开启。"
             AppLog.write("pregen", "pregen pip skipped: manual video pip active (priority)")
             return
         }
         guard let window = UIApplication.shared.connectedScenes
             .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else {
-            // Restored batch at launch before the UI exists:
+            // No key window at the resign-active moment:
             // starting with no window can never become
-            // possible. Retry briefly; scene-active also
-            // reconciles. Not a failure, no suppression.
+            // possible. Retry briefly -- reconcile only
+            // honours the retry while still inactive, so
+            // coming back to the foreground cannot pop it.
+            // Not a failure, no suppression.
             AppLog.write("pregen", "pregen pip deferred: no key window yet")
             pipWindowRetry?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -4040,7 +4310,7 @@ struct LivePlayerView: View {
     /// player 字幕 menu or 设置 › AI 字幕管理, persisted. Recognition
     /// language (auto EN/JA by region) is unaffected.
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
-    /// 显示源语言字幕 (default on): off shows only translated Chinese.
+    /// 原文对照 (default on): off shows only translated Chinese.
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     /// 预生成字幕 is manual only: generated solely when the user
     /// taps 生成字幕. Normal playback always uses Apple streaming
@@ -4076,11 +4346,12 @@ struct LivePlayerView: View {
     /// future-subtitle hold while VLC's clock catches up.
     @State private var seekBaselineAt: Date? = nil
     @State private var waitHint = ""
-    /// Build 40 (user asked): when generation pauses for
-    /// realtime subtitles, say so once in the subtitle bar
-    /// at playback start, briefly, above the subtitle box
-    /// so it never covers a line for long. Shown once per
-    /// pause episode; re-armed when generation resumes.
+    /// Build 40 (user asked), build 42 reason-aware: when
+    /// generation pauses (player open / realtime
+    /// subtitles), say so once in the subtitle bar,
+    /// briefly, above the subtitle box so it never covers
+    /// a line for long. Shown once per pause episode;
+    /// re-armed when generation resumes.
     @State private var pregenPauseHint = false
     @State private var pregenPauseHintShown = false
     @State private var pregenPauseHintSeq = 0
@@ -4318,7 +4589,13 @@ struct LivePlayerView: View {
             if pregenPauseHint {
                 VStack {
                     Spacer()
-                    Text("字幕生成已暂停，关闭实时字幕后自动恢复")
+                    // Build 42: playback-open pause is the
+                    // reason inside the player (realtime may
+                    // also be on); exiting playback is what
+                    // resumes generation.
+                    Text(pregenManager.pausedForPlayback
+                         ? "字幕生成已暂停，退出播放后自动恢复"
+                         : "字幕生成已暂停，关闭实时字幕后自动恢复")
                         .font(.footnote).foregroundColor(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(.black.opacity(PlayerChrome.overlayOpacity), in: Capsule())
@@ -4547,6 +4824,11 @@ struct LivePlayerView: View {
         }
         }
         .onAppear {
+            // Build 42: playback wins -- opening the player
+            // pauses generation at the next chunk/batch
+            // boundary even with realtime subtitles off
+            // (and even for the video being generated).
+            PregenManager.shared.setPlaybackActive(true)
             start()
             // Generation already paused when playback opens
             // (e.g. previous video's pause carried over):
@@ -4556,8 +4838,15 @@ struct LivePlayerView: View {
         .onChange(of: pregenManager.pausedForLive) { _, paused in
             if paused {
                 maybeShowPregenPauseHint()
-            } else {
+            } else if !pregenManager.pausedForPlayback {
                 // Episode over: next pause explains again.
+                pregenPauseHintShown = false
+            }
+        }
+        .onChange(of: pregenManager.pausedForPlayback) { _, paused in
+            if paused {
+                maybeShowPregenPauseHint()
+            } else if !pregenManager.pausedForLive {
                 pregenPauseHintShown = false
             }
         }
@@ -4578,7 +4867,7 @@ struct LivePlayerView: View {
                 isPlaying = false
             }
         }
-        .onDisappear { waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
+        .onDisappear { PregenManager.shared.setPlaybackActive(false); waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }
             if controller.originalIsFinal {
@@ -5910,12 +6199,16 @@ struct LivePlayerView: View {
     }
 
     /// One brief subtitle-bar explanation per pause episode
-    /// (build 40): only while realtime subtitles are the
-    /// reason generation is waiting, auto-hides after 3.5s
-    /// so it never sits over the subtitles.
+    /// (build 40, build 42 playback reason): only while
+    /// generation is actually waiting at a boundary,
+    /// auto-hides after 3.5s so it never sits over the
+    /// subtitles. Realtime need not be on -- an open
+    /// player alone pauses generation now.
     private func maybeShowPregenPauseHint() {
-        guard pregenManager.pausedForLive, pregenManager.generating,
-              controller.enabled, !pregenPauseHintShown else { return }
+        guard pregenManager.pausedForLive
+                || pregenManager.pausedForPlayback,
+              pregenManager.generating,
+              !pregenPauseHintShown else { return }
         pregenPauseHintShown = true
         pregenPauseHintSeq += 1
         let seq = pregenPauseHintSeq
@@ -6358,7 +6651,7 @@ struct LivePlayerView: View {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
         }
     }
-    private func close() { PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func close() { PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
     private func rotate() {
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
         let target: UIInterfaceOrientationMask =
