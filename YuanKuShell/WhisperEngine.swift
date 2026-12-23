@@ -63,8 +63,31 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         let raw = UserDefaults.standard.string(forKey: "whisperModel") ?? "base"
         return WhisperModel(rawValue: raw) ?? .base
     }
+    /// Build 51: whether the user has ever explicitly picked a
+    /// tier (first-generation model choice sheet or Settings).
+    /// A stored whisperModel value only ever comes from an
+    /// explicit Settings tap, so legacy selections count as
+    /// chosen; the flag covers picks made in the choice sheet.
+    static var hasChosen: Bool {
+        UserDefaults.standard.bool(forKey: "whisperModelChosen")
+            || UserDefaults.standard.string(forKey: "whisperModel") != nil
+    }
+    /// Remember an explicit pick (choice sheet / Settings stay
+    /// in sync through the shared whisperModel key).
+    static func choose(_ model: WhisperModel) {
+        UserDefaults.standard.set(model.rawValue, forKey: "whisperModel")
+        UserDefaults.standard.set(true, forKey: "whisperModelChosen")
+    }
     /// WhisperKit model repo name (CoreML / Neural Engine).
     var kitName: String { "openai_whisper-\(rawValue)" }
+    /// Repo total bytes (approx), for download speed estimate.
+    var approxBytes: Int64 {
+        switch self {
+        case .base: return 147_000_000
+        case .small: return 486_000_000
+        case .medium: return 1_500_000_000
+        }
+    }
 }
 
 /// HuggingFace download sources (build 50): official

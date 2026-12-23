@@ -232,19 +232,33 @@ struct LocalFilesView: View {
                 if importingPhotos {
                     HStack(spacing: 10) {
                         ProgressView().accessibilityHidden(true)
-                        Text("正在从相册导入…")
+                        Text("正在从相册导入…").foregroundStyle(.secondary)
                     }
                 } else {
-                    Label("从相册添加视频", systemImage: "photo.on.rectangle.angled")
+                    Label {
+                        Text("从相册添加视频").foregroundStyle(.primary)
+                    } icon: {
+                        Image(systemName: "photo.on.rectangle.angled").foregroundStyle(.tint)
+                    }
                 }
             }
             .frame(minHeight: 44)
             .disabled(importingPhotos)
             .accessibilityLabel(importingPhotos ? "正在从相册导入" : "从相册添加视频")
-            Button { importing = true } label: { Label("从文件 App 选择视频", systemImage: "folder.badge.plus") }
-                .frame(minHeight: 44)
+            Button { importing = true } label: {
+                Label {
+                    Text("从文件 App 选择视频").foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "folder.badge.plus").foregroundStyle(.tint)
+                }
+            }
+            .frame(minHeight: 44)
             Button { pickingFolder = true } label: {
-                Label("添加本机文件夹（显示在文件里）", systemImage: "folder.fill")
+                Label {
+                    Text("添加本机文件夹（显示在文件里）").foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "folder.fill").foregroundStyle(.tint)
+                }
             }
             .frame(minHeight: 44)
             if !status.isEmpty {
@@ -285,7 +299,11 @@ struct LocalFilesView: View {
                     ForEach(docs, id: \.self) { u in
                         Button { play(u) } label: {
                             HStack {
-                                Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2)
+                                Label {
+                                    Text(u.lastPathComponent).foregroundStyle(.primary)
+                                } icon: {
+                                    Image(systemName: "play.rectangle.fill").foregroundStyle(.tint)
+                                }.lineLimit(2)
                                 Spacer()
                                 if let size = Self.fileSizeText(u) {
                                     Text(size).font(.footnote).foregroundStyle(.secondary)
@@ -648,13 +666,21 @@ struct FTPView: View {
                 Section(path.isEmpty ? "/" : path) {
                     if !path.isEmpty {
                         Button { path = (path as NSString).deletingLastPathComponent; reload() } label: {
-                            Label("上一级", systemImage: "arrow.up.left")
+                            Label {
+                                Text("上一级").foregroundStyle(.primary)
+                            } icon: {
+                                Image(systemName: "arrow.up.left").foregroundStyle(.tint)
+                            }
                         }
                         .frame(minHeight: 44)
                     }
                     ForEach(entries) { e in
                         Button { open(e) } label: {
-                            Label(e.name, systemImage: e.isDir ? "folder.fill" : "play.rectangle.fill").lineLimit(2)
+                            Label {
+                                Text(e.name).foregroundStyle(.primary)
+                            } icon: {
+                                Image(systemName: e.isDir ? "folder.fill" : "play.rectangle.fill").foregroundStyle(.tint)
+                            }.lineLimit(2)
                         }
                         .frame(minHeight: 44)
                         .accessibilityLabel(e.isDir ? "文件夹，\(e.name)" : "视频，\(e.name)")
@@ -811,7 +837,13 @@ struct WiFiTransferView: View {
                     ForEach(files, id: \.self) { u in
                         Button {
                             onPlay(u, files.map { PlaylistItem(url: $0, title: $0.lastPathComponent) })
-                        } label: { Label(u.lastPathComponent, systemImage: "play.rectangle.fill").lineLimit(2) }
+                        } label: {
+                            Label {
+                                Text(u.lastPathComponent).foregroundStyle(.primary)
+                            } icon: {
+                                Image(systemName: "play.rectangle.fill").foregroundStyle(.tint)
+                            }.lineLimit(2)
+                        }
                         .frame(minHeight: 44)
                         .accessibilityLabel("视频，\(u.lastPathComponent)")
                         .accessibilityHint("播放这个视频")

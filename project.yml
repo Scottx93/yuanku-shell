@@ -53,7 +53,7 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "50"
+        CFBundleVersion: "51"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -62,6 +62,34 @@ targets:
         UILaunchScreen:
           UIColorName: LaunchBackground
         NSSpeechRecognitionUsageDescription: 本地转录视频语音用于实时翻译字幕
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 源库字幕存档
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - com.scott.yuanku.subtitles
+          - CFBundleTypeName: SRT 字幕
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.srt
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.scott.yuanku.subtitles
+            UTTypeDescription: 源库字幕存档
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - yksub
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: public.srt
+            UTTypeDescription: SRT 字幕
+            UTTypeConformsTo:
+              - public.text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - srt
+                - vtt
         NSPhotoLibraryUsageDescription: 浏览和播放相册里的视频
         UIBackgroundModes:
           - audio

@@ -1675,8 +1675,11 @@ struct SMBBrowseView: View {
         }
         AppLog.write("pregen",
                      "smb batch queued from browse count=\(items.count) share=\(share)")
-        PregenManager.shared.startBatch(items)
-        batchQueuedCount = items.count
+        // Held for the first-generation model choice sheet:
+        // nothing queued yet, so no 已排队 alert.
+        if PregenManager.shared.startBatch(items) {
+            batchQueuedCount = items.count
+        }
         selecting = false
         selectedNames = []
     }

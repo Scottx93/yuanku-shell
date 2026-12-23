@@ -43,5 +43,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1)   // #111318
             : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1)   // #f4f5f7
     }
-    var body: some Scene { WindowGroup { ContentView() } }
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                // Build 51: receive shared subtitle archives
+                // (.yksub / .srt) from Files/WeChat/AirDrop.
+                .modifier(SubtitleArchiveImportModifier())
+        }
+    }
 }

@@ -4,6 +4,7 @@ import WhisperKit
 import CryptoKit
 import VLCKit
 import WebKit
+import Combine
 
 /// One pre-generated subtitle cue with timestamps (seconds).
 struct PregenCue: Codable, Equatable {
@@ -2067,20 +2068,33 @@ actor WhisperKitPregen {
     private var pipe: WhisperKit?
     private var loadedModel: WhisperModel?
 
+    func unload(model: WhisperModel) {
+        if loadedModel == model {
+            pipe = nil; loadedModel = nil
+            AppLog.write("pregen", "whisperkit unloaded model=\(model.kitName) (model deleted)")
+        }
+    }
+
     func pipeline(model: WhisperModel) async throws -> WhisperKit {
         if let pipe, loadedModel == model { return pipe }
         let name = model.kitName
         AppLog.write("pregen", "whisperkit loading model=\(name)")
-        // Build 50: WhisperKit downloads from HuggingFace,
-        // unreachable from mainland China. Try the
-        // last-successful endpoint first (official default or
-        // hf-mirror.com, same repo paths via modelEndpoint),
-        // fall back to the other on failure.
+        // Build 51: the model download goes through
+        // WhisperKitModelManager (dual-source official/mirror,
+        // progress + speed published to Settings, cancellable,
+        // deletable) instead of WhisperKit init downloading
+        // silently. Generation-triggered downloads therefore
+        // show the same state as manual ones. The downloaded
+        // folder is handed back via modelFolder; modelEndpoint
+        // still applies to the small tokenizer fetch.
+        let folder = try await WhisperKitModelManager.shared
+            .ensureDownloaded(model)
         var lastError: Error?
         for endpoint in HFSource.orderedEndpoints() {
             do {
                 let config = WhisperKitConfig(model: name,
                                               modelEndpoint: endpoint,
+                                              modelFolder: folder.path,
                                               download: true)
                 let p = try await WhisperKit(config)
                 HFSource.rememberSuccess(host: endpoint == nil
@@ -2113,5 +2127,243 @@ actor WhisperKitPregen {
                               end: Double($0.end),
                               text: $0.text) }
         }
+    }
+}
+
+/// Build 51: WhisperKit model management for 设置 › AI 字幕.
+/// Each tier shows real state (未下载 / 下载中 %·速度 /
+/// 已下载·占用 / 失败), manual download with the build-50
+/// dual source (official HuggingFace, hf-mirror fallback,
+/// last-successful first), cancel, and delete. Downloads use
+/// WhisperKit.download's progress callback; generation calls
+/// ensureDownloaded, so auto-downloads publish the same state.
+/// Downloaded folders are found by scanning the library's
+/// known cache roots (plus the path remembered from our own
+/// downloads), so models fetched before build 51 still show
+/// as downloaded and can be deleted.
+enum WKModelState: Equatable {
+    case notDownloaded
+    case downloading(percent: Int, speedMBs: Double, host: String)
+    case downloaded(bytes: Int64)
+    case failed(String)
+}
+
+@MainActor
+final class WhisperKitModelManager: ObservableObject {
+    static let shared = WhisperKitModelManager()
+    @Published private(set) var states: [WhisperModel: WKModelState] = [:]
+    private var tasks: [WhisperModel: Task<URL, Error>] = [:]
+    private var cancelled: Set<WhisperModel> = []
+    private init() { refresh() }
+
+    // MARK: - State / disk scan
+
+    func refresh() {
+        Task.detached(priority: .utility) {
+            var found: [WhisperModel: WKModelState] = [:]
+            for model in WhisperModel.allCases {
+                let folders = Self.modelFolders(for: model)
+                if let primary = folders.max(by: {
+                    Self.folderSize($0) < Self.folderSize($1) }) {
+                    found[model] = .downloaded(bytes: Self.folderSize(primary))
+                } else {
+                    found[model] = .notDownloaded
+                }
+            }
+            await MainActor.run {
+                for (model, state) in found
+                where self.tasks[model] == nil {
+                    self.states[model] = state
+                }
+            }
+        }
+    }
+
+    private static func rememberedKey(_ model: WhisperModel) -> String {
+        "whisperKitFolder.\(model.rawValue)"
+    }
+
+    /// All on-disk folders that look like this tier's model
+    /// (remembered download path + library cache roots).
+    nonisolated static func modelFolders(for model: WhisperModel) -> [URL] {
+        let fm = FileManager.default
+        var result: [URL] = []
+        func consider(_ url: URL) {
+            guard isModelFolder(url),
+                  !result.contains(where: { $0.path == url.path })
+            else { return }
+            result.append(url)
+        }
+        if let path = UserDefaults.standard.string(
+            forKey: rememberedKey(model)) {
+            consider(URL(fileURLWithPath: path))
+        }
+        let bases = [FileManager.SearchPathDirectory.documentDirectory,
+                     .cachesDirectory, .applicationSupportDirectory]
+            .compactMap { fm.urls(for: $0, in: .userDomainMask).first }
+        let suffixes = ["huggingface/models/argmaxinc/whisperkit-coreml",
+                        "huggingface/hub", "huggingface/models",
+                        "models/argmaxinc/whisperkit-coreml"]
+        for base in bases {
+            for suffix in suffixes {
+                let root = base.appendingPathComponent(suffix)
+                // BFS, depth-limited: hub snapshot layouts nest
+                // the variant folder a few levels down.
+                var queue: [(URL, Int)] = [(root, 0)]
+                while !queue.isEmpty {
+                    let (dir, depth) = queue.removeFirst()
+                    if dir.lastPathComponent == model.kitName {
+                        consider(dir); continue
+                    }
+                    guard depth < 5,
+                          let entries = try? fm.contentsOfDirectory(
+                            at: dir, includingPropertiesForKeys: [.isDirectoryKey])
+                    else { continue }
+                    for entry in entries
+                    where (try? entry.resourceValues(
+                        forKeys: [.isDirectoryKey]).isDirectory) == true {
+                        queue.append((entry, depth + 1))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    nonisolated static func isModelFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        func has(_ name: String) -> Bool {
+            fm.fileExists(atPath: url.appendingPathComponent(
+                name + ".mlmodelc").path)
+                || fm.fileExists(atPath: url.appendingPathComponent(
+                    name + ".mlpackage").path)
+        }
+        return has("MelSpectrogram") && has("AudioEncoder")
+            && has("TextDecoder")
+    }
+
+    nonisolated static func folderSize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey])
+        else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            total += Int64((try? file.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
+    }
+
+    // MARK: - Download
+
+    /// Returns the model folder, downloading first if needed.
+    /// Concurrent callers (manual + generation) share one task.
+    func ensureDownloaded(_ model: WhisperModel) async throws -> URL {
+        if let folder = Self.modelFolders(for: model).first {
+            if tasks[model] == nil {
+                states[model] = .downloaded(
+                    bytes: Self.folderSize(folder))
+            }
+            return folder
+        }
+        if let task = tasks[model] { return try await task.value }
+        cancelled.remove(model)
+        let task = Task<URL, Error> { [weak self] in
+            guard let self else { throw PregenError.modelMissing }
+            return try await self.downloadWithFallback(model)
+        }
+        tasks[model] = task
+        defer { tasks[model] = nil }
+        return try await task.value
+    }
+
+    func startDownload(_ model: WhisperModel) {
+        Task { _ = try? await ensureDownloaded(model) }
+    }
+
+    func cancelDownload(_ model: WhisperModel) {
+        guard tasks[model] != nil else { return }
+        cancelled.insert(model)
+        tasks[model]?.cancel()
+        AppLog.write("whisper", "model download cancelled by user model=\(model.kitName)")
+    }
+
+    private func downloadWithFallback(_ model: WhisperModel) async throws -> URL {
+        var lastError: Error?
+        for host in HFSource.orderedHosts() {
+            if cancelled.contains(model) { throw CancellationError() }
+            let endpoint = "https://\(host)"
+            let started = Date()
+            var lastLoggedPercent = -10
+            states[model] = .downloading(percent: 0, speedMBs: 0, host: host)
+            AppLog.write("whisper", "model download start model=\(model.kitName) endpoint=\(endpoint) host=\(host) percent=0")
+            do {
+                let folder = try await WhisperKit.download(
+                    variant: model.kitName,
+                    endpoint: endpoint,
+                    progressCallback: { [weak self] progress in
+                        let fraction = progress.fractionCompleted
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  !self.cancelled.contains(model)
+                            else { return }
+                            let percent = min(100, Int(fraction * 100))
+                            let elapsed = max(0.1, Date().timeIntervalSince(started))
+                            let speed = Double(model.approxBytes)
+                                * fraction / elapsed / 1_000_000
+                            self.states[model] = .downloading(
+                                percent: percent, speedMBs: speed, host: host)
+                            if percent >= lastLoggedPercent + 10 {
+                                lastLoggedPercent = percent
+                                AppLog.write("whisper", "model download progress model=\(model.kitName) host=\(host) percent=\(percent) speedMBs=\(String(format: "%.1f", speed))")
+                            }
+                        }
+                    })
+                if cancelled.contains(model) { throw CancellationError() }
+                HFSource.rememberSuccess(host: host)
+                UserDefaults.standard.set(
+                    folder.path, forKey: Self.rememberedKey(model))
+                let bytes = Self.folderSize(folder)
+                states[model] = .downloaded(bytes: bytes)
+                AppLog.write("whisper", "model download done model=\(model.kitName) host=\(host) percent=100 sizeMB=\(bytes / 1_000_000) elapsedSec=\(Int(Date().timeIntervalSince(started)))")
+                return folder
+            } catch is CancellationError {
+                states[model] = .notDownloaded
+                AppLog.write("whisper", "model download cancelled model=\(model.kitName) host=\(host)")
+                refresh()
+                throw CancellationError()
+            } catch {
+                lastError = error
+                AppLog.write("whisper", "model download failed model=\(model.kitName) endpoint=\(endpoint) host=\(host) error=\(error.localizedDescription)")
+            }
+        }
+        states[model] = .failed("官方源与镜像源均不可用")
+        AppLog.write("whisper", "model download failed both sources model=\(model.kitName)")
+        throw lastError ?? PregenError.modelMissing
+    }
+
+    // MARK: - Delete
+
+    /// Deletes every on-disk copy of this tier and unloads it
+    /// if it is the loaded pipeline. Returns freed bytes.
+    @discardableResult
+    func deleteModel(_ model: WhisperModel) async -> Int64 {
+        cancelDownload(model)
+        await WhisperKitPregen.shared.unload(model: model)
+        let folders = Self.modelFolders(for: model)
+        var freed: Int64 = 0
+        for folder in folders {
+            let size = Self.folderSize(folder)
+            if (try? FileManager.default.removeItem(at: folder)) != nil {
+                freed += size
+            }
+        }
+        UserDefaults.standard.removeObject(
+            forKey: Self.rememberedKey(model))
+        states[model] = .notDownloaded
+        AppLog.write("whisper", "model deleted model=\(model.kitName) freedMB=\(freed / 1_000_000)")
+        refresh()
+        return freed
     }
 }

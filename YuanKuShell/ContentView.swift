@@ -311,6 +311,18 @@ struct ContentView: View {
         .sheet(isPresented: $showAddStorage) {
             AddStorageView { url, list in playlist = list; playerURL = url }
         }
+        // Build 51 first-generation model choice (root host:
+        // batch / redo / retained from the task page).
+        .sheet(isPresented: Binding(
+            get: { pregenManager.modelChoiceHost == .root },
+            set: { if !$0 { pregenManager.cancelModelChoice() } })) {
+            WhisperModelChoiceView(
+                initial: pregenManager.modelChoiceInitial,
+                onChoose: { pregenManager.confirmModelChoice($0) },
+                onCancel: { pregenManager.cancelModelChoice() })
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .preferredColorScheme(preferredScheme)
         .onChange(of: scenePhase) { _, phase in
             // Build 40: an active task keeps the generation

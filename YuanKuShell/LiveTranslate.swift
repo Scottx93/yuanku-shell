@@ -2421,118 +2421,104 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
 }
 
 
-/// 任务小窗：16:9 视频比例（Scott 2026-12-24；此前
-/// 640x176 加高条）。AVSampleBufferDisplayLayer 喂
-/// 640x360 帧，显示片名 / 总进度 / 速度（下载与生成
-/// 共用，PregenManager.taskPiP* 汇总）。PiP 活跃 + 后台
-/// 音频会话使 App 切到其他 App 时不被挂起，生成与
-/// 下载继续跑。
+/// 任务小窗：16:9（Scott 2026-12-24）。Build 51 改
+/// dummy AVPlayer 循环视频层：进度卡（片名 / 总进度 /
+/// 速度）烧进 640x360 H.264 帧，AVPlayerLayer 真视频
+/// 播放 + canStartPictureInPictureAutomaticallyFromInline，
+/// 系统对真视频的自动小窗可靠得多。此前 sample-buffer
+/// 层 resign 时 12/12 被 -1001 拒绝（log 2026-12-24
+/// 04:59，prepared+possible=true 仍拒，手动开成功）。
+/// 下载与生成共用（PregenManager.taskPiP* 汇总）；PiP
+/// 活跃 + 后台音频会话使 App 切到其他 App 时不被挂起。
+/// 启动只发一次（删重复硬启动）：显式 start 失败且正
+/// 在退后台时保留 controller 等 auto-inline 浮起，宽限
+/// 期满仍未浮起才报失败，不再后台硬重试。
 @MainActor
-final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
+final class PregenPiPManager: NSObject, AVPictureInPictureControllerDelegate {
     static let shared = PregenPiPManager()
-    private var layer: AVSampleBufferDisplayLayer?
+    private var player: AVPlayer?
+    private var playerLayer: AVPlayerLayer?
     private var hostView: UIView?
     private var controller: AVPictureInPictureController?
-    private var timer: Timer?
     private var percent = 0
     private var title = ""
     private var detail = ""
-    private var frameIndex: Int64 = 0
-    private var timebase: CMTimebase?
-    private var possibleObservation: NSKeyValueObservation?
-    private var pendingStart = false
-    /// Build 45: controller/host/layer pre-created while
-    /// foreground (host parked behind the root view) so
-    /// resign-active can start PiP instantly; building
-    /// everything at resign time + the old 1.2s leave
-    /// confirmation meant startPictureInPicture landed
-    /// after backgrounding and AVKit refused it (-1001,
-    /// log 2026-12-23; manual foreground start worked).
+    /// Pre-created while foreground (host parked on top at
+    /// alpha 0.01, dummy playing muted) so resign-active /
+    /// auto-inline can float instantly. Prepared alone
+    /// never pops in the foreground; it floats only on
+    /// backgrounding (auto-inline) or explicit start().
+    /// Manual close / toggle off / task end destroy the
+    /// controller, so suppression still holds.
     private var prepared = false
     var isPrepared: Bool { prepared && controller != nil }
+    private var pendingStart = false
     private var startRequested = false
-    private var startAttempts = 0
-    // Build 37: startPictureInPicture can be silently dropped
-    // by the system (log 2026-12-22 23:07: possible=true, start
-    // called, then NO willStart/didStart/failed delegate ever).
-    // startRequested stayed true for the whole generation, so
-    // every later tap was swallowed as "already starting".
-    // A watchdog resets a start that is not confirmed by
-    // willStart within 4s, retries once automatically, and a
-    // manual tap after that window force-resets + retries even
-    // if the watchdog timer was suspended with the app.
     private var startRequestedAt: Date?
     private var willStartReceived = false
-    private var startWatchdog: DispatchWorkItem?
-    private var timeoutRetries = 0
-    private var failRetries = 0
-    private var failRetryWork: DispatchWorkItem?
-    /// Build 47: whether the current/last start was the
-    /// automatic background keep-alive (vs manual tap).
-    /// An auto start's failure retry must never fire
-    /// after the user has returned to the foreground:
-    /// log 2026-12-23 07:38:37 resign start failed
-    /// -1001, the 0.8s retry landed after foreground
-    /// return (appState=0) and popped the task PiP in
-    /// the foreground; Scott had to close it manually.
     private var startIsAuto = false
+    private var startWatchdog: DispatchWorkItem?
+    private var autoGraceWork: DispatchWorkItem?
+    private var possibleObservation: NSKeyValueObservation?
     private weak var lastWindow: UIWindow?
-    /// Build 40: report auto-start failure / user closing the
-    /// window back to PregenManager so the task page can hint
-    /// at manual start. Failure never cancels generation.
+    private var endObserver: NSObjectProtocol?
+    /// Dummy-frame regeneration: throttled, alternating
+    /// files so the playing item's file is never rewritten
+    /// under it.
+    private var dummyToken = 0
+    private var dummyFlip = false
+    private var dummyDirty = false
+    private var dummyWork: DispatchWorkItem?
+    private var lastDummyRender: Date = .distantPast
+    /// Report auto-start failure / user closing the window
+    /// back to PregenManager for the task-page hint.
+    /// Failure never cancels the task itself.
     var onFailure: ((String) -> Void)?
     var onUserClosed: (() -> Void)?
     var isActive: Bool { controller?.isPictureInPictureActive == true }
     var isStartingOrActive: Bool { pendingStart || startRequested || isActive }
     var stateDescription: String {
-        "pending=\(pendingStart) requested=\(startRequested) active=\(isActive) possible=\(controller?.isPictureInPicturePossible ?? false) willStart=\(willStartReceived)"
+        "pending=\(pendingStart) requested=\(startRequested) active=\(isActive) possible=\(controller?.isPictureInPicturePossible ?? false) willStart=\(willStartReceived) rate=\(player?.rate ?? -1) itemStatus=\(player?.currentItem?.status.rawValue ?? -1)"
     }
 
-    /// Build 45: pre-create everything while foreground;
-    /// does NOT float the window. Host stays behind the
-    /// root view until start() brings it forward.
+    /// Pre-create everything while foreground; does NOT
+    /// float the window in the foreground.
     func prepare(percent: Int, title: String = "", detail: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
               !isStartingOrActive else { return }
-        startIsAuto = false
         if isPrepared {
             self.percent = percent
             if !title.isEmpty { self.title = title }
             self.detail = detail
-            enqueueFrame()
+            scheduleDummyUpdate()
             return
         }
         build(percent: percent, title: title, detail: detail, in: window, autoStart: false)
     }
+
     func start(percent: Int, title: String = "", detail: String = "", in window: UIWindow?, auto: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        // Build 50 dedup (log 2026-12-24 04:11:54): resign
-        // retry + background reconcile both called start()
-        // in the same beat; the second rebuilt/ignored
-        // against a half-started controller. One claim at
-        // the entry: repeat calls only refresh content,
-        // unless the first start is provably stuck.
-        if !auto { failRetryWork?.cancel(); failRetryWork = nil }
+        // Single claim (build 51): resign + background
+        // reconcile + failure retry used to hard-start
+        // repeatedly (log 2026-12-24 04:59:50 background
+        // re-start after auto failed). One start in
+        // flight; repeat calls only refresh content. A
+        // manual tap claims the in-flight start so
+        // foreground return will not cancel it.
         if isStartingOrActive && !recoverStuckStart() {
+            if !auto { startIsAuto = false }
             self.percent = percent
             if !title.isEmpty { self.title = title }
             self.detail = detail
-            enqueueFrame()
+            scheduleDummyUpdate()
             AppLog.write("pregen", "pregen pip start deduped: already starting/active \(stateDescription)")
             return
         }
-        // Build 48 manual priority: a manual tap claims
-        // the window and cancels any pending automatic
-        // failure retry, so the retry cannot restart /
-        // re-mark the window as auto afterwards.
-        if !auto { failRetryWork?.cancel(); failRetryWork = nil; failRetries = 0 }
         startIsAuto = auto
         self.percent = percent
         if !title.isEmpty { self.title = title }
         self.detail = detail
-        // Build 45 fast path: prepared controller starts
-        // immediately at resign-active, no build delay.
-        if isPrepared, !isStartingOrActive {
+        if isPrepared {
             prepared = false
             lastWindow = window ?? lastWindow
             if let host = hostView, let win = window ?? host.window {
@@ -2540,143 +2526,100 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                                     y: win.safeAreaInsets.top + 12,
                                     width: 320, height: 180)
                 host.alpha = 1
-                host.layer.cornerRadius = 16
-                host.clipsToBounds = true
-                layer?.frame = host.bounds
+                playerLayer?.frame = host.bounds
                 win.addSubview(host)
             }
-            pendingStart = true; startRequested = false; startAttempts = 0
-            // Build 50 dummy-playback liveness: sample-
-            // buffer PiP only floats while its layer is
-            // genuinely playing -- running timebase,
-            // fresh frames inside the declared time
-            // range, active playback audio session.
-            // A long-prepared timebase can run past the
-            // 3600s range; re-zero + flush, then feed.
-            if let tb = timebase {
-                CMTimebaseSetTime(tb, time: .zero)
-                CMTimebaseSetRate(tb, rate: 1)
-            }
-            layer?.flush()
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
-            enqueueFrame(); enqueueFrame()
-            AppLog.write("pregen", "pregen pip start from prepared controller percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
+            activateAudioSession()
+            player?.play()
+            pendingStart = true
+            scheduleDummyUpdate()
+            AppLog.write("pregen", "pregen pip start from prepared dummy player percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
             tryStart()
+            armStartWatchdog()
             return
         }
         build(percent: percent, title: title, detail: detail, in: window, autoStart: true)
     }
+
     private func build(percent: Int, title: String, detail: String = "", in window: UIWindow?, autoStart: Bool) {
         self.percent = percent
         if !title.isEmpty { self.title = title }
         self.detail = detail
-        // Build 28: start exactly once. Scene-phase + manual +
-        // progress callbacks can all ask again while the first
-        // PiP is starting/floating; recreating the controller
-        // (build 27 log: will-start, then a second start ->
-        // -1001) killed the floating window and suspended the
-        // download (-1005). Repeat calls only refresh content.
         if isStartingOrActive {
-            // A start the system silently dropped must not block
-            // retries forever: if it was requested >4s ago and
-            // never confirmed, tear it down and fall through to
-            // a fresh start below (manual tap = retry).
             if recoverStuckStart() {
                 AppLog.write("pregen", "pregen pip stuck start recovered, retrying percent=\(percent)")
             } else {
-                enqueueFrame()
+                scheduleDummyUpdate()
                 AppLog.write("pregen", "pregen pip start ignored: already starting/active percent=\(percent) \(stateDescription)")
                 return
             }
         }
         lastWindow = window
-        stopTimerOnly()
-        let display = AVSampleBufferDisplayLayer()
-        display.videoGravity = .resizeAspect
-        display.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
-        let host = UIView(frame: display.frame)
+        let player = AVPlayer()
+        player.isMuted = true
+        player.actionAtItemEnd = .none
+        player.automaticallyWaitsToMinimizeStalling = false
+        if let url = Self.existingDummyURL() {
+            player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        }
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspect
+        layer.backgroundColor = UIColor.black.cgColor
+        layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        let host = UIView(frame: layer.frame)
         host.backgroundColor = .black
-        host.layer.addSublayer(display)
-        // PiP content layer must be in the view hierarchy, but
-        // the host itself must never be visible in-app: build 16
-        // parked a 320x180 black frame at the bottom of the
-        // window and it stayed there when PiP did not float
-        // (user screenshot 2026-12-22). Tiny + near-transparent
-        // host; the PiP window renders from the sample buffers.
         host.isUserInteractionEnabled = false
-        display.isOpaque = true
-        display.backgroundColor = UIColor.black.cgColor
+        host.layer.addSublayer(layer)
         if let window {
-            // Build 40 reliability fix: log 2026-12-23 showed
-            // 9/9 starts failing -1001 (possible=true) while
-            // build 37 foreground starts succeeded. Two
-            // differences: starts were attempted as the app
-            // was leaving the foreground (batch keep-alive
-            // only kicked in on backgrounding, when AVKit
-            // refuses new PiP), and the host sat BEHIND the
-            // opaque root view (occluded layer). Now the host
-            // is a visible 320x180 card above everything, at
-            // the top (never over the subtitle bar), for the start transition
-            // only; willStart/didStart send it behind the root
-            // view so it never covers browsing, and failure
-            // teardown removes it. It reads as the progress
-            // card about to float, not a stray black frame.
-            // Top, not bottom (audit build 40): the start
-            // transition must never cover the player's
-            // subtitle bar / controls at the bottom.
+            // Visible 320x180 card at the top for the start
+            // transition (never over the subtitle bar);
+            // prepared host stays on top at alpha 0.01 --
+            // invisible in practice, not occluded, so
+            // isPictureInPicturePossible turns true and
+            // auto-inline can float it on backgrounding.
             host.frame = CGRect(x: (window.bounds.width - 320) / 2,
                                 y: window.safeAreaInsets.top + 12,
                                 width: 320, height: 180)
-            host.alpha = 1
+            host.alpha = autoStart ? 1 : 0.01
             host.layer.cornerRadius = 16
             host.clipsToBounds = true
-            display.frame = host.bounds
-            if autoStart {
-                window.addSubview(host)
-            } else {
-                // Build 50: prepared host must stay LIVE and
-                // unoccluded or isPictureInPicturePossible
-                // never turns true in the foreground (log
-                // 2026-12-24 04:11:51 possible=false behind
-                // the root view, then -1001 at resign).
-                // On top at alpha 0.01: invisible in
-                // practice, not occluded; start() raises
-                // alpha to 1 for the transition.
-                host.alpha = 0.01
-                window.addSubview(host)
+            layer.frame = host.bounds
+            window.addSubview(host)
+        }
+        self.player = player
+        playerLayer = layer
+        hostView = host
+        registerEndObserver()
+        let controller = AVPictureInPictureController(playerLayer: layer)
+        controller.delegate = self
+        controller.requiresLinearPlayback = true
+        // The whole point of the dummy player: a genuinely
+        // playing AVPlayerLayer floats automatically on
+        // backgrounding, like any video app.
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        self.controller = controller
+        activateAudioSession()
+        player.play()
+        pendingStart = autoStart
+        prepared = !autoStart
+        possibleObservation?.invalidate()
+        possibleObservation = controller.observe(\.isPictureInPicturePossible,
+                                                 options: [.initial, .new]) { [weak self] _, change in
+            let possible = change.newValue ?? false
+            Task { @MainActor in
+                AppLog.write("pregen", "pregen pip possible=\(possible) prepared=\(self?.prepared ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
+                self?.tryStart()
             }
         }
-        // Sample-buffer PiP needs a running control timebase whose
-        // clock the frame PTS follow; without it the system never
-        // reports isPictureInPicturePossible and start fails silently
-        // (video PiP works because AVPlayer supplies all this).
-        var tb: CMTimebase?
-        CMTimebaseCreateWithSourceClock(allocator: nil,
-                                        sourceClock: CMClockGetHostTimeClock(),
-                                        timebaseOut: &tb)
-        if let tb {
-            CMTimebaseSetTime(tb, time: .zero)
-            CMTimebaseSetRate(tb, rate: 1)
-            display.controlTimebase = tb
+        scheduleDummyUpdate(force: true)
+        AppLog.write("pregen", "pregen pip \(autoStart ? "start" : "prepared") dummy percent=\(percent) possible=\(controller.isPictureInPicturePossible) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil)")
+        if autoStart {
+            tryStart()
+            armStartWatchdog()
         }
-        timebase = tb
-        layer = display; hostView = host
-        // Only one PiP at a time and manual video PiP wins:
-        // callers check first; never stop video PiP from here.
-        let source = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: display, playbackDelegate: self)
-        controller = AVPictureInPictureController(contentSource: source)
-        controller?.delegate = self
-        controller?.requiresLinearPlayback = true
-        // Build 50 (log2 2026-12-24: 10x -1001 even
-        // prepared+possible=true at resign): let the
-        // system auto-float the live sample-buffer
-        // layer on backgrounding instead of relying
-        // solely on a start call racing deactivation.
-        // Manual close / toggle-off teardown destroys
-        // the controller, so suppression still holds.
-        controller?.canStartPictureInPictureAutomaticallyFromInline = true
+    }
+
+    private func activateAudioSession() {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try AVAudioSession.sharedInstance().setActive(true)
@@ -2684,83 +2627,36 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             let ns = error as NSError
             AppLog.write("pregen", "pregen pip audio session failed domain=\(ns.domain) code=\(ns.code) \(error.localizedDescription)")
         }
-        display.flush()
-        enqueueFrame()
-        // startPictureInPicture before isPictureInPicturePossible
-        // turns true is dropped by the system. Wait for possible
-        // (KVO) and also retry from the frame timer for ~10s.
-        // Build 46: prepare-only must NEVER arm a start.
-        // Build 45 set pendingStart here unconditionally,
-        // so the KVO-initial callback / frame timer called
-        // tryStart() and the task PiP popped in the
-        // FOREGROUND the moment generation started
-        // (Scott 2026-12-23). Only an explicit start
-        // (manual tap, or resign-active fast path) arms it.
-        pendingStart = autoStart; startRequested = false; startAttempts = 0
-        prepared = !autoStart
-        possibleObservation?.invalidate()
-        possibleObservation = controller?.observe(\.isPictureInPicturePossible,
-                                                  options: [.initial, .new]) { [weak self] _, change in
-            let possible = change.newValue ?? false
-            Task { @MainActor in
-                AppLog.write("pregen", "pregen pip possible=\(possible) prepared=\(self?.prepared ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
-                self?.tryStart()
-            }
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                // Build 50: prepared layer must keep
-                // receiving frames at a running timebase
-                // or AVKit never reports possible=true
-                // before resign (see host note above).
-                // tryStart() itself still refuses while
-                // prepared, so this never pops foreground.
-                if self.pendingStart || self.isActive || self.prepared {
-                    self.enqueueFrame()
-                    self.tryStart()
-                }
-            }
-        }
-        AppLog.write("pregen", "pregen pip \(autoStart ? "start" : "prepared") percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
     }
+
     func update(percent: Int, detail: String? = nil) {
         let changed = percent != self.percent
             || (detail != nil && detail != self.detail)
         self.percent = percent
         if let detail { self.detail = detail }
-        if isActive || (isPrepared && changed) { enqueueFrame() }
+        if changed && (isActive || isPrepared || isStartingOrActive) {
+            scheduleDummyUpdate()
+        }
     }
-    /// Build 42: refresh an already-floating window's
-    /// title/percent (batch cross-item) WITHOUT any start
-    /// path -- foreground reconcile must never pop a new
-    /// window, and a stuck start must not be force-retried
-    /// from a foreground refresh either.
+
+    /// Refresh an already-floating window's title/percent
+    /// WITHOUT any start path.
     func refresh(percent: Int, title: String, detail: String = "") {
         self.percent = percent
         if !title.isEmpty { self.title = title }
         self.detail = detail
-        if isActive { enqueueFrame() }
+        if isActive || isPrepared { scheduleDummyUpdate() }
     }
+
     private func tryStart() {
-        // Defence in depth: a merely prepared controller
-        // (foreground pre-create) must never float.
+        // A merely prepared controller must never float in
+        // the foreground via the explicit path; auto-inline
+        // handles backgrounding.
         guard !prepared, pendingStart, !startRequested, let controller,
               !controller.isPictureInPictureActive else { return }
-        guard controller.isPictureInPicturePossible else {
-            startAttempts += 1
-            if startAttempts == 20 {
-                pendingStart = false; startRequested = false
-                AppLog.write("pregen", "pregen pip failed: never possible layerStatus=\(layer?.status.rawValue ?? -1) layerError=\(String(describing: layer?.error))")
-                let cb = onFailure
-                // Never leave the host parked in the window.
-                stop()
-                cb?("never-possible")
-            }
-            return
-        }
+        guard controller.isPictureInPicturePossible else { return }
         // Arbitration gate: never claim the slot while a
-        // manual video PiP owns it (retries included).
+        // manual video PiP owns it.
         guard PiPArbiter.shared.canStartTaskPiP else {
             pendingStart = false
             AppLog.write("pregen", "pregen pip start deferred: video pip owns slot (arbiter)")
@@ -2771,47 +2667,29 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         startRequested = true
         willStartReceived = false
         startRequestedAt = Date()
+        player?.play()
         controller.startPictureInPicture()
-        AppLog.write("pregen", "pregen pip startPictureInPicture called attempts=\(startAttempts)")
-        armStartWatchdog()
+        AppLog.write("pregen", "pregen pip startPictureInPicture called (single) \(stateDescription)")
     }
-    /// If startPictureInPicture produced no willStart within
-    /// 4s the system dropped it silently (no failed delegate
-    /// either). Reset everything so the next tap can retry,
-    /// and retry once automatically right away.
+
+    /// One watchdog, no hard retries: if willStart never
+    /// arrives, an auto start that is already leaving the
+    /// foreground gets a short grace for auto-inline to
+    /// float it; anything else tears down and reports.
     private func armStartWatchdog() {
         startWatchdog?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                guard let self, self.startRequested,
-                      !self.willStartReceived, !self.isActive else { return }
-                AppLog.write("pregen", "pregen pip start timeout: no willStart in 4s \(self.stateDescription) layerStatus=\(self.layer?.status.rawValue ?? -1) layerError=\(String(describing: self.layer?.error))")
-                let pct = self.percent, ttl = self.title, win = self.lastWindow
-                let wasAuto = self.startIsAuto
-                // Build 47: auto retry after foreground
-                // return would pop in the foreground.
-                if wasAuto && UIApplication.shared.applicationState == .active {
-                    AppLog.write("pregen", "pregen pip auto-retry cancelled: back in foreground, not popping task pip")
-                    self.teardown()
-                    self.timeoutRetries = 0; self.failRetries = 0
-                    self.prepare(percent: pct, title: ttl, in: win)
-                    return
-                }
-                // Audit build 40: retries must not bypass
-                // manual video PiP priority (user may have
-                // floated the video during the backoff);
-                // video-pip-stopped reconcile reopens us.
-                let canRetry = self.timeoutRetries < 3 && win != nil && UIApplication.shared.applicationState != .background
-                    && !PiPManager.shared.isStartingOrActive && !VLCEngine.anyPiPActive
-                self.teardown()
-                if canRetry {
-                    self.timeoutRetries += 1
-                    AppLog.write("pregen", "pregen pip auto-retry after timeout (\(self.timeoutRetries)/3)")
-                    self.start(percent: pct, title: ttl, in: win, auto: wasAuto)
-                } else if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
-                    AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
+                guard let self, !self.willStartReceived, !self.isActive,
+                      self.pendingStart || self.startRequested else { return }
+                AppLog.write("pregen", "pregen pip start watchdog: no willStart in 4s \(self.stateDescription) appState=\(UIApplication.shared.applicationState.rawValue)")
+                if self.startIsAuto && UIApplication.shared.applicationState != .active {
+                    self.armAutoGrace(reason: "watchdog")
+                } else if self.startIsAuto {
+                    // Back in foreground: re-prepare, never pop.
+                    self.resetToPrepared()
                 } else {
-                    AppLog.write("pregen", "pregen pip start reset after timeout; tap to retry")
+                    self.teardown()
                     self.onFailure?("start-timeout")
                 }
             }
@@ -2819,58 +2697,99 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         startWatchdog = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
     }
-    /// Manual-tap recovery: returns true (and tears down) when
-    /// a requested start is stale (>4s, never confirmed), so
-    /// the caller falls through to a fresh start. Covers the
-    /// watchdog timer being suspended while backgrounded.
+
+    /// Explicit start refused while leaving: keep the
+    /// controller alive briefly so auto-inline can still
+    /// float the dummy layer on backgrounding. No second
+    /// hard start is issued. Grace expiry = real failure.
+    private func armAutoGrace(reason: String, failure: String = "auto-inline-timeout") {
+        guard autoGraceWork == nil else { return }
+        AppLog.write("pregen", "pregen pip auto-inline grace (\(reason)): waiting for system float, no hard retry")
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.autoGraceWork = nil
+                guard !self.willStartReceived, !self.isActive else { return }
+                if UIApplication.shared.applicationState == .active {
+                    self.resetToPrepared()
+                    return
+                }
+                AppLog.write("pregen", "pregen pip auto-inline grace expired, reporting failure; task continues")
+                self.teardown()
+                self.onFailure?(failure)
+            }
+        }
+        autoGraceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    /// Foreground return with an auto start still pending:
+    /// park back to prepared instead of popping or
+    /// destroying; next resign starts from prepared.
+    private func resetToPrepared() {
+        startWatchdog?.cancel(); startWatchdog = nil
+        autoGraceWork?.cancel(); autoGraceWork = nil
+        pendingStart = false
+        startRequested = false
+        startRequestedAt = nil
+        prepared = controller != nil
+        hostView?.alpha = 0.01
+        PiPArbiter.shared.noteTaskPiPStopped()
+        AppLog.write("pregen", "pregen pip reset to prepared (foreground return)")
+    }
+
+    /// Manual-tap recovery: a requested start stale >4s
+    /// with no confirmation is torn down so the caller
+    /// falls through to a fresh start. An auto start in
+    /// its auto-inline grace is NOT stuck.
     @discardableResult
     func recoverStuckStart() -> Bool {
         guard startRequested, !willStartReceived, !isActive,
+              autoGraceWork == nil,
               let at = startRequestedAt,
               Date().timeIntervalSince(at) > 4 else { return false }
         AppLog.write("pregen", "pregen pip stuck start force-reset age=\(String(format: "%.1f", Date().timeIntervalSince(at)))s \(stateDescription)")
-        timeoutRetries = 0
         teardown()
         return true
     }
+
     private func teardown() {
-        failRetryWork?.cancel(); failRetryWork = nil
-        stopTimerOnly()
         startWatchdog?.cancel(); startWatchdog = nil
+        autoGraceWork?.cancel(); autoGraceWork = nil
+        dummyWork?.cancel(); dummyWork = nil
+        dummyToken += 1
         pendingStart = false; startRequested = false
         prepared = false
-        // Build 50 (log 2026-12-24): every teardown path
-        // (failed / timeout / stop / yield) must release
-        // the arbiter slot and log task -> none; the
-        // failure path previously leaked owner=task.
+        // Every teardown path releases the arbiter slot.
         PiPArbiter.shared.noteTaskPiPStopped()
         willStartReceived = false; startRequestedAt = nil
         possibleObservation?.invalidate(); possibleObservation = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
         if isActive { controller?.stopPictureInPicture() }
-        controller = nil; layer = nil; timebase = nil
+        controller = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil; playerLayer = nil
         hostView?.removeFromSuperview(); hostView = nil
     }
-    func stop() {
-        timeoutRetries = 0
-        failRetries = 0
-        teardown()
-    }
-    /// Build 47: foreground return cancels a pending
-    /// AUTOMATIC failure retry (manual retries stay).
-    /// The retry work itself re-checks appState too,
-    /// in case it was scheduled after this call.
+
+    func stop() { teardown() }
+
+    /// Foreground return cancels a pending AUTOMATIC
+    /// start (manual starts stay). Parks to prepared so
+    /// the next resign is instant.
     func cancelAutoRetryOnForegroundReturn() {
-        guard startIsAuto, failRetryWork != nil else { return }
-        failRetryWork?.cancel(); failRetryWork = nil
-        failRetries = 0
-        AppLog.write("pregen", "pregen pip auto-retry cancelled on foreground return")
+        guard startIsAuto, pendingStart || startRequested, !isActive else { return }
+        resetToPrepared()
     }
-    /// Manual video PiP takeover: stop the generation PiP and
+
+    /// Manual video PiP takeover: stop the task PiP and
     /// run `startVideo` once the system has had a beat to
-    /// release the single PiP slot. Generation itself is
-    /// untouched (background task + download retries keep it).
+    /// release the single PiP slot. The task itself is
+    /// untouched.
     func yieldToVideoPiP(_ startVideo: @escaping () -> Void) {
-        guard isStartingOrActive else {
+        guard isStartingOrActive || isPrepared else {
             PiPArbiter.shared.noteTaskPiPStopped()
             startVideo(); return
         }
@@ -2880,38 +2799,46 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             startVideo()
         }
     }
+
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             guard pictureInPictureController === self.controller else { return }
-            // Never fade the host: PiP mirrors its alpha and
-            // the floating window goes black.
+            // Never fade the host: PiP mirrors its alpha.
             self.hostView?.alpha = 1
             if let host = self.hostView, let win = host.window {
                 win.insertSubview(host, at: 0)
             }
             self.willStartReceived = true
             self.prepared = false
-            self.failRetries = 0
+            self.pendingStart = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
-            self.timeoutRetries = 0
-            self.enqueueFrame()
-            AppLog.write("pregen", "pregen pip will start")
+            self.autoGraceWork?.cancel(); self.autoGraceWork = nil
+            PiPArbiter.shared.noteTaskPiPStarting()
+            self.player?.play()
+            AppLog.write("pregen", "pregen pip will start (dummy player)")
         }
     }
+
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             guard pictureInPictureController === self.controller else { return }
             self.willStartReceived = true
-            self.failRetries = 0
+            self.startRequested = true
             if let host = self.hostView, let win = host.window {
                 win.insertSubview(host, at: 0)
             }
             self.startWatchdog?.cancel(); self.startWatchdog = nil
+            self.autoGraceWork?.cancel(); self.autoGraceWork = nil
+            self.player?.play()
+            // No forced item swap during the float
+            // transition; throttled updates follow.
+            self.scheduleDummyUpdate()
             AppLog.write("pregen", "pregen pip did start active=\(pictureInPictureController.isPictureInPictureActive)")
         }
     }
+
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
@@ -2919,105 +2846,192 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             AppLog.write("pregen", "pregen pip will stop")
         }
     }
+
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
             guard pictureInPictureController === self.controller else { return }
             AppLog.write("pregen", "pregen pip did stop")
-            // Generation itself continues in PregenManager;
-            // only the floating window/host goes away. The
-            // controller still being ours means the user (or
-            // restore-to-app) closed it -- our own stop()
-            // nils the controller first, so it never lands
-            // here. Report it so auto-reopen respects it for
-            // this job instead of fighting the user.
+            // Controller still ours = user (or restore)
+            // closed it; our own stop() nils it first.
+            // Report so auto-reopen respects the manual
+            // close for this task round.
             let cb = self.onUserClosed
             self.stop()
             PiPArbiter.shared.noteTaskPiPStopped()
             cb?()
         }
     }
+
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
         let desc = "\((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)"
         Task { @MainActor in
             guard pictureInPictureController === self.controller else { return }
-            // PiP failure never cancels generation (build 28):
-            // only the floating window goes away; PregenManager
-            // + its background task + download retries continue.
-            AppLog.write("pregen", "pregen pip failed to start \(desc) appState=\(UIApplication.shared.applicationState.rawValue) failRetries=\(self.failRetries); generation continues")
-            // -1001 is often transient (start raced the
-            // foreground transition / previous PiP slot
-            // release). Retry a fresh controller up to 3
-            // times with backoff while still foreground;
-            // only then report failure for the task-page hint.
-            let pct = self.percent, ttl = self.title, win = self.lastWindow
-            let wasAuto = self.startIsAuto
-            let canRetry = self.failRetries < 3 && win != nil
-                && UIApplication.shared.applicationState != .background
-                && !PiPManager.shared.isStartingOrActive && !VLCEngine.anyPiPActive
-            let cb = self.onFailure
-            self.teardown()
-            if canRetry {
-                self.failRetries += 1
-                // Build 50: 0.8s landed the retry after
-                // backgrounding (appState=2, refused);
-                // retry inside the resign transition.
-                let delay = 0.25 * Double(self.failRetries)
-                AppLog.write("pregen", "pregen pip auto-retry after failure (\(self.failRetries)/3) delaySec=\(delay)")
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    // Build 47: an automatic keep-alive
-                    // retry must not pop the window in
-                    // the foreground (log 2026-12-23
-                    // 07:38:38 start from prepared at
-                    // appState=0 after resign failure).
-                    // Cancel and re-prepare instead, so
-                    // the next resign starts prepared.
-                    if wasAuto && UIApplication.shared.applicationState == .active {
-                        AppLog.write("pregen", "pregen pip auto-retry cancelled: back in foreground, not popping task pip")
-                        self.failRetries = 0
-                        self.prepare(percent: pct, title: ttl, in: win)
-                        return
-                    }
-                    if wasAuto && UIApplication.shared.applicationState == .background {
-                        // Build 50: a fresh PiP start from
-                        // the background is refused -1001;
-                        // do not burn it or race the
-                        // background-pause. Report failure;
-                        // next resign retries prepared.
-                        AppLog.write("pregen", "pregen pip auto-retry skipped: already backgrounded")
-                        self.failRetries = 0
-                        cb?(desc)
-                        return
-                    }
-                    guard !PiPManager.shared.isStartingOrActive,
-                          !VLCEngine.anyPiPActive else {
-                        AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
-                        return
-                    }
-                    self.start(percent: pct, title: ttl, in: win, auto: wasAuto)
-                }
-                self.failRetryWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-            } else if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
-                // Video PiP took the slot during backoff:
-                // no failure suppression; its stop reconciles.
-                self.failRetries = 0
-                AppLog.write("pregen", "pregen pip retry deferred: manual video pip priority")
+            AppLog.write("pregen", "pregen pip failed to start \(desc) appState=\(UIApplication.shared.applicationState.rawValue) auto=\(self.startIsAuto); task continues")
+            if self.startIsAuto && UIApplication.shared.applicationState != .active {
+                // Refused during the resign transition:
+                // keep the controller for auto-inline,
+                // issue NO second hard start (build 50
+                // log: background re-start also -1001).
+                self.armAutoGrace(reason: "explicit-start-refused", failure: desc)
             } else {
-                self.failRetries = 0
-                cb?(desc)
+                self.teardown()
+                self.onFailure?(desc)
             }
         }
     }
+
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         completionHandler(true)
     }
-    private func stopTimerOnly() { timer?.invalidate(); timer = nil }
+
+    // MARK: - Dummy loop video (progress burned into frames)
+
+    private func registerEndObserver() {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                guard let self, let item = note.object as? AVPlayerItem,
+                      item === self.player?.currentItem else { return }
+                self.player?.seek(to: .zero)
+                self.player?.play()
+            }
+        }
+    }
+
+    private static func dummyURL(flip: Bool) -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return dir.appendingPathComponent(flip ? "taskpip-dummy-b.mp4" : "taskpip-dummy-a.mp4")
+    }
+
+    private static func existingDummyURL() -> URL? {
+        [dummyURL(flip: false), dummyURL(flip: true)]
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .max { a, b in
+                let da = (try? FileManager.default.attributesOfItem(atPath: a.path)[.modificationDate] as? Date) ?? .distantPast
+                let db = (try? FileManager.default.attributesOfItem(atPath: b.path)[.modificationDate] as? Date) ?? .distantPast
+                return da < db
+            }
+    }
+
+    /// Regenerate the burned-progress loop, throttled to
+    /// at most one write per 1.5s; percent/title/detail
+    /// changes coalesce into the next write.
+    private func scheduleDummyUpdate(force: Bool = false) {
+        guard controller != nil else { return }
+        let elapsed = Date().timeIntervalSince(lastDummyRender)
+        if force || elapsed >= 1.5 {
+            renderDummy()
+            return
+        }
+        dummyDirty = true
+        guard dummyWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.dummyWork = nil
+                if self.dummyDirty { self.renderDummy() }
+            }
+        }
+        dummyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (1.5 - elapsed), execute: work)
+    }
+
+    private func renderDummy() {
+        guard controller != nil else { return }
+        dummyDirty = false
+        lastDummyRender = Date()
+        dummyToken += 1
+        let token = dummyToken
+        dummyFlip.toggle()
+        let url = Self.dummyURL(flip: dummyFlip)
+        let image = Self.renderCardImage(percent: percent, title: title, detail: detail)
+        let pct = percent
+        DispatchQueue.global(qos: .utility).async {
+            let ok = Self.writeDummyVideo(image: image, to: url)
+            Task { @MainActor in
+                guard let self, ok, token == self.dummyToken,
+                      let player = self.player else {
+                    if !ok { AppLog.write("pregen", "pregen pip dummy write failed percent=\(pct)") }
+                    return
+                }
+                player.replaceCurrentItem(with: AVPlayerItem(url: url))
+                self.registerEndObserver()
+                player.play()
+                AppLog.write("pregen", "pregen pip dummy frame swapped percent=\(pct) active=\(self.isActive)")
+                self.tryStart()
+            }
+        }
+    }
+
+    /// 2s, 12fps, 640x360 H.264 loop of the progress card.
+    nonisolated private static func writeDummyVideo(image: UIImage, to url: URL) -> Bool {
+        try? FileManager.default.removeItem(at: url)
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 640,
+            AVVideoHeightKey: 360,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 400_000,
+                AVVideoMaxKeyFrameIntervalKey: 12,
+            ],
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 640,
+                kCVPixelBufferHeightKey as String: 360,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            ])
+        guard writer.canAdd(input) else { return false }
+        writer.add(input)
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<24 {
+            while !input.isReadyForMoreMediaData {
+                if writer.status == .failed { return false }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            guard let buffer = pixelBuffer(from: image) else { return false }
+            let pts = CMTime(value: CMTimeValue(frame), timescale: 12)
+            if !adaptor.append(buffer, withPresentationTime: pts) { return false }
+        }
+        input.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        return writer.status == .completed
+    }
+
+    nonisolated private static func pixelBuffer(from image: UIImage) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
+                                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, 640, 360,
+                                  kCVPixelFormatType_32BGRA, attrs as CFDictionary,
+                                  &pb) == kCVReturnSuccess, let buffer = pb else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: 640, height: 360,
+                                  bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        ctx.translateBy(x: 0, y: 360); ctx.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(ctx)
+        image.draw(in: CGRect(x: 0, y: 0, width: 640, height: 360))
+        UIGraphicsPopContext()
+        return buffer
+    }
 
     private static func appIconImage() -> UIImage? {
         if let img = UIImage(named: "AppIcon") { return img }
@@ -3029,112 +3043,59 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         return nil
     }
 
-    private func enqueueFrame() {
-        guard let layer else { return }
-        let w = 640, h = 360
-        var pb: CVPixelBuffer?
-        let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
-                                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
-              let buffer = pb else { return }
-        CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: w, height: h,
-                                  bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
-        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        // CGContext origin is bottom-left; UIKit drawing is top-left.
-        // Flip vertically or the PiP frame renders upside down.
-        ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
-        // 16:9 task PiP (build 49): app icon left, 片名 /
-        // 总进度% / 速度 right, progress line along the bottom.
-        UIGraphicsPushContext(ctx)
-        let iconSide: CGFloat = 120
-        let iconRect = CGRect(x: 36, y: (CGFloat(h) - iconSide) / 2 - 20,
-                              width: iconSide, height: iconSide)
-        if let icon = Self.appIconImage() {
-            let clip = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
-            ctx.saveGState(); clip.addClip()
-            icon.draw(in: iconRect)
-            ctx.restoreGState()
-        } else {
-            // Fallback: white rounded square with a black Y, like
-            // the app icon, if the asset cannot be loaded.
-            let bg = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
-            UIColor.white.setFill(); bg.fill()
-            let y = "Y" as NSString
-            let yFont = UIFont.systemFont(ofSize: 58, weight: .bold)
-            let ySize = y.size(withAttributes: [.font: yFont])
-            y.draw(at: CGPoint(x: iconRect.midX - ySize.width / 2,
-                               y: iconRect.midY - ySize.height / 2),
-                   withAttributes: [.font: yFont, .foregroundColor: UIColor.black])
-        }
-        let textX = iconRect.maxX + 28
-        let textW = CGFloat(w) - textX - 28
-        let titleText = (title.isEmpty ? "任务进行中" : title) as NSString
-        let titleStyle = NSMutableParagraphStyle()
-        titleStyle.lineBreakMode = .byTruncatingTail
-        titleText.draw(in: CGRect(x: textX, y: 72, width: textW, height: 88),
-                       withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold),
-                                        .foregroundColor: UIColor.white,
-                                        .paragraphStyle: titleStyle])
-        let pctText = "\(percent)%" as NSString
-        pctText.draw(at: CGPoint(x: textX, y: 176),
-                     withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .bold),
-                                      .foregroundColor: UIColor.systemYellow])
-        if !detail.isEmpty {
-            let detailText = detail as NSString
-            detailText.draw(in: CGRect(x: textX, y: 240, width: textW, height: 40),
-                            withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .medium),
-                                             .foregroundColor: UIColor(white: 0.85, alpha: 1),
-                                             .paragraphStyle: titleStyle])
-        }
-        UIGraphicsPopContext()
-        ctx.setFillColor(UIColor.systemYellow.cgColor)
-        ctx.fill(CGRect(x: 0, y: CGFloat(h) - 10, width: CGFloat(w) * CGFloat(percent) / 100, height: 10))
-        var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                           imageBuffer: buffer, formatDescriptionOut: &format) == noErr,
-              let format else { return }
-        frameIndex += 1
-        let pts = timebase.map { CMTimebaseGetTime($0) } ?? CMTime(value: frameIndex, timescale: 2)
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 2),
-                                        presentationTimeStamp: pts,
-                                        decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
-                                                       formatDescription: format, sampleTiming: &timing,
-                                                       sampleBufferOut: &sample) == noErr,
-              let sample else { return }
-        CMSetAttachment(sample, key: kCMSampleAttachmentKey_DisplayImmediately,
-                        value: kCFBooleanTrue, attachmentMode: kCMAttachmentMode_ShouldNotPropagate)
-        if layer.status == .failed { layer.flush() }
-        layer.enqueue(sample)
-    }
-    // AVPictureInPictureSampleBufferPlaybackDelegate
-    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
-        // Keep the dummy playback genuinely playing:
-        // a paused timebase reads as not-playing to
-        // AVKit and the next start is refused.
-        Task { @MainActor in
-            if playing, let tb = self.timebase {
-                CMTimebaseSetRate(tb, rate: 1)
-                self.enqueueFrame()
+    /// 16:9 progress card: app icon left, 片名 / 总进度% /
+    /// 速度 right, progress line along the bottom. Burned
+    /// into the dummy loop frames.
+    private static func renderCardImage(percent: Int, title: String, detail: String) -> UIImage {
+        let size = CGSize(width: 640, height: 360)
+        return UIGraphicsImageRenderer(size: size).image { renderer in
+            let ctx = renderer.cgContext
+            UIColor.black.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let iconSide: CGFloat = 120
+            let iconRect = CGRect(x: 36, y: (size.height - iconSide) / 2 - 20,
+                                  width: iconSide, height: iconSide)
+            if let icon = appIconImage() {
+                let clip = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
+                ctx.saveGState(); clip.addClip()
+                icon.draw(in: iconRect)
+                ctx.restoreGState()
+            } else {
+                let bg = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
+                UIColor.white.setFill(); bg.fill()
+                let y = "Y" as NSString
+                let yFont = UIFont.systemFont(ofSize: 58, weight: .bold)
+                let ySize = y.size(withAttributes: [.font: yFont])
+                y.draw(at: CGPoint(x: iconRect.midX - ySize.width / 2,
+                                   y: iconRect.midY - ySize.height / 2),
+                       withAttributes: [.font: yFont, .foregroundColor: UIColor.black])
             }
-            AppLog.write("pregen", "pregen pip setPlaying=\(playing)")
+            let textX = iconRect.maxX + 28
+            let textW = size.width - textX - 28
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            let titleText = (title.isEmpty ? "任务进行中" : title) as NSString
+            titleText.draw(in: CGRect(x: textX, y: 72, width: textW, height: 88),
+                           withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold),
+                                            .foregroundColor: UIColor.white,
+                                            .paragraphStyle: style])
+            let pctText = "\(percent)%" as NSString
+            pctText.draw(at: CGPoint(x: textX, y: 176),
+                         withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .bold),
+                                          .foregroundColor: UIColor.systemYellow])
+            if !detail.isEmpty {
+                (detail as NSString).draw(
+                    in: CGRect(x: textX, y: 240, width: textW, height: 40),
+                    withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .medium),
+                                     .foregroundColor: UIColor(white: 0.85, alpha: 1),
+                                     .paragraphStyle: style])
+            }
+            UIColor.systemYellow.setFill()
+            ctx.fill(CGRect(x: 0, y: size.height - 10,
+                            width: size.width * CGFloat(max(0, min(100, percent))) / 100,
+                            height: 10))
         }
     }
-    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .zero, duration: CMTime(value: 3600, timescale: 1))
-    }
-    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { false }
-    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
-                                                didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController,
-                                                skipByInterval skipInterval: CMTime,
-                                                completion completionHandler: @escaping () -> Void) { completionHandler() }
 }
 
 /// Background pregeneration (build 17, user 2026-12-22):
@@ -3178,6 +3139,74 @@ final class PregenManager: ObservableObject {
     /// not open (video PiP occupying the slot, start
     /// failure, user closed it, auto disabled).
     @Published private(set) var pipNotice = ""
+    /// Build 51 (user): first time the user taps 生成字幕 --
+    /// never picked a model, or the picked model is not
+    /// downloaded -- present the model choice sheet instead of
+    /// silently downloading the default tier. The pending
+    /// action runs with the chosen model (remembered, synced
+    /// with Settings); cancelling generates nothing. Already
+    /// chosen + downloaded (or downloading) proceeds directly.
+    /// Host distinguishes the player fullScreenCover from the
+    /// root tab view so exactly one sheet presents.
+    enum ModelChoiceHost { case root, player }
+    @Published private(set) var modelChoiceHost: ModelChoiceHost?
+    @Published private(set) var modelChoiceInitial: WhisperModel = .base
+    private var pendingModelChoice: ((WhisperModel) -> Void)?
+
+    private func modelReady(_ model: WhisperModel) -> Bool {
+        switch WhisperKitModelManager.shared.states[model] {
+        case .downloaded, .downloading: return true
+        default:
+            // State cache may not have refreshed yet; a folder
+            // on disk is downloaded whatever the cache says.
+            return !WhisperKitModelManager.modelFolders(for: model).isEmpty
+        }
+    }
+
+    /// Returns true when generation may proceed now (action
+    /// already run with the intended model); false when the
+    /// choice sheet is being presented and the action is held.
+    @discardableResult
+    func gateModelChoice(intended: WhisperModel,
+                         host: ModelChoiceHost,
+                         forcePresent: Bool = false,
+                         action: @escaping (WhisperModel) -> Void) -> Bool {
+        if !forcePresent && WhisperModel.hasChosen && modelReady(intended) {
+            action(intended)
+            return true
+        }
+        if pendingModelChoice != nil {
+            AppLog.write("pregen", "model choice pending action replaced")
+        }
+        pendingModelChoice = action
+        modelChoiceInitial = intended
+        WhisperKitModelManager.shared.refresh()
+        AppLog.write("pregen", "model choice presented intended=\(intended.rawValue) hasChosen=\(WhisperModel.hasChosen) ready=\(modelReady(intended))")
+        // The player 字幕 menu sheet is dismissing as this is
+        // tapped; presenting in the same beat is dropped by
+        // SwiftUI, so present after the dismissal settles.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.pendingModelChoice != nil else { return }
+            self.modelChoiceHost = host
+        }
+        return false
+    }
+
+    func confirmModelChoice(_ model: WhisperModel) {
+        guard let action = pendingModelChoice else { return }
+        pendingModelChoice = nil
+        modelChoiceHost = nil
+        WhisperModel.choose(model)
+        AppLog.write("pregen", "model choice confirmed model=\(model.rawValue) downloaded=\(modelReady(model))")
+        action(model)
+    }
+
+    func cancelModelChoice() {
+        guard pendingModelChoice != nil else { return }
+        pendingModelChoice = nil
+        modelChoiceHost = nil
+        AppLog.write("pregen", "model choice cancelled, nothing generated")
+    }
     /// Job (generation id) whose auto PiP failed or was
     /// closed by the user: do not auto-reopen for that
     /// job in this foreground session; manual tap or the
@@ -3545,13 +3574,22 @@ final class PregenManager: ObservableObject {
     /// Continue the retained task (retry, reusing any local
     /// track) / regenerate from scratch (force overwrite) /
     /// cancel and drop it. User chooses (build 27).
-    func continueRetained() { restartRetained(force: false) }
-    func regenerateRetained() { restartRetained(force: true) }
-    private func restartRetained(force: Bool) {
+    func continueRetained(fromPlayer: Bool = false) {
+        restartRetained(force: false, fromPlayer: fromPlayer)
+    }
+    func regenerateRetained(fromPlayer: Bool = false) {
+        restartRetained(force: true, fromPlayer: fromPlayer)
+    }
+    private func restartRetained(force: Bool, fromPlayer: Bool) {
         guard retainedFailed, !generating, let item = pendingItem else { return }
-        AppLog.write("pregen", "retained task \(force ? "regenerate" : "continue") title=\(title)")
-        _ = start(item: item, videoID: videoID, lang: pendingLang,
-                  target: pendingTarget, model: pendingModel, force: force)
+        let vid = videoID, lang = pendingLang, target = pendingTarget
+        gateModelChoice(intended: pendingModel,
+                        host: fromPlayer ? .player : .root) { [weak self] model in
+            guard let self else { return }
+            AppLog.write("pregen", "retained task \(force ? "regenerate" : "continue") model=\(model.rawValue) title=\(self.title)")
+            _ = self.start(item: item, videoID: vid, lang: lang,
+                           target: target, model: model, force: force)
+        }
     }
     func dismissRetained() {
         guard retainedFailed, !generating else { return }
@@ -3711,10 +3749,21 @@ final class PregenManager: ObservableObject {
     /// say so instead of silently doing nothing.
     func redoFailed(_ rec: TaskRecord) {
         guard rec.status == "失败" else { return }
-        let model = rec.modelRaw.flatMap(WhisperModel.init(rawValue:))
+        let intended = rec.modelRaw.flatMap(WhisperModel.init(rawValue:))
             ?? WhisperModel.allCases.first {
                 rec.model.hasPrefix($0.rawValue.capitalized)
             } ?? WhisperModel.selected
+        // Gate before any record mutation: cancelling the
+        // choice sheet must leave the failed row untouched.
+        if generating {
+            performRedo(rec, model: intended)
+            return
+        }
+        gateModelChoice(intended: intended, host: .root) { [weak self] model in
+            self?.performRedo(rec, model: model)
+        }
+    }
+    private func performRedo(_ rec: TaskRecord, model: WhisperModel) {
         var item: BatchItem?
         if let url = rec.url {
             item = BatchItem(
@@ -3754,7 +3803,7 @@ final class PregenManager: ObservableObject {
             return
         }
         AppLog.write("pregen", "redo failed task queued model=\(model.rawValue) title=\(redo.title)")
-        startBatch([redo])
+        startBatch([redo], modelChoiceResolved: true)
     }
     /// Clear-completed icon beside the 生成任务 title
     /// (build 40, user asked): removes only 已完成 rows.
@@ -3921,14 +3970,43 @@ final class PregenManager: ObservableObject {
 
     /// Entry from the list bridge. Appends to a running batch;
     /// waits behind a single generation / retained task.
-    func startBatch(_ items: [BatchItem]) {
-        guard !items.isEmpty else { return }
+    /// Returns false when held for the first-generation model
+    /// choice (nothing queued yet; cancelling queues nothing).
+    @discardableResult
+    func startBatch(_ items: [BatchItem],
+                    modelChoiceResolved: Bool = false) -> Bool {
+        guard !items.isEmpty else { return false }
+        if !modelChoiceResolved {
+            let intended = items.first?.model
+                .flatMap(WhisperModel.init(rawValue:))
+                ?? WhisperModel.selected
+            let distinct = Set(items.map {
+                $0.model.flatMap(WhisperModel.init(rawValue:))
+                    ?? WhisperModel.selected
+            })
+            if !WhisperModel.hasChosen
+                || distinct.contains(where: { !modelReady($0) }) {
+                // forcePresent: a mixed-model batch can need the
+                // sheet even when the intended tier is ready.
+                gateModelChoice(intended: intended, host: .root,
+                                forcePresent: true) { [weak self] model in
+                    guard let self else { return }
+                    var resolved = items
+                    for i in resolved.indices {
+                        resolved[i].model = model.rawValue
+                    }
+                    self.startBatch(resolved, modelChoiceResolved: true)
+                }
+                return false
+            }
+        }
         batchQueue.append(contentsOf: items)
         batchTotal += items.count
         batchActive = true
         persistBatch()
         AppLog.write("pregen", "batch queued +\(items.count) total=\(batchTotal) remaining=\(batchQueue.count)")
         advanceBatch()
+        return true
     }
 
     private func batchLang(for item: BatchItem) -> String {
@@ -4787,7 +4865,14 @@ final class PregenManager: ObservableObject {
     /// manual video PiP, key window present). Never
     /// floats anything by itself.
     private func prepareAutoPiP() {
+        // Build 51: the dummy player auto-floats on
+        // backgrounding (auto-inline), so a manually
+        // closed window must not even be prepared --
+        // preparing would reopen it against the manual
+        // close. Failure suppression still prepares: it
+        // lifts at resign and enterPiP re-checks.
         guard taskPiPActive,
+              pipManualClosedGeneration != generation,
               UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true,
               !PregenPiPManager.shared.isStartingOrActive,
               !PiPManager.shared.isStartingOrActive,
@@ -5861,6 +5946,17 @@ struct LivePlayerView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        // Build 51 first-generation model choice (player host).
+        .sheet(isPresented: Binding(
+            get: { pregenManager.modelChoiceHost == .player },
+            set: { if !$0 { pregenManager.cancelModelChoice() } })) {
+            WhisperModelChoiceView(
+                initial: pregenManager.modelChoiceInitial,
+                onChoose: { pregenManager.confirmModelChoice($0) },
+                onCancel: { pregenManager.cancelModelChoice() })
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showEpisodes) {
             NavigationStack {
                 List(Array(items.enumerated()), id: \.offset) { i, it in
@@ -6543,11 +6639,11 @@ struct LivePlayerView: View {
                                 .font(.caption).foregroundColor(.secondary).lineLimit(2)
                         }
                         HStack(spacing: 16) {
-                            Button("继续生成") { pregenManager.continueRetained() }
+                            Button("继续生成") { pregenManager.continueRetained(fromPlayer: true) }
                                 .font(.footnote.weight(.semibold))
                                 .frame(minHeight: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
-                            Button("重新生成") { pregenManager.regenerateRetained() }
+                            Button("重新生成") { pregenManager.regenerateRetained(fromPlayer: true) }
                                 .font(.footnote.weight(.semibold))
                                 .frame(minHeight: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
@@ -6848,9 +6944,39 @@ struct LivePlayerView: View {
             waitHint = "语言判断中，稍后再生成字幕"
             return
         }
+        // Build 51: exact-key local hit needs no model at all;
+        // anything that will actually generate goes through
+        // the first-generation model choice gate.
+        let selected = WhisperModel.selected
+        let localHit = !force && PregenSubtitleCache.load(
+            key: PregenSubtitleCache.key(
+                videoID: pregenVideoID, lang: effectiveLang,
+                target: targetLanguage, model: selected)) != nil
+        if pregenManager.generating || localHit {
+            beginPregen(model: selected, force: force)
+            return
+        }
+        let heldItem = item, heldVideoID = pregenVideoID
+        let heldLang = effectiveLang, heldTarget = targetLanguage
+        pregenManager.gateModelChoice(intended: selected,
+                                      host: .player) { [weak self] model in
+            // The player may have moved to another video while
+            // the sheet was up; generate for the tapped video
+            // regardless, through the background manager.
+            if let self, self.pregenVideoID == heldVideoID {
+                self.beginPregen(model: model, force: force)
+            } else {
+                _ = PregenManager.shared.start(
+                    item: heldItem, videoID: heldVideoID,
+                    lang: heldLang, target: heldTarget,
+                    model: model, force: force)
+            }
+        }
+    }
+    private func beginPregen(model: WhisperModel, force: Bool) {
         let ok = pregenManager.start(
             item: item, videoID: pregenVideoID, lang: effectiveLang,
-            target: targetLanguage, model: WhisperModel.selected,
+            target: targetLanguage, model: model,
             force: force)
         if !ok {
             waitHint = pregenManager.errorText

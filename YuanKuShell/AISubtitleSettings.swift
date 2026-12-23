@@ -1,5 +1,6 @@
 import SwiftUI
 import Speech
+import UniformTypeIdentifiers
 #if canImport(Translation)
 import Translation
 #endif
@@ -178,6 +179,8 @@ struct AISubtitleSettingsView: View {
     @State private var states: [String: AIModelState] = [:]
     @State private var downloading: Set<String> = []
     @State private var alertMessage: String?
+    @ObservedObject private var kitModels = WhisperKitModelManager.shared
+    @State private var kitDeleteCandidate: WhisperModel?
     #if canImport(Translation)
     @State private var prepareConfig: TranslationSession.Configuration?
     @State private var preparingLanguage: String?
@@ -250,6 +253,8 @@ struct AISubtitleSettingsView: View {
                                 HStack(spacing: 10) {
                                     Button {
                                         whisperModelRaw = model.rawValue
+                                        UserDefaults.standard.set(
+                                            true, forKey: "whisperModelChosen")
                                     } label: {
                                         Image(systemName: whisperModelRaw == model.rawValue
                                               ? "checkmark.circle.fill" : "circle")
@@ -268,8 +273,10 @@ struct AISubtitleSettingsView: View {
                                         Text(model.displayName).font(.body)
                                         Text("\(model.approxSize) · \(model.note)")
                                             .higFootnote()
+                                        kitModelStatus(model)
                                     }
                                     Spacer()
+                                    kitModelAction(model)
                                 }
                             }
                             Text("模型从 HuggingFace 下载（大陆自动切镜像源），只存本机；MIT 许可。")
@@ -306,7 +313,25 @@ struct AISubtitleSettingsView: View {
             }
             .sensoryFeedback(.selection, trigger: enabledLanguagesRaw)
             .sensoryFeedback(.selection, trigger: whisperModelRaw)
-            .task { await refreshStates() }
+            .task { await refreshStates(); kitModels.refresh() }
+            .confirmationDialog(
+                kitDeleteCandidate.map { "删除 \($0.displayName) 模型？" } ?? "",
+                isPresented: Binding(
+                    get: { kitDeleteCandidate != nil },
+                    set: { if !$0 { kitDeleteCandidate = nil } }),
+                titleVisibility: .visible) {
+                Button("删除模型", role: .destructive) {
+                    if let model = kitDeleteCandidate {
+                        Task { await kitModels.deleteModel(model) }
+                    }
+                    kitDeleteCandidate = nil
+                }
+                Button("取消", role: .cancel) { kitDeleteCandidate = nil }
+            } message: {
+                if let model = kitDeleteCandidate {
+                    Text(kitDeleteMessage(model))
+                }
+            }
             .onChange(of: targetLanguage) { _ in
                 // Translation-model state is per target script.
                 states = [:]
@@ -331,6 +356,62 @@ struct AISubtitleSettingsView: View {
                 await refreshStates()
             }
             #endif
+        }
+    }
+
+
+    // MARK: - WhisperKit model management (build 51)
+
+    private func kitDeleteMessage(_ model: WhisperModel) -> String {
+        var size = model.approxSize
+        if case .downloaded(let bytes) = kitModels.states[model] {
+            size = ByteCountFormatter.string(
+                fromByteCount: bytes, countStyle: .file)
+        }
+        if whisperModelRaw == model.rawValue {
+            return "这是当前选中的模型。删除后释放约 \(size)，下次生成字幕会重新下载。"
+        }
+        return "删除后释放约 \(size)，需要时可重新下载。"
+    }
+
+    @ViewBuilder
+    private func kitModelStatus(_ model: WhisperModel) -> some View {
+        switch kitModels.states[model] ?? .notDownloaded {
+        case .notDownloaded:
+            Text("未下载").higFootnote()
+        case .downloading(let percent, let speed, let host):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: Double(percent), total: 100)
+                Text("下载中 \(percent)% · \(String(format: "%.1f", speed)) MB/s · \(host == "hf-mirror.com" ? "镜像源" : "官方源")")
+                    .higFootnote()
+            }
+        case .downloaded(let bytes):
+            Text("已下载 · 占用 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                .higFootnote()
+        case .failed(let reason):
+            Text("下载失败：\(reason)").higFootnote()
+        }
+    }
+
+    @ViewBuilder
+    private func kitModelAction(_ model: WhisperModel) -> some View {
+        switch kitModels.states[model] ?? .notDownloaded {
+        case .notDownloaded:
+            Button("下载") { kitModels.startDownload(model) }
+                .higTouchTarget()
+        case .downloading:
+            Button("取消", role: .cancel) {
+                kitModels.cancelDownload(model)
+            }
+            .higTouchTarget()
+        case .downloaded:
+            Button("删除", role: .destructive) {
+                kitDeleteCandidate = model
+            }
+            .higTouchTarget()
+        case .failed:
+            Button("重试") { kitModels.startDownload(model) }
+                .higTouchTarget()
         }
     }
 
@@ -554,6 +635,114 @@ struct AISubtitleSettingsView: View {
 
 }
 
+/// Build 51 (user): first-generation model choice. Shown
+/// when the user taps 生成字幕 having never picked a tier,
+/// or the picked tier is not downloaded yet -- instead of
+/// silently downloading the default. Each tier shows size,
+/// speed/accuracy note and real download state; confirming
+/// remembers the pick (Settings syncs via whisperModel) and
+/// generation starts, downloading first if needed. Cancel
+/// generates nothing.
+struct WhisperModelChoiceView: View {
+    var initial: WhisperModel
+    var onChoose: (WhisperModel) -> Void
+    var onCancel: () -> Void
+    @State private var picked: WhisperModel
+    @ObservedObject private var kitModels = WhisperKitModelManager.shared
+
+    init(initial: WhisperModel,
+         onChoose: @escaping (WhisperModel) -> Void,
+         onCancel: @escaping () -> Void) {
+        self.initial = initial
+        self.onChoose = onChoose
+        self.onCancel = onCancel
+        _picked = State(initialValue: initial)
+    }
+
+    private func statusText(_ model: WhisperModel) -> String {
+        switch kitModels.states[model] ?? .notDownloaded {
+        case .notDownloaded: return "未下载"
+        case .downloading(let percent, _, _):
+            return "下载中 \(percent)%"
+        case .downloaded(let bytes):
+            return "已下载 · 占用 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+        case .failed: return "下载失败，可重试"
+        }
+    }
+    private var pickedDownloaded: Bool {
+        if case .downloaded = kitModels.states[picked] { return true }
+        return false
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("生成字幕需要先把识别模型下载到本机，只下载一次。模型越大精度越高，生成越慢、越耗电。")
+                        .higFootnote()
+                    ForEach(WhisperModel.allCases) { model in
+                        Button {
+                            picked = model
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: picked == model
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(picked == model
+                                                     ? Color.accentColor
+                                                     : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.displayName)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Text("\(model.approxSize) · \(model.note)")
+                                        .higFootnote()
+                                    Text(statusText(model))
+                                        .higFootnote()
+                                }
+                                Spacer()
+                            }
+                            .padding(12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(Color.secondary.opacity(
+                                        picked == model ? 0.16 : 0.08)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("选择 \(model.displayName) 模型，\(model.approxSize)，\(statusText(model))")
+                        .accessibilityAddTraits(picked == model
+                                                ? AccessibilityTraits.isSelected
+                                                : AccessibilityTraits())
+                    }
+                    Button {
+                        onChoose(picked)
+                    } label: {
+                        Text(pickedDownloaded
+                             ? "用此模型生成"
+                             : "下载并生成（\(picked.approxSize)）")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Text("选定后记住，之后点生成字幕直接生成；可在设置 › AI 字幕更改或删除模型。")
+                        .higFootnote()
+                }
+                .padding(20)
+            }
+            .navigationTitle("选择字幕模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onCancel() }
+                }
+            }
+            .sensoryFeedback(.selection, trigger: picked)
+            .task { kitModels.refresh() }
+        }
+    }
+}
+
 /// 设置 › 字幕管理: manage page only (no auto switch).
 /// Generation happens solely from the player's 生成字幕 button;
 /// normal playback always uses Apple streaming realtime.
@@ -577,6 +766,11 @@ struct PregenSubtitleManageView: View {
     @State private var shareURLs: [URL] = []
     @State private var confirmBatchDelete = false
     @State private var confirmClearAll = false
+    // Build 51: subtitle archive backup/import.
+    @ObservedObject private var archiveStore =
+        SubtitleArchiveStore.shared
+    @State private var importingArchive = false
+    @State private var assignTrack: SubtitleArchiveTrack?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -629,6 +823,57 @@ struct PregenSubtitleManageView: View {
             Section {
                 Text("字幕只在播放器点「生成字幕」时生成，保存在本机。")
                     .higFootnote()
+            }
+            Section {
+                if !localTracks.isEmpty,
+                   let backup = SubtitleArchiveIO.export(
+                    entries: localTracks,
+                    name: "源库字幕备份") {
+                    ShareLink(item: backup) {
+                        Label {
+                            Text("备份全部字幕（\(localTracks.count) 部）").foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "archivebox").foregroundStyle(.tint)
+                        }
+                    }
+                }
+                Button {
+                    importingArchive = true
+                } label: {
+                    Label {
+                        Text("导入字幕存档 / SRT").foregroundStyle(.primary)
+                    } icon: {
+                        Image(systemName: "square.and.arrow.down").foregroundStyle(.tint)
+                    }
+                }
+            } header: {
+                Text("备份与分享")
+            } footer: {
+                Text("存档自带视频指纹，分享给其他源库用户可自动匹配视频；也可以从文件、微信、隔空投送分享进源库。")
+            }
+            if !archiveStore.unmatched.isEmpty {
+                Section("未匹配字幕（\(archiveStore.unmatched.count)）") {
+                    ForEach(archiveStore.unmatched) { track in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(track.fingerprint.title)
+                                    .lineLimit(2)
+                                Text("\(track.cues.count) 句 · 待配视频")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("配视频") {
+                                assignTrack = track
+                            }
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                archiveStore.deleteUnmatched(track)
+                            }
+                        }
+                    }
+                }
             }
             Section {
                 if localTracks.isEmpty {
@@ -735,11 +980,20 @@ struct PregenSubtitleManageView: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     ShareLink(items: shareURLs) {
-                        Label("分享", systemImage: "square.and.arrow.up")
+                        Label("分享 SRT", systemImage: "square.and.arrow.up")
                             .higTouchTarget()
                     }
                     .disabled(shareURLs.isEmpty)
                     .accessibilityLabel("分享所选 \(selected.count) 部字幕 SRT")
+                    if let archive = SubtitleArchiveIO.export(
+                        entries: selectedEntries,
+                        name: "源库字幕存档") {
+                        ShareLink(item: archive) {
+                            Label("存档", systemImage: "archivebox")
+                                .higTouchTarget()
+                        }
+                        .accessibilityLabel("分享所选 \(selected.count) 部字幕存档")
+                    }
                     Button(role: .destructive) {
                         confirmBatchDelete = true
                     } label: {
@@ -780,6 +1034,21 @@ struct PregenSubtitleManageView: View {
             Text("只删除本机字幕文件，不影响视频和服务端。")
         }
         .task { refreshLocal() }
+        .fileImporter(
+            isPresented: $importingArchive,
+            allowedContentTypes: [.yuankuSubtitles, .data],
+            allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result,
+               let url = urls.first {
+                archiveStore.handle(url: url)
+            }
+        }
+        .sheet(item: $assignTrack) { track in
+            SubtitleManualAssignView(track: track)
+        }
+        .onChange(of: archiveStore.unmatched.count) {
+            refreshLocal()
+        }
     }
 
     @ViewBuilder
@@ -808,6 +1077,20 @@ struct PregenSubtitleManageView: View {
                 }
                 .accessibilityLabel("分享字幕 SRT")
                 .accessibilityHint(trackTitle(entry))
+                .contextMenu {
+                    if let archive = SubtitleArchiveIO.export(
+                        entries: [entry],
+                        name: trackTitle(entry)) {
+                        ShareLink(item: archive) {
+                            Label("分享源库存档（带指纹）",
+                                  systemImage: "archivebox")
+                        }
+                    }
+                    ShareLink(item: srt) {
+                        Label("分享 SRT",
+                              systemImage: "doc.text")
+                    }
+                }
             }
         }
         .frame(minHeight: 44)
