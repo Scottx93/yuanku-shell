@@ -5933,7 +5933,7 @@ struct LivePlayerView: View {
                         Button("关闭") { showMoreMenu = false }
                     }
                 }
-                .confirmationDialog("删除本视频的全部本机字幕？",
+                .bottomConfirmationDialog("删除本视频的全部本机字幕？",
                                     isPresented: $showDeleteSubtitleConfirm,
                                     titleVisibility: .visible) {
                     Button("删除本视频字幕", role: .destructive) {
@@ -6691,7 +6691,7 @@ struct LivePlayerView: View {
                         .padding(.horizontal, 20).padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .confirmationDialog("删除本视频的全部本机字幕？",
+                    .bottomConfirmationDialog("删除本视频的全部本机字幕？",
                                         isPresented: $showDeleteSubtitleConfirm,
                                         titleVisibility: .visible) {
                         Button("删除本视频字幕", role: .destructive) {

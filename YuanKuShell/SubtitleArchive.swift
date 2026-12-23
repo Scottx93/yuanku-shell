@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import CryptoKit
 import UniformTypeIdentifiers
+import Network
 
 // Build 51: subtitle archive export/import/share.
 // A .yksub archive carries generated cues plus a video
@@ -30,6 +31,9 @@ struct SubtitleFingerprint: Codable, Equatable {
     static func extractCode(from text: String) -> String? {
         let patterns = [
             #"(?i)FC2[-_ ]?PPV[-_ ]?(\d{5,})"#,
+            // Library naming "FC2 FC5019078" / bare "FC5019078".
+            #"(?i)\bFC2[-_ ]FC(\d{5,})\b"#,
+            #"(?i)\bFC(\d{6,})\b"#,
             #"(?i)\b([A-Z]{2,6})[-_ ](\d{2,5})\b"#,
             #"(?i)\b([A-Z]{3,6})(\d{3,5})\b"#,
         ]
@@ -39,7 +43,7 @@ struct SubtitleFingerprint: Codable, Equatable {
                     in: text,
                     range: NSRange(text.startIndex..., in: text))
             else { continue }
-            if i == 0, let r = Range(m.range(at: 1), in: text) {
+            if i <= 2, let r = Range(m.range(at: 1), in: text) {
                 return "FC2-" + String(text[r])
             }
             if let a = Range(m.range(at: 1), in: text),
@@ -254,12 +258,87 @@ final class SubtitleArchiveStore: ObservableObject {
         return dir.appendingPathComponent("unmatched.json")
     }
 
+    private let pathMonitor = NWPathMonitor()
+    private var lastPathSatisfied = false
+    private var rematching = false
+
     init() {
         if let data = try? Data(contentsOf: unmatchedURL),
            let tracks = try? JSONDecoder().decode(
             [SubtitleArchiveTrack].self, from: data) {
             unmatched = tracks
         }
+        // Server/SMB usually becomes reachable when the network
+        // path changes (VPN up, back on home Wi-Fi): re-run
+        // fingerprint matching for unmatched tracks then.
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in
+                guard let self else { return }
+                let recovered = satisfied && !self.lastPathSatisfied
+                self.lastPathSatisfied = satisfied
+                if recovered, !self.unmatched.isEmpty {
+                    AppLog.write("subtitle-archive",
+                                 "network recovered, rematch unmatched=\(self.unmatched.count)")
+                    await self.rematchUnmatched(reason: "network")
+                }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(
+            label: "yuanku.subtitle-archive.path"))
+    }
+
+    /// Re-run matching for stored unmatched tracks (page open /
+    /// network recovery). Unique high-score hit (code/hash/name)
+    /// auto-assigns; suspects and conflicts stay unmatched for
+    /// manual confirmation, never silently overwritten.
+    func rematchUnmatched(reason: String) async {
+        guard !unmatched.isEmpty, !rematching else { return }
+        rematching = true
+        defer { rematching = false }
+        await refreshKnownRels()
+        var matched = 0
+        for var track in unmatched {
+            if track.fingerprint.code == nil {
+                track.fingerprint.code = SubtitleFingerprint
+                    .extractCode(from: track.fingerprint.fileName
+                                 + " " + track.fingerprint.title)
+            }
+            let fp = track.fingerprint
+            var exactRel: String?
+            if let rel = fp.rel, knownRels.contains(rel) {
+                exactRel = rel
+            } else {
+                let ranked = knownRels
+                    .map { ($0, score(fp, rel: $0)) }
+                    .filter { $0.1 >= 60 }
+                    .sorted { $0.1 > $1.1 }
+                if let top = ranked.first,
+                   ranked.count == 1 || ranked[1].1 < top.1 {
+                    exactRel = top.0
+                } else if !ranked.isEmpty {
+                    AppLog.write("subtitle-archive",
+                                 "rematch suspect \(fp.fileName) candidates=\(ranked.count) top=\(ranked[0].1)")
+                    continue
+                }
+            }
+            guard let rel = exactRel else {
+                AppLog.write("subtitle-archive",
+                             "rematch no-hit \(fp.fileName) code=\(fp.code ?? "-") known=\(knownRels.count)")
+                continue
+            }
+            if existingKey(track: track, rel: rel) != nil {
+                AppLog.write("subtitle-archive",
+                             "rematch conflict keep-unmatched \(fp.fileName) rel=\(rel)")
+                continue
+            }
+            save(track: track, rel: rel)
+            matched += 1
+            AppLog.write("subtitle-archive",
+                         "rematch auto-matched \(fp.fileName) -> \(rel)")
+        }
+        AppLog.write("subtitle-archive",
+                     "rematch done reason=\(reason) matched=\(matched) left=\(unmatched.count)")
     }
 
     private func persistUnmatched() {

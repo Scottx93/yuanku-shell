@@ -279,7 +279,7 @@ struct AISubtitleSettingsView: View {
                                     kitModelAction(model)
                                 }
                             }
-                            Text("模型从 HuggingFace 下载（大陆自动切镜像源），只存本机；MIT 许可。")
+                            Text("模型优先从镜像源下载，失败自动切官方源，只存本机；MIT 许可。")
                                 .higFootnote()
                         }
                     }
@@ -314,7 +314,7 @@ struct AISubtitleSettingsView: View {
             .sensoryFeedback(.selection, trigger: enabledLanguagesRaw)
             .sensoryFeedback(.selection, trigger: whisperModelRaw)
             .task { await refreshStates(); kitModels.refresh() }
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 kitDeleteCandidate.map { "删除 \($0.displayName) 模型？" } ?? "",
                 isPresented: Binding(
                     get: { kitDeleteCandidate != nil },
@@ -400,9 +400,14 @@ struct AISubtitleSettingsView: View {
             Button("下载") { kitModels.startDownload(model) }
                 .higTouchTarget()
         case .downloading:
-            Button("取消", role: .cancel) {
+            // Build 52: plain button (no .cancel role, whose
+            // semantics belong to dialogs) with its own hit
+            // area beside the selection button; the manager
+            // resets the row to 未下载 immediately on tap.
+            Button("取消") {
                 kitModels.cancelDownload(model)
             }
+            .buttonStyle(.borderless)
             .higTouchTarget()
         case .downloaded:
             Button("删除", role: .destructive) {
@@ -831,21 +836,27 @@ struct PregenSubtitleManageView: View {
                     name: "源库字幕备份") {
                     ShareLink(item: backup) {
                         Label {
-                            Text("备份全部字幕（\(localTracks.count) 部）").foregroundStyle(.primary)
+                            Text("备份全部字幕（\(localTracks.count) 部）")
+                                .foregroundStyle(.primary)
                         } icon: {
-                            Image(systemName: "archivebox").foregroundStyle(.tint)
+                            Image(systemName: "archivebox")
+                                .foregroundStyle(Color.accentColor)
                         }
                     }
+                    .tint(.primary)
                 }
                 Button {
                     importingArchive = true
                 } label: {
                     Label {
-                        Text("导入字幕存档 / SRT").foregroundStyle(.primary)
+                        Text("导入字幕存档 / SRT")
+                            .foregroundStyle(.primary)
                     } icon: {
-                        Image(systemName: "square.and.arrow.down").foregroundStyle(.tint)
+                        Image(systemName: "square.and.arrow.down")
+                            .foregroundStyle(Color.accentColor)
                     }
                 }
+                .tint(.primary)
             } header: {
                 Text("备份与分享")
             } footer: {
@@ -1008,7 +1019,7 @@ struct PregenSubtitleManageView: View {
             }
         }
         .sensoryFeedback(.selection, trigger: selected)
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "删除所选 \(selected.count) 部本机字幕？",
             isPresented: $confirmBatchDelete, titleVisibility: .visible) {
             Button("删除 \(selected.count) 部", role: .destructive) {
@@ -1022,7 +1033,7 @@ struct PregenSubtitleManageView: View {
         } message: {
             Text("只删除本机字幕文件，不影响视频和服务端。")
         }
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "清空全部 \(localTracks.count) 部本机字幕？",
             isPresented: $confirmClearAll, titleVisibility: .visible) {
             Button("清空", role: .destructive) {
@@ -1033,7 +1044,11 @@ struct PregenSubtitleManageView: View {
         } message: {
             Text("只删除本机字幕文件，不影响视频和服务端。")
         }
-        .task { refreshLocal() }
+        .task {
+            refreshLocal()
+            await archiveStore.rematchUnmatched(reason: "page-open")
+            refreshLocal()
+        }
         .fileImporter(
             isPresented: $importingArchive,
             allowedContentTypes: [.yuankuSubtitles, .data],

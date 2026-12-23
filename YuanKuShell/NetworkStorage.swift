@@ -161,7 +161,7 @@ struct YuanKuAddView: View {
         }
         .navigationTitle("源库")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("清除已保存的源库地址？",
+        .bottomConfirmationDialog("清除已保存的源库地址？",
                             isPresented: $showClearConfirm,
                             titleVisibility: .visible) {
             Button("清除地址", role: .destructive) { serverURL = ""; draft = "" }
@@ -377,7 +377,7 @@ struct LocalFilesView: View {
                 ? "已添加文件夹：\(u.lastPathComponent)（在「文件」里打开）" : "添加文件夹失败"
         }
         .onAppear { docs = Self.listDocs(); docsLoaded = true }
-        .confirmationDialog("移除「\(pendingFolderRemove?.name ?? "")」？",
+        .bottomConfirmationDialog("移除「\(pendingFolderRemove?.name ?? "")」？",
             isPresented: Binding(
             get: { pendingFolderRemove != nil },
             set: { if !$0 { pendingFolderRemove = nil } }),
@@ -390,7 +390,7 @@ struct LocalFilesView: View {
         } message: {
             Text("只从文件列表移除，不删除文件夹里的任何文件。")
         }
-        .confirmationDialog(pendingAction?.isDeleteFile == true ? "删除文件？" : "删除记录？",
+        .bottomConfirmationDialog(pendingAction?.isDeleteFile == true ? "删除文件？" : "删除记录？",
             isPresented: Binding(
             get: { pendingAction != nil },
             set: { if !$0 { pendingAction = nil } }),

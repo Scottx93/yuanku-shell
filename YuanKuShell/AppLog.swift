@@ -87,7 +87,7 @@ struct AppLogView: View {
             .navigationTitle("App 日志")
             .navigationBarTitleDisplayMode(.inline)
             .sensoryFeedback(.success, trigger: copied) { _, new in new }
-            .confirmationDialog("清空 App 日志？",
+            .bottomConfirmationDialog("清空 App 日志？",
                                 isPresented: $showClearConfirm,
                                 titleVisibility: .visible) {
                 Button("清空日志", role: .destructive) { log.clear(); copied = false }

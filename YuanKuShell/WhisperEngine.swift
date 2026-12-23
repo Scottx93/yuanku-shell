@@ -96,12 +96,18 @@ enum WhisperModel: String, CaseIterable, Identifiable {
 /// where the official host is not. WhisperKit model downloads
 /// try the last-successful source first and fall back to the
 /// other on failure; both failing is reported as such.
+/// Build 52: with no recorded success the mirror goes first
+/// (build 51 sat at 0% on the official host from mainland
+/// China); the mirror serves the same paths worldwide and
+/// the official host remains the fallback.
 enum HFSource {
     static let hosts = ["huggingface.co", "hf-mirror.com"]
     private static let preferredKey = "hfPreferredHost"
     static func orderedHosts() -> [String] {
         let preferred = UserDefaults.standard.string(forKey: preferredKey)
-        guard let preferred, hosts.contains(preferred) else { return hosts }
+        guard let preferred, hosts.contains(preferred) else {
+            return [hosts[1], hosts[0]]
+        }
         return [preferred] + hosts.filter { $0 != preferred }
     }
     static func rememberSuccess(host: String?) {

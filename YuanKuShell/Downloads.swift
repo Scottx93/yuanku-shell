@@ -675,7 +675,7 @@ struct FilesTabView: View {
                 }
             }
             .navigationTitle("文件")
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 "移除「\(pendingFolderRemove?.name ?? "")」？",
                 isPresented: Binding(
                     get: { pendingFolderRemove != nil },
@@ -785,7 +785,7 @@ struct DownloadedVideosView: View {
         }
         .navigationTitle("下载到本机")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("删除本机文件？",
+        .bottomConfirmationDialog("删除本机文件？",
             isPresented: Binding(
                 get: { pendingDelete != nil },
                 set: { if !$0 { pendingDelete = nil } }),
@@ -1048,7 +1048,7 @@ struct DownloadTasksSection: View {
                     }
                 }
             }
-            .confirmationDialog("删除本机文件？",
+            .bottomConfirmationDialog("删除本机文件？",
                 isPresented: Binding(
                     get: { pendingDelete != nil },
                     set: { if !$0 { pendingDelete = nil } }),
