@@ -175,12 +175,9 @@ struct AISubtitleSettingsView: View {
     @AppStorage("aiSubtitleLanguages") private var enabledLanguagesRaw: String = "en,ja,ko,zh"
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
     @AppStorage("whisperModel") private var whisperModelRaw: String = "base"
-    @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
-    @ObservedObject private var whisperModel = WhisperModelManager.shared
     @State private var states: [String: AIModelState] = [:]
     @State private var downloading: Set<String> = []
     @State private var alertMessage: String?
-    @State private var modelPendingDeletion: WhisperModel?
     #if canImport(Translation)
     @State private var prepareConfig: TranslationSession.Configuration?
     @State private var preparingLanguage: String?
@@ -245,142 +242,40 @@ struct AISubtitleSettingsView: View {
                     }
 
                     GroupBox {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
-                                Text("预生成引擎").font(.body)
-                                Picker("预生成引擎", selection: $pregenEngine) {
-                                    Text("Whisper.cpp").tag("whispercpp")
-                                    Text("WhisperKit").tag("whisperkit")
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(minHeight: 44)
-                                .accessibilityLabel("预生成引擎")
-                                Text(pregenEngine == "whisperkit"
-                                     ? "WhisperKit：神经引擎，首次生成自动下载模型。"
-                                     : "Whisper.cpp：使用下方 ggml 模型。")
-                                    .higFootnote()
-                                ForEach(WhisperModel.allCases) { model in
-                                    HStack(spacing: 10) {
-                                        Button {
-                                            whisperModelRaw = model.rawValue
-                                            WhisperRecognizer.releaseShared()
-                                            WhisperRecognizer.prewarm()
-                                        } label: {
-                                            Image(systemName: whisperModelRaw == model.rawValue
-                                                  ? "checkmark.circle.fill" : "circle")
-                                                .font(.title3)
-                                                .foregroundStyle(whisperModelRaw == model.rawValue
-                                                                 ? Color.accentColor : Color.secondary)
-                                                .higTouchTarget()
-                                        }
-                                        .accessibilityLabel("选择 \(model.displayName) 模型")
-                                        .accessibilityHint(whisperModelRaw == model.rawValue
-                                                           ? "当前已选择" : "点按选择此模型")
-                                        .accessibilityAddTraits(whisperModelRaw == model.rawValue
-                                                                ? AccessibilityTraits.isSelected
-                                                                : AccessibilityTraits())
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(model.displayName).font(.body)
-                                            Text("\(model.approxSize) · \(model.note)"
-                                                 + (whisperModel.downloadedModels.contains(model)
-                                                    ? " · 已下载 \(whisperModel.sizeText(for: model))" : ""))
-                                                .higFootnote()
-                                            Label {
-                                                Text(whisperModel.coremlModels.contains(model)
-                                                     ? "CoreML 加速：已启用（神经引擎）"
-                                                     : "CoreML 加速：未下载（\(model.coremlZipSize)，CPU 识别）")
-                                                    .foregroundStyle(.primary)
-                                            } icon: {
-                                                Image(systemName: whisperModel.coremlModels.contains(model)
-                                                      ? "checkmark.circle.fill" : "arrow.down.circle")
-                                                    .foregroundStyle(whisperModel.coremlModels.contains(model)
-                                                                     ? Color.green : Color.secondary)
-                                                    .accessibilityHidden(true)
-                                            }
-                                            .font(.footnote)
-                                            .lineSpacing(3)
-                                        }
-                                        Spacer()
-                                        if whisperModel.downloadingModel == model,
-                                           let progress = whisperModel.progress {
-                                            VStack(alignment: .trailing, spacing: 4) {
-                                                ProgressView(value: progress)
-                                                    .frame(minWidth: 80)
-                                                    .accessibilityLabel("正在下载 \(model.displayName) 模型")
-                                                    .accessibilityValue("\(Int(progress * 100))%")
-                                                Text("\(whisperModel.downloadingStage) \(Int(progress * 100))%")
-                                                    .font(.footnote)
-                                                    .foregroundStyle(.secondary)
-                                                    .multilineTextAlignment(.trailing)
-                                            }
-                                            Button {
-                                                whisperModel.cancelDownload()
-                                            } label: {
-                                                Text("取消")
-                                                    .font(.footnote)
-                                                    .higTouchTarget()
-                                            }
-                                            .accessibilityLabel("取消下载 \(model.displayName) 模型")
-                                        } else if whisperModel.downloadedModels.contains(model)
-                                                    && !whisperModel.coremlModels.contains(model) {
-                                            VStack(spacing: 0) {
-                                                Button {
-                                                    whisperModel.download(model)
-                                                } label: {
-                                                    Text("下载加速包")
-                                                        .font(.footnote.weight(.semibold))
-                                                        .higTouchTarget()
-                                                }
-                                                .disabled(whisperModel.progress != nil)
-                                                .accessibilityLabel("下载 \(model.displayName) 的 CoreML 加速包，\(model.coremlZipSize)")
-                                                Button(role: .destructive) {
-                                                    modelPendingDeletion = model
-                                                } label: {
-                                                    Text("删除")
-                                                        .font(.footnote)
-                                                        .higTouchTarget()
-                                                }
-                                                .accessibilityLabel("删除 \(model.displayName) 模型")
-                                            }
-                                        } else if whisperModel.downloadedModels.contains(model) {
-                                            Button(role: .destructive) {
-                                                modelPendingDeletion = model
-                                            } label: {
-                                                Text("删除")
-                                                    .font(.footnote)
-                                                    .higTouchTarget()
-                                            }
-                                            .accessibilityLabel("删除 \(model.displayName) 模型")
-                                        } else {
-                                            Button {
-                                                whisperModel.download(model)
-                                            } label: {
-                                                Text("下载")
-                                                    .font(.footnote.weight(.semibold))
-                                                    .higTouchTarget()
-                                            }
-                                            .disabled(whisperModel.progress != nil)
-                                            .accessibilityLabel("下载 \(model.displayName) 模型，\(model.approxSize)")
-                                        }
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("分段模型（预生成字幕）").font(.body.weight(.semibold))
+                            Text("WhisperKit：神经引擎，首次生成自动下载模型。")
+                                .higFootnote()
+                            ForEach(WhisperModel.allCases) { model in
+                                HStack(spacing: 10) {
+                                    Button {
+                                        whisperModelRaw = model.rawValue
+                                    } label: {
+                                        Image(systemName: whisperModelRaw == model.rawValue
+                                              ? "checkmark.circle.fill" : "circle")
+                                            .font(.title3)
+                                            .foregroundStyle(whisperModelRaw == model.rawValue
+                                                             ? Color.accentColor : Color.secondary)
+                                            .higTouchTarget()
                                     }
-                                }
-                                if !whisperModel.errorText.isEmpty {
-                                    Label {
-                                        Text(whisperModel.errorText)
-                                            .foregroundStyle(.primary)
-                                    } icon: {
-                                        Image(systemName: "exclamationmark.triangle.fill")
-                                            .foregroundStyle(.red)
-                                            .accessibilityHidden(true)
+                                    .accessibilityLabel("选择 \(model.displayName) 模型")
+                                    .accessibilityHint(whisperModelRaw == model.rawValue
+                                                       ? "当前已选择" : "点按选择此模型")
+                                    .accessibilityAddTraits(whisperModelRaw == model.rawValue
+                                                            ? AccessibilityTraits.isSelected
+                                                            : AccessibilityTraits())
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(model.displayName).font(.body)
+                                        Text("\(model.approxSize) · \(model.note)")
+                                            .higFootnote()
                                     }
-                                    .font(.footnote)
-                                    .lineSpacing(3)
+                                    Spacer()
                                 }
-                                Text("模型从 HuggingFace 下载，只存本机；MIT 许可。")
-                                    .higFootnote()
                             }
+                            Text("模型从 HuggingFace 下载（大陆自动切镜像源），只存本机；MIT 许可。")
+                                .higFootnote()
                         }
-                        .onAppear { whisperModel.refresh() }
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("端侧识别与翻译模型").font(.headline)
@@ -423,24 +318,6 @@ struct AISubtitleSettingsView: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
-            }
-            .confirmationDialog(
-                "删除 Whisper 模型？",
-                isPresented: Binding(
-                    get: { modelPendingDeletion != nil },
-                    set: { if !$0 { modelPendingDeletion = nil } }),
-                titleVisibility: .visible,
-                presenting: modelPendingDeletion) { model in
-                Button("删除 \(model.displayName)", role: .destructive) {
-                    whisperModel.deleteModel(model)
-                    modelPendingDeletion = nil
-                }
-                Button("取消", role: .cancel) { modelPendingDeletion = nil }
-            } message: { model in
-                Text("将删除 \(model.displayName) 模型"
-                     + (whisperModel.coremlModels.contains(model)
-                        ? "及 CoreML 加速包" : "")
-                     + "，再次使用需重新下载；已生成字幕不受影响。")
             }
             #if canImport(Translation)
             .translationTask(prepareConfig) { session in

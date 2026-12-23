@@ -36,6 +36,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         case "light": dark = false
         default: dark = UITraitCollection.current.userInterfaceStyle == .dark
         }
+        // Build 50: migrate the saved pre-generation engine to
+        // WhisperKit and delete downloaded Whisper.cpp models.
+        LegacyWhisperCppCleanup.run()
         UIWindow.appearance().backgroundColor = dark
             ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1)   // #111318
             : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1)   // #f4f5f7

@@ -7,9 +7,6 @@ packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2
     exactVersion: 4.0.3
-  SwiftWhisper:
-    url: https://github.com/exPHAT/SwiftWhisper
-    branch: master
   VLCKit:
     url: https://code.videolan.org/videolan/VLCKit.git
     revision: 55468e6a5363c9d168230e6301beeabc6a38dfdf # VLCKit 4 master 2026-12-21
@@ -28,8 +25,6 @@ targets:
     dependencies:
       - package: AMSMB2
         embed: true
-      - package: SwiftWhisper
-        product: SwiftWhisper
       - package: WhisperKit
         product: WhisperKit
       - package: VLCKit
@@ -58,7 +53,7 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "49"
+        CFBundleVersion: "50"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

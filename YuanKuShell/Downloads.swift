@@ -613,7 +613,6 @@ struct FilesTabView: View {
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var folderStore = LocalFolderStore.shared
     @ObservedObject private var downloads = DownloadManager.shared
-    @State private var showAdd = false
     @State private var pendingFolderRemove: LocalFolder?
 
     var body: some View {
@@ -636,12 +635,6 @@ struct FilesTabView: View {
                                       + (downloads.hasActiveDownloads
                                          ? " · \(downloads.activeCount) 部下载中" : ""),
                                   icon: "arrow.down.circle.fill")
-                    }
-                    NavigationLink {
-                        LocalFilesView(onPlay: onPlay)
-                    } label: {
-                        sourceRow("本机文档", "相册导入 / 文件 App / Wi-Fi 传输",
-                                  icon: "iphone")
                     }
                 }
                 if !smbStore.servers.isEmpty {
@@ -680,19 +673,8 @@ struct FilesTabView: View {
                         }
                     }
                 }
-                Section {
-                    Button { showAdd = true } label: {
-                        Label("添加 SMB / 本机文件夹", systemImage: "plus.circle.fill")
-                    }
-                    .frame(minHeight: 44)
-                } footer: {
-                    Text("新增的 SMB 和本机文件夹都显示在这里，不再单独占底部页签。")
-                }
             }
             .navigationTitle("文件")
-            .sheet(isPresented: $showAdd) {
-                AddStorageView(onPlay: onPlay)
-            }
             .confirmationDialog(
                 "移除「\(pendingFolderRemove?.name ?? "")」？",
                 isPresented: Binding(

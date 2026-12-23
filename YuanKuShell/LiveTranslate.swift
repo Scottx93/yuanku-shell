@@ -2506,6 +2506,21 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     }
     func start(percent: Int, title: String = "", detail: String = "", in window: UIWindow?, auto: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        // Build 50 dedup (log 2026-12-24 04:11:54): resign
+        // retry + background reconcile both called start()
+        // in the same beat; the second rebuilt/ignored
+        // against a half-started controller. One claim at
+        // the entry: repeat calls only refresh content,
+        // unless the first start is provably stuck.
+        if !auto { failRetryWork?.cancel(); failRetryWork = nil }
+        if isStartingOrActive && !recoverStuckStart() {
+            self.percent = percent
+            if !title.isEmpty { self.title = title }
+            self.detail = detail
+            enqueueFrame()
+            AppLog.write("pregen", "pregen pip start deduped: already starting/active \(stateDescription)")
+            return
+        }
         // Build 48 manual priority: a manual tap claims
         // the window and cancels any pending automatic
         // failure retry, so the retry cannot restart /
@@ -2531,7 +2546,21 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                 win.addSubview(host)
             }
             pendingStart = true; startRequested = false; startAttempts = 0
-            enqueueFrame()
+            // Build 50 dummy-playback liveness: sample-
+            // buffer PiP only floats while its layer is
+            // genuinely playing -- running timebase,
+            // fresh frames inside the declared time
+            // range, active playback audio session.
+            // A long-prepared timebase can run past the
+            // 3600s range; re-zero + flush, then feed.
+            if let tb = timebase {
+                CMTimebaseSetTime(tb, time: .zero)
+                CMTimebaseSetRate(tb, rate: 1)
+            }
+            layer?.flush()
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            enqueueFrame(); enqueueFrame()
             AppLog.write("pregen", "pregen pip start from prepared controller percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
             tryStart()
             return
@@ -2606,10 +2635,16 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             if autoStart {
                 window.addSubview(host)
             } else {
-                // Prepared only: park behind the root view
-                // so it never covers browsing; start()
-                // brings it forward for the transition.
-                window.insertSubview(host, at: 0)
+                // Build 50: prepared host must stay LIVE and
+                // unoccluded or isPictureInPicturePossible
+                // never turns true in the foreground (log
+                // 2026-12-24 04:11:51 possible=false behind
+                // the root view, then -1001 at resign).
+                // On top at alpha 0.01: invisible in
+                // practice, not occluded; start() raises
+                // alpha to 1 for the transition.
+                host.alpha = 0.01
+                window.addSubview(host)
             }
         }
         // Sample-buffer PiP needs a running control timebase whose
@@ -2634,6 +2669,14 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         controller = AVPictureInPictureController(contentSource: source)
         controller?.delegate = self
         controller?.requiresLinearPlayback = true
+        // Build 50 (log2 2026-12-24: 10x -1001 even
+        // prepared+possible=true at resign): let the
+        // system auto-float the live sample-buffer
+        // layer on backgrounding instead of relying
+        // solely on a start call racing deactivation.
+        // Manual close / toggle-off teardown destroys
+        // the controller, so suppression still holds.
+        controller?.canStartPictureInPictureAutomaticallyFromInline = true
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try AVAudioSession.sharedInstance().setActive(true)
@@ -2657,15 +2700,23 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         prepared = !autoStart
         possibleObservation?.invalidate()
         possibleObservation = controller?.observe(\.isPictureInPicturePossible,
-                                                  options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in self?.tryStart() }
+                                                  options: [.initial, .new]) { [weak self] _, change in
+            let possible = change.newValue ?? false
+            Task { @MainActor in
+                AppLog.write("pregen", "pregen pip possible=\(possible) prepared=\(self?.prepared ?? false) appState=\(UIApplication.shared.applicationState.rawValue)")
+                self?.tryStart()
+            }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                // Prepared-but-not-started: no frame churn;
-                // update()/prepare() refresh the frame.
-                if self.pendingStart || self.isActive {
+                // Build 50: prepared layer must keep
+                // receiving frames at a running timebase
+                // or AVKit never reports possible=true
+                // before resign (see host note above).
+                // tryStart() itself still refuses while
+                // prepared, so this never pops foreground.
+                if self.pendingStart || self.isActive || self.prepared {
                     self.enqueueFrame()
                     self.tryStart()
                 }
@@ -2788,6 +2839,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         startWatchdog?.cancel(); startWatchdog = nil
         pendingStart = false; startRequested = false
         prepared = false
+        // Build 50 (log 2026-12-24): every teardown path
+        // (failed / timeout / stop / yield) must release
+        // the arbiter slot and log task -> none; the
+        // failure path previously leaked owner=task.
+        PiPArbiter.shared.noteTaskPiPStopped()
         willStartReceived = false; startRequestedAt = nil
         possibleObservation?.invalidate(); possibleObservation = nil
         if isActive { controller?.stopPictureInPicture() }
@@ -2905,7 +2961,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             self.teardown()
             if canRetry {
                 self.failRetries += 1
-                let delay = 0.8 * Double(self.failRetries)
+                // Build 50: 0.8s landed the retry after
+                // backgrounding (appState=2, refused);
+                // retry inside the resign transition.
+                let delay = 0.25 * Double(self.failRetries)
                 AppLog.write("pregen", "pregen pip auto-retry after failure (\(self.failRetries)/3) delaySec=\(delay)")
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
@@ -2920,6 +2979,17 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                         AppLog.write("pregen", "pregen pip auto-retry cancelled: back in foreground, not popping task pip")
                         self.failRetries = 0
                         self.prepare(percent: pct, title: ttl, in: win)
+                        return
+                    }
+                    if wasAuto && UIApplication.shared.applicationState == .background {
+                        // Build 50: a fresh PiP start from
+                        // the background is refused -1001;
+                        // do not burn it or race the
+                        // background-pause. Report failure;
+                        // next resign retries prepared.
+                        AppLog.write("pregen", "pregen pip auto-retry skipped: already backgrounded")
+                        self.failRetries = 0
+                        cb?(desc)
                         return
                     }
                     guard !PiPManager.shared.isStartingOrActive,
@@ -3044,7 +3114,18 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         layer.enqueue(sample)
     }
     // AVPictureInPictureSampleBufferPlaybackDelegate
-    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {}
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, setPlaying playing: Bool) {
+        // Keep the dummy playback genuinely playing:
+        // a paused timebase reads as not-playing to
+        // AVKit and the next start is refused.
+        Task { @MainActor in
+            if playing, let tb = self.timebase {
+                CMTimebaseSetRate(tb, rate: 1)
+                self.enqueueFrame()
+            }
+            AppLog.write("pregen", "pregen pip setPlaying=\(playing)")
+        }
+    }
     nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
         CMTimeRange(start: .zero, duration: CMTime(value: 3600, timescale: 1))
     }
@@ -3965,7 +4046,7 @@ final class PregenManager: ObservableObject {
     }
 
     /// Returns false (with errorText set) when another video is
-    /// already generating or the model is missing. A local-track
+    /// already generating. A local-track
     /// hit completes immediately via completedRevision.
     @discardableResult
     func start(item: PlaylistItem, videoID: String, lang: String,
@@ -3991,11 +4072,9 @@ final class PregenManager: ObservableObject {
             AppLog.write("pregen", "local track hit (background manager) title=\(item.title)")
             return true
         }
-        let useKit = UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit"
-        guard useKit || WhisperModelManager.isDownloaded(model) else {
-            errorText = "Whisper \(model.displayName) 模型未下载，请到设置 › AI 字幕下载"
-            return false
-        }
+        // Build 50: WhisperKit only; its model auto-downloads
+        // on first generation (HF official/mirror), so there is
+        // no model-missing pre-check here any more.
         generation += 1
         let gen = generation
         generating = true; progress = 0; phase = "准备生成字幕"
@@ -5002,6 +5081,13 @@ struct LivePlayerView: View {
     @State private var wasPlayingBeforeScrub = false
     @State private var wasSubtitleEnabledBeforeScrub = false
     @State private var seekGeneration = 0
+    // Build 50 seek debounce: log 2026-12-24 04:12:02
+    // scrub begin/end toggled 6x in 50ms at the same
+    // target, restarting the subtitle pipeline each
+    // time. Same-target endScrub inside 600ms is one.
+    @State private var lastSeekEndAt = Date.distantPast
+    @State private var lastSeekEndTarget = -1.0
+    @State private var scrubSkipIsolation = false
     @State private var lastPreviewSeek = Date.distantPast
     // Build 33 scrub preview: throttled VLC picture seeks while
     // dragging so the frame follows the thumb (was frozen until
@@ -5018,7 +5104,6 @@ struct LivePlayerView: View {
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
-    @AppStorage("pregenEngine") private var pregenEngine: String = "whispercpp"
     /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
     /// opening/switching/scrubbing holds playback until the first
     /// translated subtitle is displayed — no timeout; only that
@@ -5580,10 +5665,31 @@ struct LivePlayerView: View {
                 return
             }
             if isPlaying {
-                AppLog.write("player", "background pause (no manual pip)")
-                vlcEngine.setUserPlaying(false)
-                player?.pause()
-                isPlaying = false
+                // Build 50: pausing VLC in the same beat
+                // as the task-PiP start raced AVKit
+                // (log 2026-12-24 04:11:54 background
+                // pause + -1001 together; audio session
+                // churn). Let the PiP claim settle first,
+                // then pause if still backgrounded.
+                if PregenPiPManager.shared.isStartingOrActive
+                    && !PregenPiPManager.shared.isActive {
+                    AppLog.write("player", "background pause deferred 1.2s: task pip starting")
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        guard UIApplication.shared.applicationState == .background,
+                              !vlcEngine.isPiPActive,
+                              !PiPManager.shared.isActive else { return }
+                        AppLog.write("player", "background pause (no manual pip, deferred)")
+                        vlcEngine.setUserPlaying(false)
+                        player?.pause()
+                        isPlaying = false
+                    }
+                } else {
+                    AppLog.write("player", "background pause (no manual pip)")
+                    vlcEngine.setUserPlaying(false)
+                    player?.pause()
+                    isPlaying = false
+                }
             }
         }
         .onDisappear { PregenManager.shared.setPlaybackActive(false); waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
@@ -7175,6 +7281,18 @@ struct LivePlayerView: View {
 
     // MARK: Scrubbing (throttled preview seeks, no slider fighting)
     private func beginScrub() {
+        // Build 50: rapid begin/end toggling at the same
+        // target (log 2026-12-24) must not stop the
+        // recognizer each time; skip isolation for a
+        // re-begin inside the debounce window. If the
+        // drag then lands elsewhere, endScrub's target
+        // check falls through to the full seek path.
+        scrubSkipIsolation = useVLC
+            && Date().timeIntervalSince(lastSeekEndAt) < 0.6
+            && abs(current - lastSeekEndTarget) < 0.05
+        if scrubSkipIsolation {
+            AppLog.write("subtitle", "scrub begin deduped (same target <600ms, recognizer kept)")
+        }
         scrubbing = true
         previewSeekWork?.cancel(); previewSeekWork = nil
         lastPreviewSeek = .distantPast
@@ -7197,7 +7315,7 @@ struct LivePlayerView: View {
             // during the scrub is dropped by the box (no consumer);
             // endScrub re-anchors pacing at the target and
             // restarts recognition there.
-            if controller.enabled { controller.stop() }
+            if controller.enabled && !scrubSkipIsolation { controller.stop() }
             // Prewarm while the user is still dragging so the
             // recognizer + translation session are hot on release
             // instead of cold-starting in endScrub.
@@ -7205,7 +7323,7 @@ struct LivePlayerView: View {
                 controller.warmUp(lang: effectiveLang)
                 prewarmTranslation(lang: effectiveLang)
             }
-            vlcEngine.subtitleAudioBox.clearPending()
+            if !scrubSkipIsolation { vlcEngine.subtitleAudioBox.clearPending() }
             AppLog.write("subtitle", "scrub begin isolate vlc=\(String(format: "%.1f", current)) wasPlaying=\(wasPlayingBeforeScrub) wasSubtitle=\(wasSubtitleEnabledBeforeScrub)")
         }
         // The subtitle wait (no timeout) stays held while
@@ -7213,9 +7331,11 @@ struct LivePlayerView: View {
         // bumps the generation, so
         // results from the old position can never land — the
         // recognizer is restarted at the new position in endScrub.
-        translateSeq += 1; translateDebounce?.cancel()
-        controller.clearSubtitles()
-        lastSent = ""; pendingTranslationText = ""
+        if !scrubSkipIsolation {
+            translateSeq += 1; translateDebounce?.cancel()
+            controller.clearSubtitles()
+            lastSent = ""; pendingTranslationText = ""
+        }
     }
     /// One throttled VLC preview seek (build 33): picture only,
     /// playback stays paused (beginScrub), recognition stays
@@ -7276,6 +7396,15 @@ struct LivePlayerView: View {
         // Dragging to exactly 0 stalls VLC at time 0 (user log
         // 2026-12-22); land at 0.5s.
         if scrubValue < 0.5 { scrubValue = 0.5 }
+        if useVLC,
+           abs(scrubValue - lastSeekEndTarget) < 0.05,
+           Date().timeIntervalSince(lastSeekEndAt) < 0.6 {
+            AppLog.write("subtitle", "seek end deduped target=\(String(format: "%.1f", scrubValue)) (same target <600ms, pipeline kept)")
+            if wasPlayingBeforeScrub { vlcEngine.setUserPlaying(true) }
+            isPlaying = wasPlayingBeforeScrub
+            return
+        }
+        lastSeekEndAt = Date(); lastSeekEndTarget = scrubValue
         if useVLC {
             current = scrubValue
             seekSubtitleStartAt = Date()
