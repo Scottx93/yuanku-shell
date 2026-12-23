@@ -2590,7 +2590,14 @@ final class PregenPiPManager: NSObject, AVPictureInPictureControllerDelegate {
         playerLayer = layer
         hostView = host
         registerEndObserver()
-        let controller = AVPictureInPictureController(playerLayer: layer)
+        guard let controller = AVPictureInPictureController(playerLayer: layer) else {
+            AppLog.write("pregen", "pregen pip dummy controller init failed (PiP unsupported for layer)")
+            player.pause(); player.replaceCurrentItem(with: nil)
+            self.player = nil; playerLayer = nil
+            host.removeFromSuperview(); hostView = nil
+            onFailure?("pip-controller-init-failed")
+            return
+        }
         controller.delegate = self
         controller.requiresLinearPlayback = true
         // The whole point of the dummy player: a genuinely
@@ -2952,7 +2959,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureControllerDelegate {
         let url = Self.dummyURL(flip: dummyFlip)
         let image = Self.renderCardImage(percent: percent, title: title, detail: detail)
         let pct = percent
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let ok = Self.writeDummyVideo(image: image, to: url)
             Task { @MainActor in
                 guard let self, ok, token == self.dummyToken,
@@ -6959,18 +6966,15 @@ struct LivePlayerView: View {
         let heldItem = item, heldVideoID = pregenVideoID
         let heldLang = effectiveLang, heldTarget = targetLanguage
         pregenManager.gateModelChoice(intended: selected,
-                                      host: .player) { [weak self] model in
-            // The player may have moved to another video while
-            // the sheet was up; generate for the tapped video
-            // regardless, through the background manager.
-            if let self, self.pregenVideoID == heldVideoID {
-                self.beginPregen(model: model, force: force)
-            } else {
-                _ = PregenManager.shared.start(
-                    item: heldItem, videoID: heldVideoID,
-                    lang: heldLang, target: heldTarget,
-                    model: model, force: force)
-            }
+                                      host: .player) { model in
+            // Generate for the tapped video through the
+            // background manager (the player view is a
+            // struct; a local-track hit already bypassed
+            // the gate above, so this always generates).
+            _ = PregenManager.shared.start(
+                item: heldItem, videoID: heldVideoID,
+                lang: heldLang, target: heldTarget,
+                model: model, force: force)
         }
     }
     private func beginPregen(model: WhisperModel, force: Bool) {
