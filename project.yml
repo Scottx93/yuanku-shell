@@ -58,7 +58,7 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "48"
+        CFBundleVersion: "49"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -67,6 +67,7 @@ targets:
         UILaunchScreen:
           UIColorName: LaunchBackground
         NSSpeechRecognitionUsageDescription: 本地转录视频语音用于实时翻译字幕
+        NSPhotoLibraryUsageDescription: 浏览和播放相册里的视频
         UIBackgroundModes:
           - audio
         UISupportedInterfaceOrientations:

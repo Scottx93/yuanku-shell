@@ -2198,6 +2198,71 @@ func convert(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCM
     return error == nil && out.frameLength > 0 ? out : nil
 }
 
+
+/// Build 49 PiP arbitration (Scott confirmed 2026-12-24):
+/// ONE entry point records who owns the single system PiP
+/// slot (video / task / none); only one window at a time.
+/// Manual video PiP has priority: task PiP never auto-opens
+/// while video PiP is starting/floating, and a manual video
+/// start first yields (stops) the task PiP, then starts.
+/// When video PiP closes while the app is in the background
+/// and a download/generation task is still active, the task
+/// PiP takes over (handoff); returning to the foreground
+/// never pops it. A manual task-PiP close is honoured for
+/// the whole task round (see PregenManager suppression).
+/// The two settings switches stay independent: videoPiP
+/// Enabled off = no video PiP at all, manual included;
+/// pregenPiPEnabled off = no automatic task PiP. Downloads
+/// keep their background URLSession and generation its
+/// background-audio keep-alive either way, so losing the
+/// PiP slot never loses the task itself.
+@MainActor
+final class PiPArbiter {
+    static let shared = PiPArbiter()
+    enum Owner: String { case none, video, task }
+    /// Last recorded owner (transitions are logged).
+    private(set) var recordedOwner: Owner = .none
+    /// Live owner derived from the two controllers; video
+    /// wins ties because a manual video start yields the
+    /// task window before floating.
+    var owner: Owner {
+        if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+            return .video
+        }
+        if PregenPiPManager.shared.isStartingOrActive { return .task }
+        return .none
+    }
+    private func record(_ next: Owner, _ why: String) {
+        guard recordedOwner != next else { return }
+        AppLog.write("pip", "arbiter owner \(recordedOwner.rawValue) -> \(next.rawValue) (\(why))")
+        recordedOwner = next
+    }
+    /// Task PiP may start only when video PiP does not own
+    /// (or is not claiming) the slot.
+    var canStartTaskPiP: Bool { owner != .video }
+    /// Unified manual-video entry: yield the task window
+    /// first (both AVPlayer and VLC toggles land here via
+    /// PregenPiPManager.yieldToVideoPiP), record ownership,
+    /// then run the engine's own start.
+    func requestVideoPiP(start: @escaping () -> Void) {
+        PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
+            self?.record(.video, "manual video start")
+            start()
+        }
+    }
+    func noteTaskPiPStarting() { record(.task, "task start") }
+    func noteTaskPiPStopped() {
+        if owner != .video { record(.none, "task stopped") }
+    }
+    /// Video PiP released the slot (closed / failed /
+    /// timed out, either engine). Background + active
+    /// task = task PiP handoff; foreground = no pop.
+    func videoPiPReleased(reason: String) {
+        record(owner == .task ? .task : .none, reason)
+        PregenManager.shared.reconcileAutoPiP(reason: reason)
+    }
+}
+
 /// 小窗播放 (PiP): retains the player layer's view + controller so
 /// the floating window survives leaving the app. Manual only
 /// (build 42 re-confirmed): canStartPictureInPictureAutomatically
@@ -2262,7 +2327,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             // Manual video PiP wins (build 28): if the generation
             // PiP is starting/floating it yields first, then the
             // video PiP starts -- never two PiPs, never -1001.
-            PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
+            PiPArbiter.shared.requestVideoPiP { [weak self] in
                 guard let self, let controller = self.controller,
                       !controller.isPictureInPictureActive, !self.startRequested,
                       UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
@@ -2279,7 +2344,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
                               self.controller?.isPictureInPictureActive != true else { return }
                         AppLog.write("player", "pip start timeout: no willStart in 4s, resetting startRequested")
                         self.startRequested = false
-                    PregenManager.shared.reconcileAutoPiP(reason: "video-pip-timeout")
+                    PiPArbiter.shared.videoPiPReleased(reason: "video-pip-timeout")
                     }
                 }
                 self.startWatchdog = work
@@ -2331,7 +2396,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             // Build 42: foreground reconcile does not pop
             // the task PiP (it opens on backgrounding);
             // this only refreshes/closes as appropriate.
-            PregenManager.shared.reconcileAutoPiP(reason: "video-pip-stopped")
+            PiPArbiter.shared.videoPiPReleased(reason: "video-pip-stopped")
         }
     }
     nonisolated func pictureInPictureController(
@@ -2342,7 +2407,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             self.isActive = false; self.startRequested = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip failed to start \(desc)")
-            PregenManager.shared.reconcileAutoPiP(reason: "video-pip-failed")
+            PiPArbiter.shared.videoPiPReleased(reason: "video-pip-failed")
         }
     }
     nonisolated func pictureInPictureController(
@@ -2356,11 +2421,12 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
 }
 
 
-/// 任务小窗：加高 PiP（user 2026-12-21 追加：更高、半个
-/// App 图标大小的图标 + 标题 + 百分比）。用
-/// AVSampleBufferDisplayLayer 喂 640x176 帧，系统按帧宽高比
-/// 定小窗高度。PiP 活跃 + 后台音频会话使 App 切到其他 App
-/// 时不被挂起，Whisper 生成继续跑。
+/// 任务小窗：16:9 视频比例（Scott 2026-12-24；此前
+/// 640x176 加高条）。AVSampleBufferDisplayLayer 喂
+/// 640x360 帧，显示片名 / 总进度 / 速度（下载与生成
+/// 共用，PregenManager.taskPiP* 汇总）。PiP 活跃 + 后台
+/// 音频会话使 App 切到其他 App 时不被挂起，生成与
+/// 下载继续跑。
 @MainActor
 final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
     static let shared = PregenPiPManager()
@@ -2370,6 +2436,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     private var timer: Timer?
     private var percent = 0
     private var title = ""
+    private var detail = ""
     private var frameIndex: Int64 = 0
     private var timebase: CMTimebase?
     private var possibleObservation: NSKeyValueObservation?
@@ -2424,19 +2491,20 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     /// Build 45: pre-create everything while foreground;
     /// does NOT float the window. Host stays behind the
     /// root view until start() brings it forward.
-    func prepare(percent: Int, title: String = "", in window: UIWindow?) {
+    func prepare(percent: Int, title: String = "", detail: String = "", in window: UIWindow?) {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
               !isStartingOrActive else { return }
         startIsAuto = false
         if isPrepared {
             self.percent = percent
             if !title.isEmpty { self.title = title }
+            self.detail = detail
             enqueueFrame()
             return
         }
-        build(percent: percent, title: title, in: window, autoStart: false)
+        build(percent: percent, title: title, detail: detail, in: window, autoStart: false)
     }
-    func start(percent: Int, title: String = "", in window: UIWindow?, auto: Bool = false) {
+    func start(percent: Int, title: String = "", detail: String = "", in window: UIWindow?, auto: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         // Build 48 manual priority: a manual tap claims
         // the window and cancels any pending automatic
@@ -2446,6 +2514,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         startIsAuto = auto
         self.percent = percent
         if !title.isEmpty { self.title = title }
+        self.detail = detail
         // Build 45 fast path: prepared controller starts
         // immediately at resign-active, no build delay.
         if isPrepared, !isStartingOrActive {
@@ -2454,7 +2523,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             if let host = hostView, let win = window ?? host.window {
                 host.frame = CGRect(x: (win.bounds.width - 320) / 2,
                                     y: win.safeAreaInsets.top + 12,
-                                    width: 320, height: 88)
+                                    width: 320, height: 180)
                 host.alpha = 1
                 host.layer.cornerRadius = 16
                 host.clipsToBounds = true
@@ -2467,11 +2536,12 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             tryStart()
             return
         }
-        build(percent: percent, title: title, in: window, autoStart: true)
+        build(percent: percent, title: title, detail: detail, in: window, autoStart: true)
     }
-    private func build(percent: Int, title: String, in window: UIWindow?, autoStart: Bool) {
+    private func build(percent: Int, title: String, detail: String = "", in window: UIWindow?, autoStart: Bool) {
         self.percent = percent
         if !title.isEmpty { self.title = title }
+        self.detail = detail
         // Build 28: start exactly once. Scene-phase + manual +
         // progress callbacks can all ask again while the first
         // PiP is starting/floating; recreating the controller
@@ -2495,13 +2565,13 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         stopTimerOnly()
         let display = AVSampleBufferDisplayLayer()
         display.videoGravity = .resizeAspect
-        display.frame = CGRect(x: 0, y: 0, width: 320, height: 88)
+        display.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
         let host = UIView(frame: display.frame)
         host.backgroundColor = .black
         host.layer.addSublayer(display)
         // PiP content layer must be in the view hierarchy, but
         // the host itself must never be visible in-app: build 16
-        // parked a 320x88 black frame at the bottom of the
+        // parked a 320x180 black frame at the bottom of the
         // window and it stayed there when PiP did not float
         // (user screenshot 2026-12-22). Tiny + near-transparent
         // host; the PiP window renders from the sample buffers.
@@ -2517,7 +2587,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // only kicked in on backgrounding, when AVKit
             // refuses new PiP), and the host sat BEHIND the
             // opaque root view (occluded layer). Now the host
-            // is a visible 320x88 card above everything, at
+            // is a visible 320x180 card above everything, at
             // the top (never over the subtitle bar), for the start transition
             // only; willStart/didStart send it behind the root
             // view so it never covers browsing, and failure
@@ -2528,7 +2598,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // subtitle bar / controls at the bottom.
             host.frame = CGRect(x: (window.bounds.width - 320) / 2,
                                 y: window.safeAreaInsets.top + 12,
-                                width: 320, height: 88)
+                                width: 320, height: 180)
             host.alpha = 1
             host.layer.cornerRadius = 16
             host.clipsToBounds = true
@@ -2603,9 +2673,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         }
         AppLog.write("pregen", "pregen pip \(autoStart ? "start" : "prepared") percent=\(percent) possible=\(controller?.isPictureInPicturePossible ?? false) appState=\(UIApplication.shared.applicationState.rawValue) window=\(window != nil) hostInWindow=\(host.window != nil) hostFrame=\(host.frame) audioCategory=\(AVAudioSession.sharedInstance().category.rawValue) failRetries=\(failRetries)")
     }
-    func update(percent: Int) {
+    func update(percent: Int, detail: String? = nil) {
         let changed = percent != self.percent
+            || (detail != nil && detail != self.detail)
         self.percent = percent
+        if let detail { self.detail = detail }
         if isActive || (isPrepared && changed) { enqueueFrame() }
     }
     /// Build 42: refresh an already-floating window's
@@ -2613,9 +2685,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     /// path -- foreground reconcile must never pop a new
     /// window, and a stuck start must not be force-retried
     /// from a foreground refresh either.
-    func refresh(percent: Int, title: String) {
+    func refresh(percent: Int, title: String, detail: String = "") {
         self.percent = percent
         if !title.isEmpty { self.title = title }
+        self.detail = detail
         if isActive { enqueueFrame() }
     }
     private func tryStart() {
@@ -2635,6 +2708,14 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             }
             return
         }
+        // Arbitration gate: never claim the slot while a
+        // manual video PiP owns it (retries included).
+        guard PiPArbiter.shared.canStartTaskPiP else {
+            pendingStart = false
+            AppLog.write("pregen", "pregen pip start deferred: video pip owns slot (arbiter)")
+            return
+        }
+        PiPArbiter.shared.noteTaskPiPStarting()
         pendingStart = false
         startRequested = true
         willStartReceived = false
@@ -2733,7 +2814,10 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
     /// release the single PiP slot. Generation itself is
     /// untouched (background task + download retries keep it).
     func yieldToVideoPiP(_ startVideo: @escaping () -> Void) {
-        guard isStartingOrActive else { startVideo(); return }
+        guard isStartingOrActive else {
+            PiPArbiter.shared.noteTaskPiPStopped()
+            startVideo(); return
+        }
         AppLog.write("pregen", "pregen pip yielding to manual video pip")
         stop()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -2793,6 +2877,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
             // this job instead of fighting the user.
             let cb = self.onUserClosed
             self.stop()
+            PiPArbiter.shared.noteTaskPiPStopped()
             cb?()
         }
     }
@@ -2876,7 +2961,7 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
 
     private func enqueueFrame() {
         guard let layer else { return }
-        let w = 640, h = 176
+        let w = 640, h = 360
         var pb: CVPixelBuffer?
         let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
                                     kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
@@ -2893,12 +2978,11 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
         // CGContext origin is bottom-left; UIKit drawing is top-left.
         // Flip vertically or the PiP frame renders upside down.
         ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
-        // Taller generation PiP: app icon at about half the frame
-        // height on the left, title + percentage on the right,
-        // progress line along the bottom.
+        // 16:9 task PiP (build 49): app icon left, 片名 /
+        // 总进度% / 速度 right, progress line along the bottom.
         UIGraphicsPushContext(ctx)
-        let iconSide: CGFloat = 88 // half of the 176 frame height
-        let iconRect = CGRect(x: 28, y: (CGFloat(h) - iconSide) / 2,
+        let iconSide: CGFloat = 120
+        let iconRect = CGRect(x: 36, y: (CGFloat(h) - iconSide) / 2 - 20,
                               width: iconSide, height: iconSide)
         if let icon = Self.appIconImage() {
             let clip = UIBezierPath(roundedRect: iconRect, cornerRadius: 20)
@@ -2917,22 +3001,29 @@ final class PregenPiPManager: NSObject, AVPictureInPictureSampleBufferPlaybackDe
                                y: iconRect.midY - ySize.height / 2),
                    withAttributes: [.font: yFont, .foregroundColor: UIColor.black])
         }
-        let textX = iconRect.maxX + 24
-        let textW = CGFloat(w) - textX - 24
-        let titleText = (title.isEmpty ? "生成字幕" : title) as NSString
+        let textX = iconRect.maxX + 28
+        let textW = CGFloat(w) - textX - 28
+        let titleText = (title.isEmpty ? "任务进行中" : title) as NSString
         let titleStyle = NSMutableParagraphStyle()
         titleStyle.lineBreakMode = .byTruncatingTail
-        titleText.draw(in: CGRect(x: textX, y: 34, width: textW, height: 44),
-                       withAttributes: [.font: UIFont.systemFont(ofSize: 32, weight: .semibold),
+        titleText.draw(in: CGRect(x: textX, y: 72, width: textW, height: 88),
+                       withAttributes: [.font: UIFont.systemFont(ofSize: 34, weight: .semibold),
                                         .foregroundColor: UIColor.white,
                                         .paragraphStyle: titleStyle])
         let pctText = "\(percent)%" as NSString
-        pctText.draw(at: CGPoint(x: textX, y: 88),
-                     withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 34, weight: .semibold),
+        pctText.draw(at: CGPoint(x: textX, y: 176),
+                     withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .bold),
                                       .foregroundColor: UIColor.systemYellow])
+        if !detail.isEmpty {
+            let detailText = detail as NSString
+            detailText.draw(in: CGRect(x: textX, y: 240, width: textW, height: 40),
+                            withAttributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .medium),
+                                             .foregroundColor: UIColor(white: 0.85, alpha: 1),
+                                             .paragraphStyle: titleStyle])
+        }
         UIGraphicsPopContext()
         ctx.setFillColor(UIColor.systemYellow.cgColor)
-        ctx.fill(CGRect(x: 0, y: CGFloat(h) - 6, width: CGFloat(w) * CGFloat(percent) / 100, height: 6))
+        ctx.fill(CGRect(x: 0, y: CGFloat(h) - 10, width: CGFloat(w) * CGFloat(percent) / 100, height: 10))
         var format: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                            imageBuffer: buffer, formatDescriptionOut: &format) == noErr,
@@ -3038,6 +3129,62 @@ final class PregenManager: ObservableObject {
     /// closes it (or the task ends).
     private var pipOpenedAutomatically = false
     var hasActiveTask: Bool { generating || batchActive }
+    /// Build 49: downloads share this keep-alive PiP.
+    /// Generation and downloads are one task surface:
+    /// foreground never pops it, resign-active opens it
+    /// immediately (no waiting), a manual close is never
+    /// auto-reopened for the same job, and it auto-closes
+    /// only when BOTH are done. The frame is 16:9 and
+    /// shows 片名 / 总进度 / 速度 (taskPiPDetail).
+    var taskPiPActive: Bool {
+        generating || DownloadManager.shared.hasActiveDownloads
+    }
+    /// Total progress: batch generation counts finished
+    /// items, not just the current one; downloads use
+    /// their aggregate bytes; both running shows the
+    /// generation total with download speed in detail.
+    var taskPiPPercent: Int {
+        if generating {
+            if batchActive, batchTotal > 0 {
+                let done = Double(batchDone + batchSkipped + batchFailed)
+                return Int(min(100, (done + progress)
+                               / Double(batchTotal) * 100))
+            }
+            return Int(progress * 100)
+        }
+        return DownloadManager.shared.pipPercent
+    }
+    var taskPiPTitle: String {
+        generating ? title : DownloadManager.shared.pipTitle
+    }
+    var taskPiPDetail: String {
+        let dl = DownloadManager.shared
+        var parts: [String] = []
+        if generating {
+            parts.append(batchActive
+                ? "生成 \(batchPosition)/\(batchTotal)" : "生成字幕中")
+        }
+        if dl.hasActiveDownloads {
+            parts.append("下载 \(dl.activeCount) 部 · \(dl.pipPercent)%")
+            if dl.totalSpeed > 0 {
+                parts.append(DownloadManager.sizeText(
+                    Int64(dl.totalSpeed)) + "/s")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+    /// Download progress tick -> refresh a floating /
+    /// prepared task PiP frame (never starts one).
+    func refreshTaskPiPFrame() {
+        guard taskPiPActive else { return }
+        PregenPiPManager.shared.update(
+            percent: taskPiPPercent, detail: taskPiPDetail)
+        if PregenPiPManager.shared.isActive {
+            PregenPiPManager.shared.refresh(
+                percent: taskPiPPercent, title: taskPiPTitle,
+                detail: taskPiPDetail)
+        }
+    }
     /// Build 40 (user asked): generation paused because
     /// realtime subtitles are using the Neural Engine /
     /// translation service. True only while a job is actually
@@ -3630,6 +3777,8 @@ final class PregenManager: ObservableObject {
     var taskBadgeText: String? {
         if batchActive { return "\(batchPosition)/\(batchTotal)" }
         if generating { return "1/1" }
+        let dl = DownloadManager.shared
+        if dl.hasActiveDownloads { return "\(dl.pipPercent)%" }
         return nil
     }
 
@@ -4098,7 +4247,7 @@ final class PregenManager: ObservableObject {
         } else if produced > 0 {
             phase = "识别字幕中 · 已翻译 \(translationDoneCount)/\(produced) 句"
         }
-        PregenPiPManager.shared.update(percent: Int(progress * 100))
+        PregenPiPManager.shared.update(percent: taskPiPPercent, detail: taskPiPDetail)
     }
 
     /// Fill one cue's translation (idempotent; stale
@@ -4468,7 +4617,9 @@ final class PregenManager: ObservableObject {
         #if canImport(Translation)
         translationConfig = nil
         #endif
-        PregenPiPManager.shared.stop()
+        if !DownloadManager.shared.hasActiveDownloads {
+            PregenPiPManager.shared.stop()
+        }
         pipNotice = ""; pipSuppressedGeneration = nil
         pipWindowRetry?.cancel(); pipWindowRetry = nil
         pipLeaveConfirmed = false
@@ -4496,9 +4647,14 @@ final class PregenManager: ObservableObject {
     /// video PiP (build 27). Failure never cancels
     /// generation.
     func reconcileAutoPiP(reason: String) {
-        guard generating else {
+        guard taskPiPActive else {
             pipWindowRetry?.cancel(); pipWindowRetry = nil
                 pipOpenedAutomatically = false
+            // Task round ended: manual-close / failure
+            // suppression belongs to that round only.
+            pipManualClosedGeneration = nil
+            pipSuppressedGeneration = nil
+            PiPArbiter.shared.noteTaskPiPStopped()
             if PregenPiPManager.shared.isStartingOrActive {
                 AppLog.write("pregen", "pregen pip auto-close (\(reason)): no active task")
             }
@@ -4512,7 +4668,22 @@ final class PregenManager: ObservableObject {
         // non-active in that leave; if the user already
         // came back to the foreground, it must not pop
         // the window.
+        // Build 49 handoff: video PiP (either engine)
+        // closed/failed while the app is backgrounded
+        // and a task is still active -> task PiP takes
+        // over the slot. Foreground release never pops
+        // it (applicationState == .active falls through
+        // to refresh/prepare below). Manual-close and
+        // toggle suppression still apply inside enterPiP.
+        let videoHandoff = (reason == "video-pip-stopped"
+            || reason == "vlc-pip-stopped"
+            || reason == "video-pip-failed"
+            || reason == "video-pip-timeout"
+            || reason == "vlc-pip-timeout")
+            && UIApplication.shared.applicationState != .active
+        if videoHandoff { pipLeaveConfirmed = true }
         let leavingForeground = reason == "leave-confirmed"
+            || videoHandoff
             || (reason == "window-retry" && pipLeaveConfirmed
                 && UIApplication.shared.applicationState != .active)
         if leavingForeground {
@@ -4522,7 +4693,8 @@ final class PregenManager: ObservableObject {
             // manually): keep it, refresh title/percent
             // for the current batch item. No start path.
             PregenPiPManager.shared.refresh(
-                percent: Int(progress * 100), title: title)
+                percent: taskPiPPercent, title: taskPiPTitle,
+                detail: taskPiPDetail)
         } else {
             // Build 45: foreground never pops the window,
             // but pre-create the controller now so the
@@ -4536,7 +4708,7 @@ final class PregenManager: ObservableObject {
     /// manual video PiP, key window present). Never
     /// floats anything by itself.
     private func prepareAutoPiP() {
-        guard generating,
+        guard taskPiPActive,
               UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true,
               !PregenPiPManager.shared.isStartingOrActive,
               !PiPManager.shared.isStartingOrActive,
@@ -4546,7 +4718,8 @@ final class PregenManager: ObservableObject {
                 .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first
         else { return }
         PregenPiPManager.shared.prepare(
-            percent: Int(progress * 100), title: title, in: window)
+            percent: taskPiPPercent, title: taskPiPTitle,
+            detail: taskPiPDetail, in: window)
     }
     /// Settings toggle flipped mid-job: on -> arm the
     /// background auto-open (foreground still does not
@@ -4557,10 +4730,10 @@ final class PregenManager: ObservableObject {
             pipSuppressedGeneration = nil
             pipNotice = ""
             reconcileAutoPiP(reason: "toggle-on")
-        } else if generating {
+        } else if taskPiPActive {
                 pipOpenedAutomatically = false
             PregenPiPManager.shared.stop()
-            pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
+            pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
             AppLog.write("pregen", "pregen pip auto-close (toggle-off)")
         }
     }
@@ -4571,7 +4744,7 @@ final class PregenManager: ObservableObject {
         // resumes here (the gates re-check video PiP while
         // waiting).
         appInBackground = true
-        guard generating else { return }
+        guard taskPiPActive else { return }
         // Build 45: resign-active already started the
         // keep-alive PiP; reaching background only
         // retries if that start never happened (e.g.
@@ -4627,7 +4800,7 @@ final class PregenManager: ObservableObject {
     /// foreground session is lifted here, so leaving
     /// reopens it. Video PiP stays manual-only.
     func appWillResignActive() {
-        guard generating else { return }
+        guard taskPiPActive else { return }
         // Build 48: lift failure suppression only; a
         // manual close stays honoured (manual priority).
         pipSuppressedGeneration = nil
@@ -4637,24 +4810,24 @@ final class PregenManager: ObservableObject {
         reconcileAutoPiP(reason: "leave-confirmed")
     }
     private func pipAutoFailed(_ reason: String) {
-        guard generating else { return }
+        guard taskPiPActive else { return }
         pipSuppressedGeneration = generation
-        pipNotice = "任务小窗自动开启失败，生成继续进行；回到 App 后可在任务页点小窗图标手动开启保活，下次切到后台也会再自动尝试。"
+        pipNotice = "任务小窗自动开启失败，任务继续进行；回到 App 后可在任务页点小窗图标手动开启保活，下次切到后台也会再自动尝试。"
         AppLog.write("pregen", "pregen pip auto failed (\(reason)); generation continues, manual hint shown")
     }
     private func pipUserClosed() {
-        guard generating else { return }
+        guard taskPiPActive else { return }
         pipOpenedAutomatically = false
         pipSuppressedGeneration = generation
         pipManualClosedGeneration = generation
-        pipNotice = "小窗已关闭，生成继续进行；手动关闭后不会自动再开，点小窗图标可手动开启。"
+        pipNotice = "小窗已关闭，任务继续进行；手动关闭后不会自动再开，点小窗图标可手动开启。"
         AppLog.write("pregen", "pregen pip closed by user; manual priority, auto-reopen suppressed for this job")
     }
     func enterPiP(auto: Bool = false) {
-        guard generating else { return }
+        guard taskPiPActive else { return }
         if auto {
             guard UserDefaults.standard.object(forKey: "pregenPiPEnabled") as? Bool ?? true else {
-                pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持生成任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
+                pipNotice = "任务小窗已关闭（设置里可开）；切到后台无法保持任务持续运行，任务可能被系统挂起/中断，也可点小窗图标手动开启保活。"
                 return
             }
             guard pipSuppressedGeneration != generation,
@@ -4676,7 +4849,8 @@ final class PregenManager: ObservableObject {
             // Already up (e.g. next batch item): refresh the
             // frame title/percent instead of restarting.
             PregenPiPManager.shared.refresh(
-                percent: Int(progress * 100), title: title)
+                percent: taskPiPPercent, title: taskPiPTitle,
+                detail: taskPiPDetail)
             pipNotice = ""
             return
         }
@@ -4698,7 +4872,7 @@ final class PregenManager: ObservableObject {
             AppLog.write("pregen", "pregen pip deferred: app backgrounded, start would be refused")
             return
         }
-        if PiPManager.shared.isStartingOrActive || VLCEngine.anyPiPActive {
+        if !PiPArbiter.shared.canStartTaskPiP {
             pipNotice = "视频小窗占用中，任务小窗未开启；视频小窗关闭后下次切到后台会自动开启，或在任务页点小窗图标手动开启。"
             AppLog.write("pregen", "pregen pip skipped: manual video pip active (priority)")
             return
@@ -4728,7 +4902,8 @@ final class PregenManager: ObservableObject {
         // except a manual tap claims it.)
         pipOpenedAutomatically = auto
         PregenPiPManager.shared.start(
-            percent: Int(progress * 100), title: title, in: window, auto: auto)
+            percent: taskPiPPercent, title: taskPiPTitle,
+            detail: taskPiPDetail, in: window, auto: auto)
         AppLog.write("pregen", "pregen pip enter auto=\(auto) (keep-alive, playback untouched)")
     }
 }

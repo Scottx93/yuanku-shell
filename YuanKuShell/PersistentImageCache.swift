@@ -189,9 +189,9 @@ final class PersistentImageCache: ObservableObject {
 
     func ensurePhotoCached(file: String) async -> URL? {
         guard let normalized = Self.normalizePhotoFile(file) else { return nil }
-        return await engine.ensureCached(type: "photo",
-                                         key: "photo|" + normalized,
-                                         rel: normalized)
+        return await engine.ensureCached(
+            type: "photo", key: "photo|" + normalized,
+            rel: Self.photoFileForRequest(normalized))
     }
 
     private func cachedFileURL(key: String) -> URL? {
@@ -310,18 +310,48 @@ final class PersistentImageCache: ObservableObject {
         return String(hex.prefix(16))
     }
 
-    /// "photos/x.jpg?t=123" / "x.jpg" -> "photos/x.jpg"; rejects
-    /// data: URLs and non-image extensions.
+    /// "photos/x.jpg?t=123" / "x.jpg" -> "photos/x.jpg";
+    /// build 49: a version (?v=/?t= or trailing #<version>
+    /// from the web-list JS) stays in the normalized key as
+    /// "photos/x.jpg#<version>", so a same-name actor-photo
+    /// replace misses the old cache entry immediately
+    /// instead of showing stale inside the 24h window.
+    /// Rejects data: URLs and non-image extensions.
     nonisolated static func normalizePhotoFile(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.lowercased().hasPrefix("data:") else { return nil }
-        if let query = text.firstIndex(of: "?") { text = String(text[..<query]) }
+        var version = ""
+        if let hash = text.firstIndex(of: "#") {
+            version = String(text[text.index(after: hash)...])
+            text = String(text[..<hash])
+        }
+        if let query = text.firstIndex(of: "?") {
+            let qs = String(text[text.index(after: query)...])
+            text = String(text[..<query])
+            if version.isEmpty {
+                for pair in qs.split(separator: "&") {
+                    let kv = pair.split(separator: "=", maxSplits: 1)
+                    if kv.count == 2, kv[0] == "v" || kv[0] == "t" {
+                        version = String(kv[1])
+                    }
+                }
+            }
+        }
         let name = (text as NSString).lastPathComponent
         let ext = (name as NSString).pathExtension.lowercased()
         guard ["jpg", "jpeg", "png", "webp"].contains(ext), !name.isEmpty else {
             return nil
         }
+        let cleanVersion = version.filter {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+        }
         return "photos/" + name
+            + (cleanVersion.isEmpty ? "" : "#" + cleanVersion)
+    }
+    /// Strip the #<version> key suffix for the thumb request.
+    nonisolated static func photoFileForRequest(_ normalized: String) -> String {
+        normalized.split(separator: "#", maxSplits: 1).first
+            .map(String.init) ?? normalized
     }
 
     /// Login cookie header for the server. The WKWebView session

@@ -1,7 +1,26 @@
 import SwiftUI
 import UIKit
 
+/// Build 49: background URLSession relaunch events for
+/// downloads that finished while the app was killed.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            DownloadManager.shared.backgroundCompletionHandler =
+                completionHandler
+            // Touching the manager reattaches to live tasks.
+            _ = DownloadManager.shared.hasActiveDownloads
+        }
+    }
+}
+
 @main struct YuanKuShellApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self)
+    private var appDelegate
     init() {
         // First-frame background follows the in-app appearance
         // setting (build 39): without this the window defaults to

@@ -1,8 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// 本机整个文件夹作底部页签 (user 2026-12-21): user picks a folder
-// in Files, it appears as a bottom tab like SMB. Access persists
+// 本机整个文件夹 (user 2026-12-21; build 49 shown inside
+// the 文件 tab, no longer its own bottom tab). Access persists
 // across launches via a security-scoped bookmark in UserDefaults.
 struct LocalFolder: Identifiable, Equatable {
     var id: UUID
@@ -159,7 +159,7 @@ struct LocalFolderTabView: View {
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
                             Button(role: .destructive) { showRemove = true } label: {
-                                Label("移除这个文件夹页签", systemImage: "trash")
+                                Label("从文件里移除", systemImage: "trash")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -169,12 +169,12 @@ struct LocalFolderTabView: View {
                         .accessibilityLabel("文件夹选项")
                     }
                 }
-                .confirmationDialog("移除「\(folder.name)」页签？",
+                .confirmationDialog("移除「\(folder.name)」？",
                                     isPresented: $showRemove, titleVisibility: .visible) {
-                    Button("移除页签", role: .destructive) { store.remove(folder) }
+                    Button("移除", role: .destructive) { store.remove(folder) }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("只移除底部页签，不删除文件夹里的任何文件。")
+                    Text("只从文件列表移除，不删除文件夹里的任何文件。")
                 }
         }
     }

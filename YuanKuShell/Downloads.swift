@@ -1,0 +1,1178 @@
+import SwiftUI
+import Photos
+import AVFoundation
+import WebKit
+import CryptoKit
+
+// Build 49 (Scott 2026-12-24): video downloads (single + batch),
+// unified 文件 tab, Photos entry. Code only this round -- Scott
+// confirms before any compile.
+//
+// Downloads land in Documents/Downloads and surface in 本机已存
+// (LocalFilesView.listDocs includes that folder). The record
+// keeps the server rel, so playback carries rel into the player
+// and an already-generated local subtitle track (keyed
+// "rel:<rel>") is found exactly as for streamed playback; the
+// cover thumbnail is saved beside the video. Deleting the local
+// copy never touches the server.
+//
+// Transfer uses a background URLSession (survives app kill /
+// backgrounding, resume data for pause/continue) and shares the
+// task PiP keep-alive with subtitle generation (PregenManager
+// reconcile; foreground never pops it, manual close honoured).
+
+struct DownloadRequestItem {
+    var rel: String
+    var url: String
+    var title: String
+    var region: String?
+    var size: Int64
+}
+
+struct DownloadRecord: Codable, Identifiable, Equatable {
+    enum State: String, Codable {
+        case queued, downloading, paused, completed, failed, cancelled
+    }
+    var id: UUID
+    var rel: String
+    var urlString: String
+    var title: String
+    var region: String?
+    var size: Int64            // expected bytes from the library (0 = unknown)
+    var received: Int64 = 0
+    var total: Int64 = 0       // server-reported total once running
+    var state: State = .queued
+    var fileName: String       // inside Documents/Downloads
+    var coverFileName: String? // sidecar jpg beside the video
+    var errorText: String = ""
+    var createdAt: Date = Date()
+    var finishedAt: Date?
+
+    var expectedBytes: Int64 { total > 0 ? total : size }
+    var fraction: Double {
+        let t = expectedBytes
+        guard t > 0 else { return state == .completed ? 1 : 0 }
+        return min(1, Double(received) / Double(t))
+    }
+    var isActive: Bool { state == .queued || state == .downloading }
+}
+
+@MainActor
+final class DownloadManager: NSObject, ObservableObject {
+    static let shared = DownloadManager()
+
+    @Published private(set) var records: [DownloadRecord] = []
+    /// Transient user-facing notice (space check, skipped count).
+    @Published var notice = ""
+    @Published private(set) var speeds: [UUID: Double] = [:]  // bytes/sec
+
+    private var tasks: [UUID: URLSessionDownloadTask] = [:]
+    private var lastSample: [UUID: (bytes: Int64, at: Date)] = [:]
+    private let maxConcurrent = 2
+
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.background(
+            withIdentifier: "com.scott.yuanku.downloads")
+        cfg.sessionSendsLaunchEvents = true
+        cfg.isDiscretionary = false
+        cfg.allowsCellularAccess = true
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg, delegate: self,
+                          delegateQueue: nil)
+    }()
+
+    /// Set by the app delegate for background-session relaunch.
+    var backgroundCompletionHandler: (() -> Void)?
+
+    var hasActiveDownloads: Bool { records.contains { $0.isActive } }
+    var activeCount: Int { records.filter { $0.isActive }.count }
+    var completedRecords: [DownloadRecord] {
+        records.filter { $0.state == .completed }
+    }
+    /// Aggregate percent/title for the shared task PiP when no
+    /// subtitle generation is running.
+    var pipPercent: Int {
+        let active = records.filter { $0.isActive || $0.state == .paused }
+        let total = active.reduce(Int64(0)) { $0 + $1.expectedBytes }
+        guard total > 0 else { return 0 }
+        let got = active.reduce(Int64(0)) { $0 + min($1.received, $1.expectedBytes) }
+        return Int(Double(got) / Double(total) * 100)
+    }
+    var totalSpeed: Double { speeds.values.reduce(0, +) }
+    var pipTitle: String {
+        let active = records.filter { $0.isActive }
+        guard let first = active.first else { return "下载" }
+        return active.count > 1
+            ? "下载 \(active.count) 部 · \(first.title)" : first.title
+    }
+
+    private override init() {
+        super.init()
+        load()
+        // Reattach to background tasks that survived a relaunch;
+        // records whose task is gone and file is missing go back
+        // to queued (resume data if we have it).
+        session.getAllTasks { [weak self] existing in
+            Task { @MainActor in
+                guard let self else { return }
+                var live: Set<UUID> = []
+                for task in existing {
+                    guard let id = UUID(uuidString: task.taskDescription ?? "")
+                    else { continue }
+                    live.insert(id)
+                    if let dl = task as? URLSessionDownloadTask {
+                        self.tasks[id] = dl
+                    }
+                }
+                var changed = false
+                for i in self.records.indices
+                where self.records[i].state == .downloading
+                    && !live.contains(self.records[i].id) {
+                    self.records[i].state = .queued
+                    changed = true
+                }
+                if changed { self.persist() }
+                self.pump()
+            }
+        }
+    }
+
+    // MARK: - Paths / persistence
+
+    static func downloadsDir() -> URL {
+        let dir = LocalFilesView.docsDir()
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private static func supportDir() -> URL {
+        let dir = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private var indexURL: URL {
+        Self.supportDir().appendingPathComponent("index.json")
+    }
+    private func resumeURL(_ id: UUID) -> URL {
+        Self.supportDir().appendingPathComponent("resume-\(id.uuidString).data")
+    }
+    func fileURL(for record: DownloadRecord) -> URL {
+        Self.downloadsDir().appendingPathComponent(record.fileName)
+    }
+    func coverURL(for record: DownloadRecord) -> URL? {
+        guard let name = record.coverFileName else { return nil }
+        let url = Self.downloadsDir().appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+    /// Record for a file in Documents/Downloads (playback rel /
+    /// cover lookup from the local list).
+    func record(forFile url: URL) -> DownloadRecord? {
+        records.first {
+            $0.state == .completed
+                && $0.fileName == url.lastPathComponent
+                && url.deletingLastPathComponent().lastPathComponent == "Downloads"
+        }
+    }
+    func isDownloaded(rel: String) -> Bool {
+        records.contains {
+            $0.rel == rel && $0.state == .completed
+                && FileManager.default.fileExists(atPath: fileURL(for: $0).path)
+        }
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode(
+                [DownloadRecord].self, from: data) else { return }
+        records = decoded.sorted { $0.createdAt > $1.createdAt }
+        AppLog.write("download", "records loaded count=\(records.count)")
+    }
+    private func persist() {
+        if let data = try? JSONEncoder().encode(records) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+    private func update(_ id: UUID, _ mutate: (inout DownloadRecord) -> Void) {
+        guard let i = records.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&records[i])
+        persist()
+    }
+
+    static func freeBytes() -> Int64 {
+        let url = downloadsDir()
+        let values = try? url.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+    static func sizeText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes),
+                                  countStyle: .file)
+    }
+
+    // MARK: - Enqueue
+
+    /// Returns (added, skippedAlreadyDownloadedOrQueued).
+    /// Space check: known sizes of the new items must fit in
+    /// free space minus a 200MB safety margin, else nothing is
+    /// enqueued and `notice` explains. Unknown sizes (0) are
+    /// allowed through and re-checked as totals arrive.
+    @discardableResult
+    func enqueue(_ items: [DownloadRequestItem]) -> (added: Int, skipped: Int) {
+        var fresh: [DownloadRequestItem] = []
+        var skipped = 0
+        for item in items {
+            if isDownloaded(rel: item.rel)
+                || records.contains(where: {
+                    $0.rel == item.rel && ($0.isActive || $0.state == .paused)
+                }) {
+                skipped += 1
+            } else {
+                fresh.append(item)
+            }
+        }
+        guard !fresh.isEmpty else {
+            notice = skipped > 0 ? "已下载或已在队列中，跳过 \(skipped) 部" : ""
+            return (0, skipped)
+        }
+        let need = fresh.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        let free = Self.freeBytes()
+        if need > 0, free > 0, need > free - 200 * 1024 * 1024 {
+            notice = "空间不足：需要 \(Self.sizeText(need))，"
+                + "可用 \(Self.sizeText(free))，未开始下载"
+            AppLog.write("download",
+                         "enqueue blocked space need=\(need) free=\(free)")
+            return (0, skipped)
+        }
+        for item in fresh {
+            // A failed/cancelled record for the same rel is
+            // replaced, not duplicated.
+            records.removeAll {
+                $0.rel == item.rel
+                    && ($0.state == .failed || $0.state == .cancelled)
+            }
+            let base = (item.rel as NSString).lastPathComponent
+            var fileName = base.isEmpty ? "video.mp4" : base
+            if records.contains(where: {
+                $0.fileName == fileName && $0.rel != item.rel
+            }) || FileManager.default.fileExists(
+                atPath: Self.downloadsDir()
+                    .appendingPathComponent(fileName).path) {
+                let hash = SHA256.hash(data: Data(item.rel.utf8))
+                    .prefix(4).map { String(format: "%02x", $0) }.joined()
+                let ext = (fileName as NSString).pathExtension
+                let stem = (fileName as NSString).deletingPathExtension
+                fileName = ext.isEmpty ? "\(stem)-\(hash)"
+                                       : "\(stem)-\(hash).\(ext)"
+            }
+            records.insert(DownloadRecord(
+                id: UUID(), rel: item.rel, urlString: item.url,
+                title: item.title, region: item.region,
+                size: item.size, fileName: fileName), at: 0)
+        }
+        persist()
+        notice = skipped > 0
+            ? "已加入下载 \(fresh.count) 部，跳过已下载 \(skipped) 部"
+            : "已加入下载 \(fresh.count) 部"
+        AppLog.write("download",
+                     "enqueued=\(fresh.count) skipped=\(skipped) need=\(need)")
+        pump()
+        PregenManager.shared.reconcileAutoPiP(reason: "download-start")
+        return (fresh.count, skipped)
+    }
+
+    // MARK: - Queue control
+
+    private func pump() {
+        let running = records.filter { $0.state == .downloading }.count
+        var slots = maxConcurrent - running
+        guard slots > 0 else { return }
+        // Oldest queued first (records are newest-first).
+        for record in records.reversed() where record.state == .queued {
+            guard slots > 0 else { break }
+            slots -= 1
+            start(record)
+        }
+    }
+
+    private func start(_ record: DownloadRecord) {
+        guard let url = URL(string: record.urlString) else {
+            update(record.id) {
+                $0.state = .failed; $0.errorText = "下载地址无效"
+            }
+            return
+        }
+        Task { @MainActor in
+            var request = URLRequest(url: url)
+            if let cookie = await Self.cookieHeader(for: url) {
+                request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+            let task: URLSessionDownloadTask
+            if let resume = try? Data(contentsOf: resumeURL(record.id)),
+               !resume.isEmpty {
+                task = session.downloadTask(withResumeData: resume)
+                AppLog.write("download", "resume title=\(record.title)")
+            } else {
+                task = session.downloadTask(with: request)
+            }
+            task.taskDescription = record.id.uuidString
+            tasks[record.id] = task
+            update(record.id) {
+                $0.state = .downloading; $0.errorText = ""
+            }
+            task.resume()
+            AppLog.write("download", "start title=\(record.title)")
+        }
+    }
+
+    func pause(_ record: DownloadRecord) {
+        guard let task = tasks[record.id] else {
+            update(record.id) { $0.state = .paused }
+            return
+        }
+        task.cancel(byProducingResumeData: { [weak self] data in
+            Task { @MainActor in
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    try? data.write(to: self.resumeURL(record.id),
+                                    options: .atomic)
+                }
+                self.tasks.removeValue(forKey: record.id)
+                self.speeds.removeValue(forKey: record.id)
+                self.update(record.id) { $0.state = .paused }
+                AppLog.write("download", "paused title=\(record.title)")
+                self.pump()
+                PregenManager.shared.reconcileAutoPiP(reason: "download-pause")
+            }
+        })
+    }
+
+    func resume(_ record: DownloadRecord) {
+        update(record.id) { $0.state = .queued; $0.errorText = "" }
+        pump()
+        PregenManager.shared.reconcileAutoPiP(reason: "download-resume")
+    }
+
+    func cancel(_ record: DownloadRecord) {
+        tasks[record.id]?.cancel()
+        tasks.removeValue(forKey: record.id)
+        speeds.removeValue(forKey: record.id)
+        try? FileManager.default.removeItem(at: resumeURL(record.id))
+        update(record.id) {
+            $0.state = .cancelled; $0.received = 0; $0.total = 0
+        }
+        AppLog.write("download", "cancelled title=\(record.title)")
+        pump()
+        PregenManager.shared.reconcileAutoPiP(reason: "download-cancel")
+    }
+
+    func retry(_ record: DownloadRecord) { resume(record) }
+
+    /// Remove a finished/failed/cancelled record; optionally
+    /// delete the local file + cover. Server copy untouched.
+    func remove(_ record: DownloadRecord, deleteFile: Bool) {
+        if record.isActive || record.state == .paused { cancel(record) }
+        if deleteFile {
+            try? FileManager.default.removeItem(at: fileURL(for: record))
+            if let cover = coverURL(for: record) {
+                try? FileManager.default.removeItem(at: cover)
+            }
+            LocalFilesView.unhideDoc(fileURL(for: record))
+        }
+        try? FileManager.default.removeItem(at: resumeURL(record.id))
+        records.removeAll { $0.id == record.id }
+        persist()
+        AppLog.write("download",
+                     "removed title=\(record.title) deleteFile=\(deleteFile)")
+    }
+
+    func clearFinished() {
+        records.removeAll {
+            $0.state == .failed || $0.state == .cancelled
+        }
+        persist()
+    }
+
+    // MARK: - Completion helpers
+
+    private func finish(id: UUID, tempURL: URL) {
+        guard let record = records.first(where: { $0.id == id }) else { return }
+        let dest = fileURL(for: record)
+        do {
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tempURL, to: dest)
+        } catch {
+            update(id) {
+                $0.state = .failed
+                $0.errorText = "保存失败：\(error.localizedDescription)"
+            }
+            pump()
+            return
+        }
+        LocalFilesView.unhideDoc(dest)
+        try? FileManager.default.removeItem(at: resumeURL(id))
+        let bytes = (try? dest.resourceValues(forKeys: [.fileSizeKey])
+            .fileSize) ?? 0
+        update(id) {
+            $0.state = .completed
+            $0.received = Int64(bytes)
+            $0.total = Int64(bytes)
+            $0.finishedAt = Date()
+            $0.errorText = ""
+        }
+        speeds.removeValue(forKey: id)
+        AppLog.write("download",
+                     "completed title=\(record.title) bytes=\(bytes)")
+        Task { await fetchCover(for: id) }
+        pump()
+        PregenManager.shared.reconcileAutoPiP(reason: "download-finished")
+    }
+
+    private func fail(id: UUID, error: Error) {
+        let ns = error as NSError
+        // Pause/cancel produce NSURLErrorCancelled; those paths
+        // already set state, do not overwrite with failure.
+        if ns.code == NSURLErrorCancelled { return }
+        if let resume = ns.userInfo[NSURLSessionDownloadTaskResumeData]
+            as? Data, !resume.isEmpty {
+            try? resume.write(to: resumeURL(id), options: .atomic)
+        }
+        update(id) {
+            $0.state = .failed
+            $0.errorText = error.localizedDescription
+        }
+        speeds.removeValue(forKey: id)
+        AppLog.write("download", "failed code=\(ns.code)")
+        pump()
+        PregenManager.shared.reconcileAutoPiP(reason: "download-failed")
+    }
+
+    /// Cover sidecar: reuse the persistent image cache when it
+    /// already has the thumb, else fetch /api/thumb once.
+    private func fetchCover(for id: UUID) async {
+        guard let record = records.first(where: { $0.id == id }) else { return }
+        let coverName = (record.fileName as NSString)
+            .deletingPathExtension + ".cover.jpg"
+        let dest = Self.downloadsDir().appendingPathComponent(coverName)
+        if let cached = PersistentImageCache.shared
+            .cachedCoverURL(rel: record.rel),
+           (try? FileManager.default.copyItem(at: cached, to: dest)) != nil {
+            update(id) { $0.coverFileName = coverName }
+            return
+        }
+        guard let videoURL = URL(string: record.urlString),
+              var comps = URLComponents(
+                url: videoURL, resolvingAgainstBaseURL: false)
+        else { return }
+        comps.path = "/api/thumb"
+        comps.queryItems = [
+            URLQueryItem(name: "type", value: "cover"),
+            URLQueryItem(name: "rel", value: record.rel),
+            URLQueryItem(name: "w", value: "480"),
+        ]
+        guard let thumbURL = comps.url else { return }
+        var request = URLRequest(url: thumbURL)
+        if let cookie = await Self.cookieHeader(for: thumbURL) {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count > 2, data[0] == 0xFF, data[1] == 0xD8,
+              (try? data.write(to: dest, options: .atomic)) != nil
+        else { return }
+        update(id) { $0.coverFileName = coverName }
+        AppLog.write("download", "cover saved title=\(record.title)")
+    }
+
+    /// Login cookie from the web view store (same merge as the
+    /// image cache / playback): downloads need the session.
+    private static func cookieHeader(for url: URL) async -> String? {
+        guard let host = url.host else { return nil }
+        var byName: [String: HTTPCookie] = [:]
+        for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
+            byName[cookie.name] = cookie
+        }
+        let webCookies = await WKWebsiteDataStore.default()
+            .httpCookieStore.allCookies()
+        for cookie in webCookies
+        where cookie.domain == host
+            || host.hasSuffix(cookie.domain.hasPrefix(".")
+                              ? cookie.domain : "." + cookie.domain) {
+            byName[cookie.name] = cookie
+        }
+        guard !byName.isEmpty else { return nil }
+        return HTTPCookie.requestHeaderFields(
+            with: Array(byName.values))["Cookie"]
+    }
+}
+
+extension DownloadManager: URLSessionDownloadDelegate {
+    nonisolated func urlSession(
+        _ session: URLSession, downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard let id = UUID(uuidString: downloadTask.taskDescription ?? "")
+        else { return }
+        Task { @MainActor in
+            let now = Date()
+            if let last = lastSample[id] {
+                let dt = now.timeIntervalSince(last.at)
+                if dt >= 0.5 {
+                    speeds[id] = Double(totalBytesWritten - last.bytes) / dt
+                    lastSample[id] = (totalBytesWritten, now)
+                }
+            } else {
+                lastSample[id] = (totalBytesWritten, now)
+            }
+            // Persist at most on visible change; received/total
+            // drive the task page progress.
+            if let i = records.firstIndex(where: { $0.id == id }),
+               records[i].received != totalBytesWritten {
+                records[i].received = totalBytesWritten
+                if totalBytesExpectedToWrite > 0 {
+                    records[i].total = totalBytesExpectedToWrite
+                }
+                if records[i].state == .queued {
+                    records[i].state = .downloading
+                }
+            }
+            PregenManager.shared.refreshTaskPiPFrame()
+        }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession, downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        guard let id = UUID(uuidString: downloadTask.taskDescription ?? "")
+        else { return }
+        // The temp file is deleted when this returns: move it
+        // out synchronously first.
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yuanku-dl-\(id.uuidString)")
+        try? FileManager.default.removeItem(at: staging)
+        do {
+            try FileManager.default.moveItem(at: location, to: staging)
+        } catch {
+            Task { @MainActor in fail(id: id, error: error) }
+            return
+        }
+        let status = (downloadTask.response as? HTTPURLResponse)?
+            .statusCode ?? 0
+        Task { @MainActor in
+            tasks.removeValue(forKey: id)
+            lastSample.removeValue(forKey: id)
+            if status == 200 || status == 206 {
+                finish(id: id, tempURL: staging)
+            } else {
+                try? FileManager.default.removeItem(at: staging)
+                fail(id: id, error: NSError(
+                    domain: "源库下载", code: status,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        status == 401 || status == 403
+                            ? "未登录或授权已过期，请回资源库重新登录后再下载"
+                            : "服务器返回 \(status)"]))
+            }
+        }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let error,
+              let id = UUID(uuidString: task.taskDescription ?? "")
+        else { return }
+        Task { @MainActor in
+            tasks.removeValue(forKey: id)
+            lastSample.removeValue(forKey: id)
+            fail(id: id, error: error)
+        }
+    }
+
+    nonisolated func urlSessionDidFinishEvents(
+        forBackgroundURLSession session: URLSession
+    ) {
+        Task { @MainActor in
+            backgroundCompletionHandler?()
+            backgroundCompletionHandler = nil
+        }
+    }
+}
+
+// MARK: - 文件 tab (build 49: SMB tab renamed 文件, unified sources)
+
+struct FilesTabView: View {
+    var onPlay: (URL, [PlaylistItem]) -> Void
+    @ObservedObject private var smbStore = SMBStore.shared
+    @ObservedObject private var folderStore = LocalFolderStore.shared
+    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var showAdd = false
+    @State private var pendingFolderRemove: LocalFolder?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink {
+                        PhotosBrowserView(onPlay: onPlay)
+                    } label: {
+                        sourceRow("相册", "连接 iPhone 相册，浏览并播放视频",
+                                  icon: "photo.on.rectangle.angled")
+                    }
+                    NavigationLink {
+                        DownloadedVideosView(onPlay: onPlay)
+                    } label: {
+                        sourceRow("下载到本机",
+                                  downloads.completedRecords.isEmpty
+                                    ? "从资源库下载的视频存这里，离线播放"
+                                    : "\(downloads.completedRecords.count) 部已下载"
+                                      + (downloads.hasActiveDownloads
+                                         ? " · \(downloads.activeCount) 部下载中" : ""),
+                                  icon: "arrow.down.circle.fill")
+                    }
+                    NavigationLink {
+                        LocalFilesView(onPlay: onPlay)
+                    } label: {
+                        sourceRow("本机文档", "相册导入 / 文件 App / Wi-Fi 传输",
+                                  icon: "iphone")
+                    }
+                }
+                if !smbStore.servers.isEmpty {
+                    Section("SMB") {
+                        ForEach(smbStore.servers) { server in
+                            NavigationLink {
+                                SMBBrowseView(
+                                    config: server,
+                                    share: server.share.isEmpty ? nil : server.share,
+                                    path: server.path)
+                            } label: {
+                                sourceRow(server.displayName, server.subtitle,
+                                          icon: "server.rack")
+                            }
+                        }
+                    }
+                }
+                if !folderStore.folders.isEmpty {
+                    Section("本机文件夹") {
+                        ForEach(folderStore.folders) { folder in
+                            NavigationLink {
+                                LocalFolderListView(dir: folder.url,
+                                                    title: folder.name,
+                                                    onPlay: onPlay)
+                            } label: {
+                                sourceRow(folder.name, "本机文件夹",
+                                          icon: "folder.fill")
+                            }
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    pendingFolderRemove = folder
+                                } label: {
+                                    Label("移除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button { showAdd = true } label: {
+                        Label("添加 SMB / 本机文件夹", systemImage: "plus.circle.fill")
+                    }
+                    .frame(minHeight: 44)
+                } footer: {
+                    Text("新增的 SMB 和本机文件夹都显示在这里，不再单独占底部页签。")
+                }
+            }
+            .navigationTitle("文件")
+            .sheet(isPresented: $showAdd) {
+                AddStorageView(onPlay: onPlay)
+            }
+            .confirmationDialog(
+                "移除「\(pendingFolderRemove?.name ?? "")」？",
+                isPresented: Binding(
+                    get: { pendingFolderRemove != nil },
+                    set: { if !$0 { pendingFolderRemove = nil } }),
+                titleVisibility: .visible) {
+                Button("移除", role: .destructive) {
+                    if let folder = pendingFolderRemove {
+                        folderStore.remove(folder)
+                    }
+                    pendingFolderRemove = nil
+                }
+                Button("取消", role: .cancel) { pendingFolderRemove = nil }
+            } message: {
+                Text("只从文件列表移除，不删除文件夹里的任何文件。")
+            }
+        }
+    }
+
+    private func sourceRow(_ title: String, _ subtitle: String,
+                           icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(.primary)
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).lineLimit(1)
+                Text(subtitle).font(.caption)
+                    .foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(subtitle)")
+    }
+}
+
+/// Downloaded videos (completed records): cover sidecar,
+/// size, subtitle badge when a local track exists. Delete
+/// removes only the local copy.
+struct DownloadedVideosView: View {
+    var onPlay: (URL, [PlaylistItem]) -> Void
+    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var pendingDelete: DownloadRecord?
+
+    var body: some View {
+        Group {
+            if downloads.completedRecords.isEmpty {
+                ContentUnavailableView {
+                    Label("暂无已下载视频", systemImage: "arrow.down.circle")
+                } description: {
+                    Text("在资源库视频卡片点「下载」，或批量多选后点「下载」，下完存这里离线播放。")
+                }
+            } else {
+                List {
+                    ForEach(downloads.completedRecords) { record in
+                        Button { play(record) } label: {
+                            HStack(spacing: 12) {
+                                coverThumb(record)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.title).lineLimit(2)
+                                        .foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(DownloadManager.sizeText(
+                                            record.expectedBytes))
+                                        if PregenSubtitleCache.hasLocalTrack(
+                                            videoID: "rel:" + record.rel) {
+                                            Text("字幕")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue,
+                                                            in: RoundedRectangle(cornerRadius: 4))
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("已下载视频，\(record.title)")
+                        .accessibilityHint("离线播放")
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                pendingDelete = record
+                            } label: {
+                                Label("删除本机文件", systemImage: "trash")
+                            }
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                pendingDelete = record
+                            } label: {
+                                Label("删除本机文件", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("下载到本机")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("删除本机文件？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible) {
+            Button("删除本机文件", role: .destructive) {
+                if let record = pendingDelete {
+                    downloads.remove(record, deleteFile: true)
+                }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("只删 iPhone 里的副本和封面，服务端原文件和已生成字幕不受影响。")
+        }
+    }
+
+    @ViewBuilder
+    private func coverThumb(_ record: DownloadRecord) -> some View {
+        if let cover = downloads.coverURL(for: record),
+           let image = UIImage(contentsOfFile: cover.path) {
+            Image(uiImage: image)
+                .resizable().scaledToFill()
+                .frame(width: 72, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "play.rectangle.fill")
+                .font(.title2).foregroundStyle(.secondary)
+                .frame(width: 72, height: 44)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func play(_ record: DownloadRecord) {
+        let list = downloads.completedRecords.map {
+            PlaylistItem(url: downloads.fileURL(for: $0),
+                         title: $0.title, region: $0.region,
+                         rel: $0.rel)
+        }
+        onPlay(downloads.fileURL(for: record), list)
+    }
+}
+
+// MARK: - 相册 (build 49: permission only when entered)
+
+struct PhotosBrowserView: View {
+    var onPlay: (URL, [PlaylistItem]) -> Void
+    @State private var status: PHAuthorizationStatus =
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @State private var assets: [PHAsset] = []
+    @State private var loadingID: String?
+    @State private var errorText = ""
+
+    var body: some View {
+        Group {
+            switch status {
+            case .authorized, .limited:
+                if assets.isEmpty {
+                    ContentUnavailableView {
+                        Label("相册里没有视频", systemImage: "photo.on.rectangle")
+                    } description: {
+                        Text(status == .limited
+                             ? "当前是受限访问，只显示你允许的照片。可在系统设置里改为完整访问。"
+                             : "相册里暂时没有可播放的视频。")
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
+                                            GridItem(.flexible(), spacing: 3),
+                                            GridItem(.flexible(), spacing: 3)],
+                                  spacing: 3) {
+                            ForEach(assets, id: \.localIdentifier) { asset in
+                                PhotoAssetCell(asset: asset,
+                                               loading: loadingID == asset.localIdentifier) {
+                                    play(asset)
+                                }
+                            }
+                        }
+                        .padding(3)
+                    }
+                }
+            case .denied, .restricted:
+                ContentUnavailableView {
+                    Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
+                } description: {
+                    Text("源库需要相册权限才能浏览和播放相册视频。请在系统设置里允许。")
+                } actions: {
+                    Button("去系统设置") {
+                        if let url = URL(string: UIApplication
+                            .openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
+                }
+            default:
+                ProgressView("正在连接相册…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .navigationTitle("相册")
+        .navigationBarTitleDisplayMode(.inline)
+        .overlay(alignment: .bottom) {
+            if !errorText.isEmpty {
+                Text(errorText)
+                    .font(.footnote)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 16)
+            }
+        }
+        .task {
+            // Permission is requested only here, when the user
+            // actually opens 相册 (Scott 2026-12-24).
+            if status == .notDetermined {
+                status = await PHPhotoLibrary
+                    .requestAuthorization(for: .readWrite)
+                AppLog.write("photos", "authorization=\(status.rawValue)")
+            }
+            reload()
+        }
+        .refreshable { reload() }
+    }
+
+    private func reload() {
+        guard status == .authorized || status == .limited else { return }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [
+            NSSortDescriptor(key: "creationDate", ascending: false)
+        ]
+        let result = PHAsset.fetchAssets(with: .video, options: options)
+        var out: [PHAsset] = []
+        result.enumerateObjects { asset, _, _ in out.append(asset) }
+        assets = out
+        AppLog.write("photos", "videos=\(out.count)")
+    }
+
+    private func play(_ asset: PHAsset) {
+        guard loadingID == nil else { return }
+        loadingID = asset.localIdentifier
+        errorText = ""
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true  // iCloud originals
+        options.deliveryMode = .highQualityFormat
+        PHImageManager.default().requestAVAsset(
+            forVideo: asset, options: options) { avAsset, _, info in
+            Task { @MainActor in
+                loadingID = nil
+                if let urlAsset = avAsset as? AVURLAsset {
+                    let name = urlAsset.url.lastPathComponent
+                    AppLog.write("photos", "play name=\(name)")
+                    onPlay(urlAsset.url,
+                           [PlaylistItem(url: urlAsset.url, title: name)])
+                } else {
+                    let err = info?[PHImageErrorKey] as? Error
+                    errorText = "相册视频打开失败"
+                        + (err.map { "：\($0.localizedDescription)" } ?? "")
+                    AppLog.write("photos", "play failed")
+                }
+            }
+        }
+    }
+}
+
+private struct PhotoAssetCell: View {
+    var asset: PHAsset
+    var loading: Bool
+    var onTap: () -> Void
+    @State private var thumb: UIImage?
+
+    var body: some View {
+        Button(action: onTap) {
+            ZStack(alignment: .bottomTrailing) {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable().scaledToFill()
+                } else {
+                    Color(.tertiarySystemFill)
+                }
+                if loading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black.opacity(0.35))
+                } else {
+                    Text(durationText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(Color.black.opacity(0.55),
+                                    in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("相册视频，时长 \(durationText)")
+        .accessibilityHint("播放，带实时翻译")
+        .task(id: asset.localIdentifier) {
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .opportunistic
+            options.resizeMode = .fast
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 320, height: 320),
+                contentMode: .aspectFill, options: options) { image, _ in
+                if let image {
+                    Task { @MainActor in thumb = image }
+                }
+            }
+        }
+    }
+    private var durationText: String {
+        let s = Int(asset.duration.rounded())
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+// MARK: - 任务 page download section (build 49)
+
+struct DownloadTasksSection: View {
+    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var pendingDelete: DownloadRecord?
+
+    var body: some View {
+        if !downloads.records.isEmpty || !downloads.notice.isEmpty {
+            Section {
+                if !downloads.notice.isEmpty {
+                    Text(downloads.notice)
+                        .font(.footnote).foregroundStyle(.primary)
+                }
+                ForEach(downloads.records) { record in
+                    row(record)
+                }
+            } header: {
+                HStack {
+                    Text("下载")
+                    if downloads.hasActiveDownloads {
+                        Button { PregenManager.shared.enterPiP() } label: {
+                            Image(systemName: "pip.enter")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("任务小窗")
+                    }
+                    Spacer()
+                    if downloads.records.contains(where: {
+                        $0.state == .failed || $0.state == .cancelled
+                    }) {
+                        Button("清除失败/取消") { downloads.clearFinished() }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
+            .confirmationDialog("删除本机文件？",
+                isPresented: Binding(
+                    get: { pendingDelete != nil },
+                    set: { if !$0 { pendingDelete = nil } }),
+                titleVisibility: .visible) {
+                Button("删除本机文件", role: .destructive) {
+                    if let record = pendingDelete {
+                        downloads.remove(record, deleteFile: true)
+                    }
+                    pendingDelete = nil
+                }
+                Button("取消", role: .cancel) { pendingDelete = nil }
+            } message: {
+                Text("只删 iPhone 里的副本，服务端原文件不受影响。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ record: DownloadRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: icon(record.state))
+                    .foregroundColor(color(record.state))
+                    .accessibilityHidden(true)
+                Text(record.title).font(.subheadline).lineLimit(2)
+                Spacer(minLength: 0)
+                Text(stateText(record))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if record.isActive || record.state == .paused {
+                ProgressView(value: record.fraction)
+                Text(detailText(record))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if record.state == .failed, !record.errorText.isEmpty {
+                Text(record.errorText)
+                    .font(.footnote).foregroundStyle(.orange).lineLimit(2)
+            }
+            HStack(spacing: 16) {
+                switch record.state {
+                case .downloading, .queued:
+                    Button("暂停") { downloads.pause(record) }
+                    Button("取消", role: .destructive) {
+                        downloads.cancel(record)
+                    }
+                case .paused:
+                    Button("继续") { downloads.resume(record) }
+                    Button("取消", role: .destructive) {
+                        downloads.cancel(record)
+                    }
+                case .failed, .cancelled:
+                    Button("重试") { downloads.retry(record) }
+                    Button("删除记录", role: .destructive) {
+                        downloads.remove(record, deleteFile: false)
+                    }
+                case .completed:
+                    Button("删除本机文件", role: .destructive) {
+                        pendingDelete = record
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.footnote.weight(.semibold))
+            .buttonStyle(.borderless)
+            .frame(minHeight: 44)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func icon(_ state: DownloadRecord.State) -> String {
+        switch state {
+        case .downloading: return "arrow.down.circle.fill"
+        case .queued: return "clock"
+        case .paused: return "pause.circle.fill"
+        case .completed: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.circle.fill"
+        case .cancelled: return "xmark.circle"
+        }
+    }
+    private func color(_ state: DownloadRecord.State) -> Color {
+        switch state {
+        case .completed: return .green
+        case .failed: return .orange
+        case .paused: return .orange
+        default: return .accentColor
+        }
+    }
+    private func stateText(_ record: DownloadRecord) -> String {
+        switch record.state {
+        case .downloading: return "\(Int(record.fraction * 100))%"
+        case .queued: return "排队中"
+        case .paused: return "已暂停 \(Int(record.fraction * 100))%"
+        case .completed: return "已下载"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
+    private func detailText(_ record: DownloadRecord) -> String {
+        var parts = ["\(DownloadManager.sizeText(record.received))"
+                     + " / \(DownloadManager.sizeText(record.expectedBytes))"]
+        if record.state == .downloading,
+           let speed = downloads.speeds[record.id], speed > 0 {
+            parts.append(DownloadManager.sizeText(Int64(speed)) + "/s")
+        }
+        return parts.joined(separator: " · ")
+    }
+}

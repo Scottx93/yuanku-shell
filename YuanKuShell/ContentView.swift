@@ -54,9 +54,9 @@ private struct YuankuLogoGlyph: View {
 
 enum ShellTab: Hashable {
     case library
-    case smb
-    case localFolder(UUID)
-    case localFolders
+    /// Build 49: SMB + 本机文件夹 tabs merged into one
+    /// 文件 tab (unified source list inside).
+    case files
     case tasks
     case settings
     case add
@@ -223,25 +223,11 @@ struct ContentView: View {
                 }
             }
             }
-            if !smbStore.servers.isEmpty {
-                // server.rack has no .fill variant; externaldrive.fill
-                // keeps every tab icon in the filled style.
-                Tab("SMB", systemImage: "externaldrive.fill", value: ShellTab.smb) {
-                    SMBTabView(store: smbStore) { url, list in playlist = list; playerURL = url }
-                            }
-            }
-            if folderStore.folders.count > 1 {
-                // Tab overflow: several local folders merge into
-                // one 本机 tab with a folder list inside.
-                Tab("本机", systemImage: "folder.fill", value: ShellTab.localFolders) {
-                    LocalFoldersMergedView(folders: folderStore.folders) { url, list in playlist = list; playerURL = url }
-                }
-            } else {
-                ForEach(folderStore.folders) { folder in
-                    Tab(folder.name, systemImage: "folder.fill", value: ShellTab.localFolder(folder.id)) {
-                        LocalFolderTabView(folder: folder) { url, list in playlist = list; playerURL = url }
-                    }
-                }
+            // Build 49 (Scott): bottom SMB renamed 文件;
+            // added SMB / 本机文件夹 / 本机文档 / 下载 /
+            // 相册 all live inside it, no per-source tabs.
+            Tab("文件", systemImage: "folder.fill", value: ShellTab.files) {
+                FilesTabView { url, list in playlist = list; playerURL = url }
             }
             Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
                 GenerationTasksView(onBrowseLibrary: { selectedTab = .library })
@@ -287,16 +273,6 @@ struct ContentView: View {
         }
         .fullScreenCover(item: Binding(get: { playerURL.map { IdentifiedURL(url: $0) } }, set: { playerURL = $0?.url })) { item in
             LivePlayerView(url: item.url, playlist: playlist, bridge: bridge)
-        }
-        .onChange(of: smbStore.servers.isEmpty) { empty in
-            if empty && selectedTab == .smb { selectedTab = .library }
-        }
-        .onChange(of: folderStore.folders.count) { count in
-            if count > 1, case .localFolder = selectedTab {
-                selectedTab = .localFolders
-            } else if count <= 1, selectedTab == .localFolders {
-                selectedTab = folderStore.folders.first.map { .localFolder($0.id) } ?? .library
-            }
         }
         .sheet(isPresented: $showAddStorage) {
             AddStorageView { url, list in playlist = list; playerURL = url }
@@ -370,6 +346,7 @@ struct LocalFoldersMergedView: View {
 struct GenerationTasksView: View {
     var onBrowseLibrary: () -> Void = {}
     @ObservedObject private var pregenManager = PregenManager.shared
+    @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var confirmClearCompletedTasks = false
     @State private var confirmClearFailedTasks = false
     @State private var confirmCancelGeneration = false
@@ -421,6 +398,8 @@ struct GenerationTasksView: View {
             && !pregenManager.batchActive
             && pregenManager.batchQueue.isEmpty
             && !pregenManager.retainedFailed
+            && downloadManager.records.isEmpty
+            && downloadManager.notice.isEmpty
     }
 
     var body: some View {
@@ -428,9 +407,9 @@ struct GenerationTasksView: View {
             Group {
             if isCompletelyEmpty {
                 ContentUnavailableView {
-                    Label("暂无生成任务", systemImage: "captions.bubble.fill")
+                    Label("暂无任务", systemImage: "captions.bubble.fill")
                 } description: {
-                    Text("在视频列表点「批量生成字幕」多选，或播放时在字幕菜单生成。")
+                    Text("字幕生成和视频下载任务都显示在这里。在视频列表点「批量生成字幕」多选，或点「下载」下载到本机。")
                 } actions: {
                     Button("去资源库") { onBrowseLibrary() }
                         .buttonStyle(.borderedProminent)
@@ -438,6 +417,7 @@ struct GenerationTasksView: View {
                 }
             } else {
             List {
+                DownloadTasksSection()
                 if pregenManager.generating {
                     Section("正在生成") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -947,7 +927,7 @@ struct SettingsTabView: View {
                             .onChange(of: pregenPiPEnabled) { _, on in
                                 PregenManager.shared.autoPiPToggleChanged(enabled: on)
                             }
-                        Text("关闭任务小窗后，切后台无法保持生成持续。")
+                        Text("关闭任务小窗后，切后台无法保持生成和下载持续。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
@@ -2426,6 +2406,154 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.add(
             WeakScriptMessageHandler(context.coordinator),
             name: "yuankuBatchPregen")
+        // Build 49 downloads: single (card long-press menu /
+        // 修改弹窗 button, injected below) and batch (the
+        // multi-select bar's 下载 button in the page script,
+        // shell-gated like yuankuBatchPregen) post
+        // [{rel,url,title,region,size}] here.
+        cfg.userContentController.add(
+            WeakScriptMessageHandler(context.coordinator),
+            name: "yuankuDownload")
+        let downloadJS = #"""
+        (function(){
+          if (window.__yuankuDownloadInstalled) return;
+          window.__yuankuDownloadInstalled = true;
+          function handler(){
+            return window.webkit && window.webkit.messageHandlers
+              && window.webkit.messageHandlers.yuankuDownload;
+          }
+          function fmtSize(n){
+            if (!n) return '大小未知';
+            var u = ['B','KB','MB','GB'], i = 0;
+            while (n >= 1024 && i < 3) { n /= 1024; i++; }
+            return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+          }
+          function itemOf(card){
+            var link = card.querySelector('a[data-video-rel]');
+            if (!link) return null;
+            var rel = link.dataset.videoRel, v = null, region = '';
+            try { v = (DATA.videos || []).find(function(x){ return x.rel === rel; }); } catch(e){}
+            try { region = videoRegion(v); } catch(e){}
+            if (region !== 'asia' && region !== 'west') region = '';
+            return { rel: rel, url: link.href,
+                     title: (v && v.name) || link.textContent.trim(),
+                     region: region, size: (v && v.size) || 0 };
+          }
+          function confirmDownload(items){
+            if (!items.length || !handler()) return;
+            var total = items.reduce(function(a, it){ return a + (it.size || 0); }, 0);
+            var msg = items.length === 1
+              ? '下载「' + items[0].title + '」到本机？\n' + fmtSize(total)
+              : '下载已选 ' + items.length + ' 部到本机？\n总大小 ' + fmtSize(total);
+            if (!window.confirm(msg + '\n下完在「文件 · 下载到本机」离线播放，任务在「任务」页看进度。')) return;
+            handler().postMessage(items);
+          }
+          window.__yuankuConfirmDownload = confirmDownload;
+          // Long-press a card: small action menu with 下载.
+          var pressTimer = null, pressCard = null;
+          function closeMenu(){
+            var m = document.getElementById('yuanku-dl-menu');
+            if (m) m.remove();
+          }
+          function openMenu(card, x, y){
+            closeMenu();
+            var item = itemOf(card);
+            if (!item) return;
+            var m = document.createElement('div');
+            m.id = 'yuanku-dl-menu';
+            m.style.cssText = 'position:fixed;z-index:9999;min-width:200px;'
+              + 'background:var(--card,#1c1c1e);color:var(--text,#fff);'
+              + 'border:1px solid var(--line,#333);border-radius:14px;'
+              + 'box-shadow:0 10px 32px rgba(0,0,0,.4);padding:6px;'
+              + 'left:' + Math.min(x, innerWidth - 220) + 'px;'
+              + 'top:' + Math.min(y, innerHeight - 140) + 'px';
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = '⬇ 下载到本机（' + fmtSize(item.size) + '）';
+            b.style.cssText = 'display:block;width:100%;text-align:left;'
+              + 'padding:12px;border:0;background:none;color:inherit;'
+              + 'font-size:15px;cursor:pointer';
+            b.onclick = function(){ closeMenu(); confirmDownload([item]); };
+            m.appendChild(b);
+            document.body.appendChild(m);
+            setTimeout(function(){
+              document.addEventListener('click', closeMenu, {once:true});
+            }, 50);
+          }
+          document.addEventListener('touchstart', function(e){
+            var card = e.target.closest && e.target.closest('.vitem');
+            if (!card || e.target.closest('button')) return;
+            pressCard = card;
+            var t = e.touches[0];
+            pressTimer = setTimeout(function(){
+              pressTimer = null;
+              openMenu(card, t.clientX, t.clientY);
+            }, 550);
+          }, {passive:true});
+          ['touchend','touchmove','touchcancel'].forEach(function(ev){
+            document.addEventListener(ev, function(){
+              if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+            }, {passive:true});
+          });
+          document.addEventListener('contextmenu', function(e){
+            var card = e.target.closest && e.target.closest('.vitem');
+            if (!card) return;
+            e.preventDefault();
+            openMenu(card, e.clientX, e.clientY);
+          });
+          // 修改弹窗: add a 下载到本机 button beside the cover
+          // actions when the modal opens (rel from its title /
+          // cover img), shell-only injection.
+          var lastEditRel = '';
+          document.addEventListener('click', function(e){
+            var b = e.target.closest && e.target.closest('[data-edit-rel]');
+            if (b) lastEditRel = b.dataset.editRel;
+          }, true);
+          function decorateEditModal(){
+            var modal = document.getElementById('videoEditModal');
+            if (!modal || modal.querySelector('.yuanku-dl-btn')) return;
+            var rel = lastEditRel;
+            if (!rel) return;
+            var v = null, region = '';
+            try { v = (DATA.videos || []).find(function(x){ return x.rel === rel; }); } catch(e){}
+            try { region = videoRegion(v); } catch(e){}
+            if (region !== 'asia' && region !== 'west') region = '';
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'yuanku-dl-btn';
+            btn.textContent = '⬇ 下载到本机';
+            btn.style.cssText = 'display:block;margin:10px 0;padding:10px 16px;'
+              + 'border-radius:10px;border:1px solid var(--line,#333);'
+              + 'background:var(--card,#1c1c1e);color:var(--text,#fff);'
+              + 'font-size:14px;font-weight:700;cursor:pointer';
+            btn.onclick = function(){
+              var link = document.querySelector(
+                'a[data-video-rel="' + CSS.escape(rel) + '"]');
+              confirmDownload([{ rel: rel,
+                url: link ? link.href
+                  : new URL('../' + rel.split('/').map(encodeURIComponent).join('/'),
+                            location.href).href,
+                title: (v && v.name) || rel, region: region,
+                size: (v && v.size) || 0 }]);
+            };
+            var anchor = modal.querySelector('#veCover')
+              || modal.querySelector('label') || modal;
+            anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+          }
+          var decorTimer = null;
+          new MutationObserver(function(){
+            if (decorTimer) return;
+            decorTimer = setTimeout(function(){
+              decorTimer = null;
+              try { decorateEditModal(); } catch(e){}
+            }, 150);
+          }).observe(document.documentElement,
+                     {childList:true, subtree:true});
+        })();
+        """#
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: downloadJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
         // Build 43 persistent image cache in the web list:
         // list thumbnail <img>s pointing at /api/thumb,
         // /api/cover or photos/<name> are swapped to the
@@ -2447,6 +2575,21 @@ struct WebView: UIViewRepresentable {
           var asked = {};   // kind\nkey -> true (message sent)
           var dead = {};    // ensure failed / cache load failed
           var timer = null;
+          // Build 49: actor-photo version (?v=/?t=, or a
+          // version already inside the file value) is part
+          // of the cache key, so a same-name photo replace
+          // misses the old entry instead of showing stale
+          // for 24h (cover rels already carry #<sha>).
+          function photoKey(file, u){
+            var v = u.searchParams.get('v') || u.searchParams.get('t') || '';
+            var q = file.indexOf('?');
+            if (q >= 0) {
+              var inner = new URLSearchParams(file.slice(q + 1));
+              v = v || inner.get('v') || inner.get('t') || '';
+              file = file.slice(0, q);
+            }
+            return v ? file + '#' + v : file;
+          }
           function parse(raw){
             if (!raw) return null;
             var u;
@@ -2463,13 +2606,13 @@ struct WebView: UIViewRepresentable {
               }
               if (type === 'photo' || type === 'actorPhoto') {
                 var f = u.searchParams.get('file');
-                if (f && !(w > 240)) return {kind:'photo', key:f};
+                if (f && !(w > 240)) return {kind:'photo', key:photoKey(f, u)};
               }
               // No/unknown type: infer from the parameter.
               var rel0 = u.searchParams.get('rel');
               if (rel0 && !(w > 480)) return {kind:'cover', key:rel0};
               var f0 = u.searchParams.get('file');
-              if (f0 && !(w > 240)) return {kind:'photo', key:f0};
+              if (f0 && !(w > 240)) return {kind:'photo', key:photoKey(f0, u)};
               return null;
             }
             if (p.indexOf('/api/cover') >= 0) {
@@ -2487,14 +2630,14 @@ struct WebView: UIViewRepresentable {
             }
             if (p.indexOf('/api/photo') >= 0) {
               var f2 = u.searchParams.get('file');
-              if (f2 && !(w > 240)) return {kind:'photo', key:f2};
+              if (f2 && !(w > 240)) return {kind:'photo', key:photoKey(f2, u)};
               return null;
             }
             var m = p.match(/\/photos\/([^\/]+\.(?:jpg|jpeg|png|webp))$/i);
             if (m && !(w > 240)) {
               var name = m[1];
               try { name = decodeURIComponent(name); } catch (e) {}
-              return {kind:'photo', key:'photos/' + name};
+              return {kind:'photo', key:photoKey('photos/' + name, u)};
             }
             return null;
           }
@@ -2761,6 +2904,29 @@ struct WebView: UIViewRepresentable {
                             ]], to: webView)
                         }
                     }
+                }
+                return
+            }
+            if message.name == "yuankuDownload" {
+                guard let raw = message.body as? [[String: Any]] else { return }
+                let items: [DownloadRequestItem] = raw.prefix(500).compactMap { d in
+                    guard let url = d["url"] as? String,
+                          URL(string: url) != nil,
+                          let rel = d["rel"] as? String, !rel.isEmpty
+                    else { return nil }
+                    let title = (d["title"] as? String) ?? ""
+                    let region = (d["region"] as? String)
+                        .flatMap { ["asia", "west"].contains($0) ? $0 : nil }
+                    let size = (d["size"] as? NSNumber)?.int64Value ?? 0
+                    return DownloadRequestItem(
+                        rel: rel, url: url,
+                        title: title.isEmpty ? rel : title,
+                        region: region, size: size)
+                }
+                AppLog.write("download", "bridge received items=\(items.count)")
+                Task { @MainActor in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    DownloadManager.shared.enqueue(items)
                 }
                 return
             }

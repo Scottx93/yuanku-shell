@@ -50,7 +50,7 @@ struct AddStorageView: View {
                         mediaRow("本机档案",
                                  folderStore.folders.isEmpty
                                      ? "相册 / 文件 App / 本机文件夹"
-                                     : "相册 / 文件 / 已添加 \(folderStore.folders.count) 个文件夹页签") {
+                                     : "相册 / 文件 / 已添加 \(folderStore.folders.count) 个文件夹") {
                             badge(bg: .blue) {
                                 Image(systemName: "iphone").font(.title3).foregroundStyle(.white)
                             }
@@ -244,7 +244,7 @@ struct LocalFilesView: View {
             Button { importing = true } label: { Label("从文件 App 选择视频", systemImage: "folder.badge.plus") }
                 .frame(minHeight: 44)
             Button { pickingFolder = true } label: {
-                Label("添加本机文件夹（底部页签）", systemImage: "folder.fill")
+                Label("添加本机文件夹（显示在文件里）", systemImage: "folder.fill")
             }
             .frame(minHeight: 44)
             if !status.isEmpty {
@@ -256,13 +256,13 @@ struct LocalFilesView: View {
                     ContentUnavailableView {
                         Label("暂无本机视频", systemImage: "play.rectangle")
                     } description: {
-                        Text("从相册或文件 App 添加视频，或把整个文件夹加成底部页签。")
+                        Text("从相册或文件 App 添加视频，或添加整个本机文件夹。")
                     }
                     .listRowBackground(Color.clear)
                 }
             }
             if !folderStore.folders.isEmpty {
-                Section("本机文件夹页签") {
+                Section("本机文件夹") {
                     ForEach(folderStore.folders) { folder in
                         HStack {
                             Label(folder.name, systemImage: "folder.fill").lineLimit(1)
@@ -273,7 +273,7 @@ struct LocalFilesView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel("移除文件夹页签 \(folder.name)")
+                            .accessibilityLabel("移除文件夹 \(folder.name)")
                             .accessibilityHint("移除前会再次确认，不删除文件")
                         }
                         .frame(minHeight: 44)
@@ -356,21 +356,21 @@ struct LocalFilesView: View {
                       allowsMultipleSelection: false) { r in
             guard case .success(let urls) = r, let u = urls.first else { return }
             status = folderStore.add(url: u)
-                ? "已添加文件夹页签：\(u.lastPathComponent)" : "添加文件夹失败"
+                ? "已添加文件夹：\(u.lastPathComponent)（在「文件」里打开）" : "添加文件夹失败"
         }
         .onAppear { docs = Self.listDocs(); docsLoaded = true }
-        .confirmationDialog("移除「\(pendingFolderRemove?.name ?? "")」页签？",
+        .confirmationDialog("移除「\(pendingFolderRemove?.name ?? "")」？",
             isPresented: Binding(
             get: { pendingFolderRemove != nil },
             set: { if !$0 { pendingFolderRemove = nil } }),
             titleVisibility: .visible) {
-            Button("移除页签", role: .destructive) {
+            Button("移除", role: .destructive) {
                 if let folder = pendingFolderRemove { folderStore.remove(folder) }
                 pendingFolderRemove = nil
             }
             Button("取消", role: .cancel) { pendingFolderRemove = nil }
         } message: {
-            Text("只移除底部页签，不删除文件夹里的任何文件。")
+            Text("只从文件列表移除，不删除文件夹里的任何文件。")
         }
         .confirmationDialog(pendingAction?.isDeleteFile == true ? "删除文件？" : "删除记录？",
             isPresented: Binding(
@@ -402,6 +402,12 @@ struct LocalFilesView: View {
         docs = Self.listDocs()
     }
     private func deleteDoc(_ u: URL) {
+        if let record = DownloadManager.shared.record(forFile: u) {
+            DownloadManager.shared.remove(record, deleteFile: true)
+            status = "已删除文件：\(u.lastPathComponent)"
+            docs = Self.listDocs()
+            return
+        }
         do {
             try FileManager.default.removeItem(at: u)
             Self.unhideDoc(u)
@@ -436,7 +442,17 @@ struct LocalFilesView: View {
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
     private func play(_ u: URL) {
-        let list = (docs.isEmpty ? [u] : docs).map { PlaylistItem(url: $0, title: $0.lastPathComponent) }
+        // Build 49: downloaded videos carry their server rel
+        // so an already-generated local subtitle track
+        // (keyed "rel:<rel>") loads offline exactly as in
+        // streamed playback.
+        let list = (docs.isEmpty ? [u] : docs).map { doc in
+            let record = DownloadManager.shared.record(forFile: doc)
+            return PlaylistItem(url: doc,
+                                title: record?.title ?? doc.lastPathComponent,
+                                region: record?.region,
+                                rel: record?.rel)
+        }
         onPlay(u, list)
     }
     static func docsDir() -> URL {
@@ -447,7 +463,9 @@ struct LocalFilesView: View {
         let fm = FileManager.default
         let hidden = hiddenDocs()
         var out: [URL] = []
-        for dir in [docsDir(), docsDir().appendingPathComponent("WiFiUploads")] {
+        for dir in [docsDir(),
+                    docsDir().appendingPathComponent("WiFiUploads"),
+                    docsDir().appendingPathComponent("Downloads")] {
             let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             out += items.filter {
                 videoExts.contains($0.pathExtension.lowercased()) && !hidden.contains(relKey($0))
