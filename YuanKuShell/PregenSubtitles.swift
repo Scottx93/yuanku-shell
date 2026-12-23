@@ -2179,7 +2179,7 @@ final class WhisperKitModelManager: ObservableObject {
         }
     }
 
-    private static func rememberedKey(_ model: WhisperModel) -> String {
+    nonisolated private static func rememberedKey(_ model: WhisperModel) -> String {
         "whisperKitFolder.\(model.rawValue)"
     }
 
