@@ -1,16 +1,16 @@
 name: Build IPA
-run-name: 源库 v2.0 build 51
+run-name: 源库 v2.0 build 52
 
 on:
   push:
-    branches: [main]
+    branches: [main, build52-parallel]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-ipa
+  group: build-ipa-parallel
   cancel-in-progress: true
 
 jobs:

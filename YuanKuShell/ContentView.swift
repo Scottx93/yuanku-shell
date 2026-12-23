@@ -680,7 +680,7 @@ struct GenerationTasksView: View {
             }
             }
             .navigationTitle("任务")
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 "清除已完成任务记录？",
                 isPresented: $confirmClearCompletedTasks,
                 titleVisibility: .visible) {
@@ -692,7 +692,7 @@ struct GenerationTasksView: View {
             } message: {
                 Text("只清除已完成记录，失败记录保留；已生成字幕不受影响。")
             }
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 "清除失败记录？",
                 isPresented: $confirmClearFailedTasks,
                 titleVisibility: .visible) {
@@ -704,7 +704,7 @@ struct GenerationTasksView: View {
             } message: {
                 Text("只清除失败记录；已完成记录和已生成字幕不受影响。")
             }
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 pregenManager.batchActive ? "取消整批生成？" : "取消生成？",
                 isPresented: $confirmCancelGeneration,
                 titleVisibility: .visible) {
@@ -718,7 +718,7 @@ struct GenerationTasksView: View {
                      ? "当前与排队任务都会取消；已完成字幕不受影响。"
                      : "当前生成将停止；已完成字幕不受影响。")
             }
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 "取消这个未完成任务？",
                 isPresented: $confirmDismissRetained,
                 titleVisibility: .visible) {
@@ -729,7 +729,7 @@ struct GenerationTasksView: View {
             } message: {
                 Text("任务记录将被移除；已完成字幕不受影响。")
             }
-            .confirmationDialog(
+            .bottomConfirmationDialog(
                 "取消排队任务？",
                 isPresented: Binding(
                     get: { queuedIndexToCancel != nil },
@@ -1237,7 +1237,7 @@ struct SettingsTabView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "清理持久图片？",
             isPresented: $confirmClearPersistentImages,
             titleVisibility: .visible) {
@@ -1249,7 +1249,7 @@ struct SettingsTabView: View {
         } message: {
             Text("将删除本机持久图片（当前 \(persistentImages.usageText)），之后会重新下载。")
         }
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "删除来源文件夹「\(sourceToRemove)」？",
             isPresented: $confirmRemoveSource,
             titleVisibility: .visible) {
@@ -1402,7 +1402,7 @@ struct SettingsTabView: View {
                     .higTextTapTarget()
             }
         }
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "退出登录？",
             isPresented: $confirmLogout,
             titleVisibility: .visible) {
@@ -1545,7 +1545,7 @@ struct SettingsTabView: View {
             }
         }
         .sheet(isPresented: $showNewUser) { newUserSheet }
-        .confirmationDialog("删除用户 \(userToDelete)？", isPresented: $confirmDeleteUser, titleVisibility: .visible) {
+        .bottomConfirmationDialog("删除用户 \(userToDelete)？", isPresented: $confirmDeleteUser, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 Task { await manageUser(action: "delete", username: userToDelete) }
             }

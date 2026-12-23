@@ -2134,13 +2134,27 @@ actor WhisperKitPregen {
 /// Each tier shows real state (未下载 / 下载中 %·速度 /
 /// 已下载·占用 / 失败), manual download with the build-50
 /// dual source (official HuggingFace, hf-mirror fallback,
-/// last-successful first), cancel, and delete. Downloads use
-/// WhisperKit.download's progress callback; generation calls
-/// ensureDownloaded, so auto-downloads publish the same state.
-/// Downloaded folders are found by scanning the library's
-/// known cache roots (plus the path remembered from our own
-/// downloads), so models fetched before build 51 still show
-/// as downloaded and can be deleted.
+/// last-successful first), cancel, and delete. Generation
+/// calls ensureDownloaded, so auto-downloads publish the
+/// same state. Downloaded folders are found by scanning the
+/// library's known cache roots (plus the path remembered
+/// from our own downloads), so models fetched before
+/// build 51 still show as downloaded and can be deleted.
+///
+/// Build 52: downloads are self-managed per file instead of
+/// WhisperKit.download. Build 51 on a mainland connection
+/// sat at 0% on the official host and 取消 did nothing:
+/// cancel only flagged the task and waited for the library
+/// to throw, which never came while its internal session
+/// was hung connecting. Now each file is a URLSession
+/// download we own -- cancel invalidates the session and
+/// the UI returns to 未下载 immediately (generation token
+/// discards any late result), progress is real bytes, a
+/// 15s file-list / 30s no-data timeout abandons a hung
+/// host and resumes completed files from the other source,
+/// and the mirror is tried first when no source has
+/// succeeded before. Files land in a .partial staging
+/// folder and move into place only when complete.
 enum WKModelState: Equatable {
     case notDownloaded
     case downloading(percent: Int, speedMBs: Double, host: String)
@@ -2153,7 +2167,14 @@ final class WhisperKitModelManager: ObservableObject {
     static let shared = WhisperKitModelManager()
     @Published private(set) var states: [WhisperModel: WKModelState] = [:]
     private var tasks: [WhisperModel: Task<URL, Error>] = [:]
-    private var cancelled: Set<WhisperModel> = []
+    /// Build 52: one generation token per download round.
+    /// Cancel clears it, so a late-finishing abandoned round
+    /// can neither flip the UI back nor move files into
+    /// place, and its cleanup cannot delete a newer round's
+    /// staging folder.
+    private var generations: [WhisperModel: UUID] = [:]
+    private var downloaders: [WhisperModel: WKFileDownloader] = [:]
+    private var lastLoggedPercent: [WhisperModel: Int] = [:]
     private init() { refresh() }
 
     // MARK: - State / disk scan
@@ -2233,13 +2254,49 @@ final class WhisperKitModelManager: ObservableObject {
     nonisolated static func isModelFolder(_ url: URL) -> Bool {
         let fm = FileManager.default
         func has(_ name: String) -> Bool {
-            fm.fileExists(atPath: url.appendingPathComponent(
-                name + ".mlmodelc").path)
-                || fm.fileExists(atPath: url.appendingPathComponent(
-                    name + ".mlpackage").path)
+            // Build 52: a .mlmodelc directory alone is not a
+            // model -- an interrupted library download can
+            // leave the folder skeleton behind and build 51
+            // would report it 已下载. Require the compiled
+            // graph marker, plus real weights for the two
+            // large components.
+            let compiled = url.appendingPathComponent(
+                name + ".mlmodelc")
+            if fm.fileExists(atPath: compiled
+                .appendingPathComponent("coremldata.bin").path) {
+                if name == "MelSpectrogram" { return true }
+                return fm.fileExists(atPath: compiled
+                    .appendingPathComponent("weights/weight.bin").path)
+            }
+            return fm.fileExists(atPath: url.appendingPathComponent(
+                name + ".mlpackage").path)
         }
         return has("MelSpectrogram") && has("AudioEncoder")
             && has("TextDecoder")
+    }
+
+    /// Where self-managed downloads install (also one of the
+    /// scanned library cache roots, so delete/refresh see
+    /// them like library-fetched models).
+    nonisolated static func installURL(for model: WhisperModel) -> URL {
+        FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask)[0]
+            .appendingPathComponent(
+                "huggingface/models/argmaxinc/whisperkit-coreml",
+                isDirectory: true)
+            .appendingPathComponent(model.kitName, isDirectory: true)
+    }
+
+    /// Staging sibling: completed files survive a host
+    /// switch / retry (skipped by exact size), the folder
+    /// moves into place only when the model is complete,
+    /// and cancel deletes it.
+    nonisolated static func stagingURL(for model: WhisperModel) -> URL {
+        installURL(for: model)
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                ".\(model.kitName).partial", isDirectory: true)
     }
 
     nonisolated static func folderSize(_ url: URL) -> Int64 {
@@ -2268,13 +2325,25 @@ final class WhisperKitModelManager: ObservableObject {
             return folder
         }
         if let task = tasks[model] { return try await task.value }
-        cancelled.remove(model)
+        let generation = UUID()
+        generations[model] = generation
+        lastLoggedPercent[model] = -10
         let task = Task<URL, Error> { [weak self] in
             guard let self else { throw PregenError.modelMissing }
-            return try await self.downloadWithFallback(model)
+            return try await self.downloadWithFallback(
+                model, generation: generation)
         }
         tasks[model] = task
-        defer { tasks[model] = nil }
+        defer {
+            // Only the current round clears the slots: a
+            // cancelled round settling late must not detach
+            // the round the user started after cancelling.
+            if generations[model] == generation {
+                generations[model] = nil
+                tasks[model] = nil
+                downloaders[model] = nil
+            }
+        }
         return try await task.value
     }
 
@@ -2282,45 +2351,51 @@ final class WhisperKitModelManager: ObservableObject {
         Task { _ = try? await ensureDownloaded(model) }
     }
 
+    /// Build 52: cancel takes effect immediately. The UI
+    /// returns to 未下载 now (build 51 waited for the
+    /// library download to throw, which never happened on a
+    /// hung connection, so 取消 looked dead), the owned
+    /// URLSession is invalidated so bytes really stop, the
+    /// generation token makes any late result a no-op, and
+    /// the staging folder is removed.
     func cancelDownload(_ model: WhisperModel) {
-        guard tasks[model] != nil else { return }
-        cancelled.insert(model)
-        tasks[model]?.cancel()
-        AppLog.write("whisper", "model download cancelled by user model=\(model.kitName)")
+        let hadTask = tasks[model] != nil
+        generations[model] = nil
+        let task = tasks[model]
+        tasks[model] = nil
+        let downloader = downloaders[model]
+        downloaders[model] = nil
+        states[model] = .notDownloaded
+        task?.cancel()
+        downloader?.cancel()
+        try? FileManager.default.removeItem(
+            at: Self.stagingURL(for: model))
+        AppLog.write("whisper", "model download cancelled by user model=\(model.kitName) hadTask=\(hadTask) ui=notDownloaded")
     }
 
-    private func downloadWithFallback(_ model: WhisperModel) async throws -> URL {
+    private func isCurrent(_ model: WhisperModel,
+                           _ generation: UUID) -> Bool {
+        generations[model] == generation
+    }
+
+    private func downloadWithFallback(
+        _ model: WhisperModel, generation: UUID) async throws -> URL {
         var lastError: Error?
         for host in HFSource.orderedHosts() {
-            if cancelled.contains(model) { throw CancellationError() }
-            let endpoint = "https://\(host)"
+            guard isCurrent(model, generation) else {
+                throw CancellationError()
+            }
             let started = Date()
-            var lastLoggedPercent = -10
-            states[model] = .downloading(percent: 0, speedMBs: 0, host: host)
-            AppLog.write("whisper", "model download start model=\(model.kitName) endpoint=\(endpoint) host=\(host) percent=0")
+            states[model] = .downloading(
+                percent: 0, speedMBs: 0, host: host)
+            AppLog.write("whisper", "model download start model=\(model.kitName) host=\(host) percent=0")
             do {
-                let folder = try await WhisperKit.download(
-                    variant: model.kitName,
-                    endpoint: endpoint,
-                    progressCallback: { [weak self] progress in
-                        let fraction = progress.fractionCompleted
-                        Task { @MainActor [weak self] in
-                            guard let self,
-                                  !self.cancelled.contains(model)
-                            else { return }
-                            let percent = min(100, Int(fraction * 100))
-                            let elapsed = max(0.1, Date().timeIntervalSince(started))
-                            let speed = Double(model.approxBytes)
-                                * fraction / elapsed / 1_000_000
-                            self.states[model] = .downloading(
-                                percent: percent, speedMBs: speed, host: host)
-                            if percent >= lastLoggedPercent + 10 {
-                                lastLoggedPercent = percent
-                                AppLog.write("whisper", "model download progress model=\(model.kitName) host=\(host) percent=\(percent) speedMBs=\(String(format: "%.1f", speed))")
-                            }
-                        }
-                    })
-                if cancelled.contains(model) { throw CancellationError() }
+                let folder = try await downloadFromHost(
+                    model, host: host, generation: generation,
+                    started: started)
+                guard isCurrent(model, generation) else {
+                    throw CancellationError()
+                }
                 HFSource.rememberSuccess(host: host)
                 UserDefaults.standard.set(
                     folder.path, forKey: Self.rememberedKey(model))
@@ -2329,18 +2404,192 @@ final class WhisperKitModelManager: ObservableObject {
                 AppLog.write("whisper", "model download done model=\(model.kitName) host=\(host) percent=100 sizeMB=\(bytes / 1_000_000) elapsedSec=\(Int(Date().timeIntervalSince(started)))")
                 return folder
             } catch is CancellationError {
-                states[model] = .notDownloaded
+                // UI already reset by cancelDownload; only
+                // clean staging if no newer round owns it.
+                if generations[model] == nil {
+                    try? FileManager.default.removeItem(
+                        at: Self.stagingURL(for: model))
+                }
                 AppLog.write("whisper", "model download cancelled model=\(model.kitName) host=\(host)")
-                refresh()
                 throw CancellationError()
             } catch {
                 lastError = error
-                AppLog.write("whisper", "model download failed model=\(model.kitName) endpoint=\(endpoint) host=\(host) error=\(error.localizedDescription)")
+                let ns = error as NSError
+                AppLog.write("whisper", "model download failed model=\(model.kitName) host=\(host) domain=\(ns.domain) code=\(ns.code) error=\(error.localizedDescription) switchingSource=true")
             }
         }
-        states[model] = .failed("官方源与镜像源均不可用")
-        AppLog.write("whisper", "model download failed both sources model=\(model.kitName)")
+        if isCurrent(model, generation) {
+            states[model] = .failed("镜像源与官方源均不可用")
+        }
+        AppLog.write("whisper", "model download failed both sources model=\(model.kitName) partialKeptMB=\(Self.folderSize(Self.stagingURL(for: model)) / 1_000_000)")
         throw lastError ?? PregenError.modelMissing
+    }
+
+    /// One host attempt: list the variant's files (15s
+    /// timeout, so a hung official host in mainland China
+    /// fails over fast instead of sitting at 0%), then
+    /// download each file into staging, skipping files a
+    /// previous attempt already completed. Per-file
+    /// downloads abort after 30s without data.
+    private func downloadFromHost(
+        _ model: WhisperModel, host: String,
+        generation: UUID, started: Date) async throws -> URL {
+        let files = try await Self.fetchFileList(
+            model: model, host: host)
+        let total = max(1, files.reduce(Int64(0)) { $0 + $1.size })
+        let staging = Self.stagingURL(for: model)
+        try FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: true)
+        var completed: Int64 = 0
+        var resumed: Int64 = 0
+        for file in files {
+            guard isCurrent(model, generation) else {
+                throw CancellationError()
+            }
+            let destination = staging.appendingPathComponent(
+                file.relativePath)
+            let existing = (try? destination.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? nil
+            if let existing, Int64(existing) == file.size {
+                completed += file.size
+                resumed += file.size
+                noteProgress(model, generation: generation,
+                             host: host, completed: completed,
+                             total: total, resumed: resumed,
+                             started: started)
+                continue
+            }
+            guard let url = Self.resolveURL(
+                host: host, repoPath: file.repoPath) else {
+                throw PregenError.modelMissing
+            }
+            let downloader = WKFileDownloader()
+            downloaders[model] = downloader
+            let base = completed
+            let temp = try await downloader.download(from: url) {
+                [weak self] written in
+                Task { @MainActor [weak self] in
+                    self?.noteProgress(
+                        model, generation: generation, host: host,
+                        completed: base + written, total: total,
+                        resumed: resumed, started: started)
+                }
+            }
+            if downloaders[model] === downloader {
+                downloaders[model] = nil
+            }
+            guard isCurrent(model, generation) else {
+                try? FileManager.default.removeItem(at: temp)
+                throw CancellationError()
+            }
+            let got = (try? temp.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? nil
+            guard let got, Int64(got) == file.size else {
+                try? FileManager.default.removeItem(at: temp)
+                AppLog.write("whisper", "model file size mismatch model=\(model.kitName) host=\(host) file=\(file.relativePath) expected=\(file.size) got=\(got ?? -1)")
+                throw PregenError.modelMissing
+            }
+            try FileManager.default.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(
+                at: temp, to: destination)
+            completed += file.size
+            noteProgress(model, generation: generation, host: host,
+                         completed: completed, total: total,
+                         resumed: resumed, started: started)
+        }
+        guard Self.isModelFolder(staging) else {
+            AppLog.write("whisper", "model download incomplete model=\(model.kitName) host=\(host)")
+            throw PregenError.modelMissing
+        }
+        let install = Self.installURL(for: model)
+        if Self.isModelFolder(install) {
+            try? FileManager.default.removeItem(at: staging)
+            return install
+        }
+        try? FileManager.default.removeItem(at: install)
+        try FileManager.default.moveItem(at: staging, to: install)
+        return install
+    }
+
+    private func noteProgress(
+        _ model: WhisperModel, generation: UUID, host: String,
+        completed: Int64, total: Int64, resumed: Int64,
+        started: Date) {
+        guard isCurrent(model, generation) else { return }
+        let percent = min(100, Int(completed * 100 / total))
+        let elapsed = max(0.1, Date().timeIntervalSince(started))
+        let speed = Double(max(0, completed - resumed))
+            / elapsed / 1_000_000
+        states[model] = .downloading(
+            percent: percent, speedMBs: speed, host: host)
+        if percent >= (lastLoggedPercent[model] ?? -10) + 10 {
+            lastLoggedPercent[model] = percent
+            AppLog.write("whisper", "model download progress model=\(model.kitName) host=\(host) percent=\(percent) speedMBs=\(String(format: "%.1f", speed))")
+        }
+    }
+
+    struct WKRepoFile {
+        let repoPath: String
+        let relativePath: String
+        let size: Int64
+    }
+
+    /// HF tree API for the variant folder. Works identically
+    /// on huggingface.co and hf-mirror.com.
+    nonisolated static func fetchFileList(
+        model: WhisperModel, host: String) async throws -> [WKRepoFile] {
+        let path = "api/models/argmaxinc/whisperkit-coreml/tree/main/\(model.kitName)?recursive=true"
+        guard let url = URL(string: "https://\(host)/\(path)") else {
+            throw PregenError.modelMissing
+        }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared
+            .data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let entries = try JSONSerialization.jsonObject(
+                with: data) as? [[String: Any]] else {
+            AppLog.write("whisper", "model file list failed model=\(model.kitName) host=\(host) status=\((response as? HTTPURLResponse)?.statusCode ?? -1)")
+            throw PregenError.modelMissing
+        }
+        let prefix = model.kitName + "/"
+        var files: [WKRepoFile] = []
+        for entry in entries {
+            guard entry["type"] as? String == "file",
+                  let repoPath = entry["path"] as? String,
+                  repoPath.hasPrefix(prefix),
+                  let size = (entry["size"] as? NSNumber)?.int64Value
+            else { continue }
+            files.append(WKRepoFile(
+                repoPath: repoPath,
+                relativePath: String(repoPath.dropFirst(prefix.count)),
+                size: size))
+        }
+        let names = Set(files.map(\.relativePath))
+        guard files.count > 3,
+              names.contains(where: {
+                  $0.hasPrefix("MelSpectrogram.mlmodelc/") }),
+              names.contains(where: {
+                  $0.hasPrefix("AudioEncoder.mlmodelc/") }),
+              names.contains(where: {
+                  $0.hasPrefix("TextDecoder.mlmodelc/") }) else {
+            AppLog.write("whisper", "model file list incomplete model=\(model.kitName) host=\(host) files=\(files.count)")
+            throw PregenError.modelMissing
+        }
+        AppLog.write("whisper", "model file list ok model=\(model.kitName) host=\(host) files=\(files.count) totalMB=\(files.reduce(Int64(0)) { $0 + $1.size } / 1_000_000)")
+        return files
+    }
+
+    nonisolated static func resolveURL(
+        host: String, repoPath: String) -> URL? {
+        let encoded = repoPath.addingPercentEncoding(
+            withAllowedCharacters: .urlPathAllowed) ?? repoPath
+        return URL(string:
+            "https://\(host)/argmaxinc/whisperkit-coreml/resolve/main/\(encoded)")
     }
 
     // MARK: - Delete
@@ -2349,7 +2598,10 @@ final class WhisperKitModelManager: ObservableObject {
     /// if it is the loaded pipeline. Returns freed bytes.
     @discardableResult
     func deleteModel(_ model: WhisperModel) async -> Int64 {
-        cancelDownload(model)
+        if tasks[model] != nil { cancelDownload(model) }
+        // Staging from an interrupted round goes too.
+        try? FileManager.default.removeItem(
+            at: Self.stagingURL(for: model))
         await WhisperKitPregen.shared.unload(model: model)
         let folders = Self.modelFolders(for: model)
         var freed: Int64 = 0
@@ -2365,5 +2617,143 @@ final class WhisperKitModelManager: ObservableObject {
         AppLog.write("whisper", "model deleted model=\(model.kitName) freedMB=\(freed / 1_000_000)")
         refresh()
         return freed
+    }
+}
+
+/// Build 52: one owned file download for the model manager.
+/// Own session per file so cancel really stops the bytes
+/// (invalidateAndCancel), a 30s no-data timeout abandons a
+/// hung host for source failover, and progress is real
+/// bytes written. The finished file is moved out of the
+/// system temp location inside the delegate callback, as
+/// URLSession requires.
+final class WKFileDownloader: NSObject, URLSessionDownloadDelegate,
+    @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var movedURL: URL?
+    private var httpError: Error?
+    private var cancelRequested = false
+    private var onProgress: (@Sendable (Int64) -> Void)?
+
+    func download(from url: URL,
+                  onProgress: @escaping @Sendable (Int64) -> Void)
+        async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if cancelRequested {
+                lock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
+            continuation = cont
+            self.onProgress = onProgress
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 30
+            config.timeoutIntervalForResource = 7200
+            config.waitsForConnectivity = false
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let session = URLSession(
+                configuration: config, delegate: self,
+                delegateQueue: queue)
+            self.session = session
+            lock.unlock()
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            session.downloadTask(with: request).resume()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelRequested = true
+        let session = self.session
+        lock.unlock()
+        session?.invalidateAndCancel()
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let session = self.session
+        self.session = nil
+        let cancelled = cancelRequested
+        lock.unlock()
+        // After invalidateAndCancel the session is already
+        // torn down; only graceful finishes need this.
+        if !cancelled { session?.finishTasksAndInvalidate() }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        lock.lock()
+        let callback = onProgress
+        lock.unlock()
+        callback?(totalBytesWritten)
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            lock.lock()
+            httpError = NSError(
+                domain: "WKFileDownloader", code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "HTTP \(http.statusCode)"])
+            lock.unlock()
+            return
+        }
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "wk-model-\(UUID().uuidString).tmp")
+        do {
+            try FileManager.default.moveItem(
+                at: location, to: destination)
+            lock.lock()
+            movedURL = destination
+            lock.unlock()
+        } catch {
+            lock.lock()
+            httpError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let moved = movedURL
+        let httpError = self.httpError
+        let cancelled = cancelRequested
+        lock.unlock()
+        if cancelled {
+            if let moved {
+                try? FileManager.default.removeItem(at: moved)
+            }
+            finish(.failure(CancellationError()))
+        } else if let error {
+            if let moved {
+                try? FileManager.default.removeItem(at: moved)
+            }
+            // A no-data timeout surfaces as NSURLErrorTimedOut;
+            // the manager logs it and switches source.
+            finish(.failure(error))
+        } else if let httpError {
+            finish(.failure(httpError))
+        } else if let moved {
+            finish(.success(moved))
+        } else {
+            finish(.failure(PregenError.modelMissing))
+        }
     }
 }

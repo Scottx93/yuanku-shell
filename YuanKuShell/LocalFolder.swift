@@ -169,7 +169,7 @@ struct LocalFolderTabView: View {
                         .accessibilityLabel("文件夹选项")
                     }
                 }
-                .confirmationDialog("移除「\(folder.name)」？",
+                .bottomConfirmationDialog("移除「\(folder.name)」？",
                                     isPresented: $showRemove, titleVisibility: .visible) {
                     Button("移除", role: .destructive) { store.remove(folder) }
                     Button("取消", role: .cancel) {}

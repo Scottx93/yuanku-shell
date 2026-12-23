@@ -907,7 +907,7 @@ struct SMBTabView: View {
         .sheet(item: $editing) { server in
             SMBEditView(config: server, isNew: false) { store.load() }
         }
-        .confirmationDialog("删除这个 SMB 服务器？",
+        .bottomConfirmationDialog("删除这个 SMB 服务器？",
                             isPresented: Binding(get: { pendingDelete != nil },
                                                  set: { if !$0 { pendingDelete = nil } }),
                             titleVisibility: .visible) {
@@ -1286,7 +1286,7 @@ struct SMBBrowseView: View {
         } message: {
             Text(renameEntry?.name ?? "")
         }
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "删除「\(deleteEntry?.name ?? "")」？",
             isPresented: Binding(
                 get: { deleteEntry != nil },
@@ -1314,7 +1314,7 @@ struct SMBBrowseView: View {
         } message: {
             Text("\(batchQueuedCount ?? 0) 个视频将依次生成字幕，可在「任务」页查看进度。已有字幕的已跳过。")
         }
-        .confirmationDialog(
+        .bottomConfirmationDialog(
             "删除已选 \(selectedNames.count) 个视频？",
             isPresented: $confirmBatchDelete,
             titleVisibility: .visible) {
@@ -1857,7 +1857,7 @@ struct SMBSettingsView: View {
         .sheet(item: $editing) { server in
             SMBEditView(config: server, isNew: false) { store.load() }
         }
-        .confirmationDialog("删除这个 SMB 服务器？",
+        .bottomConfirmationDialog("删除这个 SMB 服务器？",
                             isPresented: Binding(get: { pendingDelete != nil },
                                                  set: { if !$0 { pendingDelete = nil } }),
                             titleVisibility: .visible) {
