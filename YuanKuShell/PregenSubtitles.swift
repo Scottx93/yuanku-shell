@@ -2,7 +2,6 @@ import Foundation
 import AVFoundation
 import WhisperKit
 import CryptoKit
-import SwiftWhisper
 import VLCKit
 import WebKit
 
@@ -409,7 +408,7 @@ enum PregenError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .noAudioTrack: return "视频没有可读取的音轨"
-        case .modelMissing: return "Whisper 模型未下载，请到设置 › AI 字幕下载"
+        case .modelMissing: return "WhisperKit 模型下载失败：官方源与镜像源均不可用，请检查网络或开 VPN 后重试"
         case .cancelled: return "已取消"
         case .readerFailed(let m): return "读取音频失败：\(m)"
         }
@@ -703,14 +702,9 @@ enum PregenTranscriber {
             ? resumeFromSec : 0
         let rel = serverRel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let genT0 = Date()
-        AppLog.write("pregen", "whisper generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) coreml=\(WhisperModelManager.hasCoreML(model) ? "on" : "off-cpu") resumeSec=\(String(format: "%.1f", resume)) serverRel=\((rel?.isEmpty == false) ? "yes" : "no")")
+        AppLog.write("pregen", "whisperkit generate start scheme=\(sourceURL.scheme ?? "?") ext=\(sourceURL.pathExtension.lowercased()) lang=\(lang) model=\(model.rawValue) resumeSec=\(String(format: "%.1f", resume)) serverRel=\((rel?.isEmpty == false) ? "yes" : "no")")
         defer {
             AppLog.write("pregen", "whisper generate end elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(genT0))) cancelled=\(isCancelled())")
-        }
-        let useKit = UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit"
-        guard useKit || WhisperModelManager.isDownloaded(model) else {
-            AppLog.write("pregen", "whisper generate failed model missing model=\(model.rawValue)")
-            throw PregenError.modelMissing
         }
         // Realtime-subtitle pause (build 40): model load is
         // Neural-Engine heavy, so it waits behind realtime
@@ -718,14 +712,8 @@ enum PregenTranscriber {
         // audio export below are IO and keep running, so the
         // job is ready to recognise the moment realtime ends.
         guard await waitIfPaused() else { throw PregenError.cancelled }
-        phase(useKit ? "加载 WhisperKit 模型（首次自动下载）" : "加载 Whisper 模型（首次较慢）")
-        if useKit {
-            _ = try? await WhisperKitPregen.shared.pipeline(model: model)
-        } else {
-            await Task.detached(priority: .userInitiated) {
-                _ = WhisperRecognizer.loadShared(model: model)
-            }.value
-        }
+        phase("加载 WhisperKit 模型（首次自动下载）")
+        _ = try? await WhisperKitPregen.shared.pipeline(model: model)
         if isCancelled() { throw PregenError.cancelled }
         let scheme = sourceURL.scheme?.lowercased() ?? ""
         if scheme == "http" || scheme == "https" {
@@ -1794,40 +1782,10 @@ enum PregenTranscriber {
 
     private static func transcribeChunk(_ samples: [Float], lang: String,
                                         model: WhisperModel) async throws -> [(start: Double, end: Double, text: String)] {
-        if UserDefaults.standard.string(forKey: "pregenEngine") == "whisperkit" {
-            return try await WhisperKitPregen.shared.transcribe(
-                samples: samples, lang: lang, model: model)
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let whisper = WhisperRecognizer.loadShared(model: model) else {
-                    continuation.resume(throwing: PregenError.modelMissing)
-                    return
-                }
-                WhisperRecognizer.transcribeLock.lock()
-                defer { WhisperRecognizer.transcribeLock.unlock() }
-                let params = WhisperParams(strategy: .greedy)
-                params.language = WhisperLanguage(rawValue: lang == "yue" ? "zh" : lang) ?? .auto
-                params.translate = false
-                params.no_context = true
-                params.single_segment = false
-                params.suppress_blank = true
-                params.n_threads = 4
-                whisper.params = params
-                let semaphore = DispatchSemaphore(value: 0)
-                var result: Result<[Segment], Error> = .success([])
-                whisper.transcribe(audioFrames: samples) { r in
-                    result = r.mapError { $0 as Error }
-                    semaphore.signal()
-                }
-                semaphore.wait()
-                continuation.resume(with: result.map { segs in
-                    segs.map { (start: Double($0.startTime) / 1000.0,
-                                end: Double($0.endTime) / 1000.0,
-                                text: $0.text) }
-                })
-            }
-        }
+        // Build 50: WhisperKit (Neural Engine) is the only
+        // pre-generation engine; the Whisper.cpp route is gone.
+        try await WhisperKitPregen.shared.transcribe(
+            samples: samples, lang: lang, model: model)
     }
 
     /// Float samples from a LinearPCM Float32 mono sample buffer.
@@ -2101,8 +2059,9 @@ final class PregenDownloadDelegate: NSObject, URLSessionDownloadDelegate {
 
 /// WhisperKit pre-generation engine (v1.2.0 baseline: CoreML
 /// prediction queue capped at 2 on non-macOS, fixing whole
-/// segments vanishing on the Neural Engine). Settings toggle
-/// pregenEngine=whisperkit; realtime subtitles stay Apple.
+/// segments vanishing on the Neural Engine). The only
+/// pre-generation engine since build 50 removed Whisper.cpp;
+/// realtime subtitles stay Apple.
 actor WhisperKitPregen {
     static let shared = WhisperKitPregen()
     private var pipe: WhisperKit?
@@ -2112,11 +2071,30 @@ actor WhisperKitPregen {
         if let pipe, loadedModel == model { return pipe }
         let name = model.kitName
         AppLog.write("pregen", "whisperkit loading model=\(name)")
-        let config = WhisperKitConfig(model: name, download: true)
-        let p = try await WhisperKit(config)
-        pipe = p; loadedModel = model
-        AppLog.write("pregen", "whisperkit loaded model=\(name)")
-        return p
+        // Build 50: WhisperKit downloads from HuggingFace,
+        // unreachable from mainland China. Try the
+        // last-successful endpoint first (official default or
+        // hf-mirror.com, same repo paths via modelEndpoint),
+        // fall back to the other on failure.
+        var lastError: Error?
+        for endpoint in HFSource.orderedEndpoints() {
+            do {
+                let config = WhisperKitConfig(model: name,
+                                              modelEndpoint: endpoint,
+                                              download: true)
+                let p = try await WhisperKit(config)
+                HFSource.rememberSuccess(host: endpoint == nil
+                    ? HFSource.hosts[0] : URL(string: endpoint!)?.host)
+                pipe = p; loadedModel = model
+                AppLog.write("pregen", "whisperkit loaded model=\(name) endpoint=\(endpoint ?? "official")")
+                return p
+            } catch {
+                lastError = error
+                AppLog.write("pregen", "whisperkit load failed model=\(name) endpoint=\(endpoint ?? "official") error=\(error.localizedDescription)")
+            }
+        }
+        AppLog.write("pregen", "whisperkit load failed both sources model=\(name)")
+        throw lastError ?? PregenError.modelMissing
     }
 
     func transcribe(samples: [Float], lang: String,

@@ -520,6 +520,8 @@ private actor PersistentImageCacheEngine {
     private var index = PICIndex()
     private var policy: PICPolicy?
     private var cookieHeader: String?
+    /// Build 50: last getData failure reason for logs.
+    private var lastGetFailure: String?
     private var refreshCookies: (@Sendable () async -> String?)?
     private var dirtySinceSave = 0
 
@@ -670,15 +672,24 @@ private actor PersistentImageCacheEngine {
     // MARK: Handshake (tolerant parsing: field-name fallbacks)
 
     private func handshake(base: String) async -> PICPolicy? {
+        // Build 50: record WHY the handshake failed
+        // (status / transport / shape) instead of a
+        // bare "handshake failed, prefetch skipped".
         guard let json = await getJSON(base + "/api/capabilities"),
-              let root = json as? [String: Any] else { return nil }
+              let root = json as? [String: Any] else {
+            AppLog.write("imagecache", "handshake failed reason=\(lastGetFailure ?? "unknown") path=/api/capabilities")
+            return nil
+        }
         // cachePolicy.persistentImages, with shallower fallbacks.
         let cachePolicy = root["cachePolicy"] as? [String: Any]
         // No persistentImages declaration = no protocol 0.2 cache
         // policy: treat as an old server and stay silent.
         guard let images = (cachePolicy?["persistentImages"] as? [String: Any])
                 ?? (root["persistentImages"] as? [String: Any])
-        else { return nil }
+        else {
+            AppLog.write("imagecache", "handshake failed reason=no-persistentImages-declaration (old server?)")
+            return nil
+        }
 
         var policy = PICPolicy()
         if let enabled = images["enabled"] as? Bool { policy.enabled = enabled }
@@ -1200,7 +1211,9 @@ private actor PersistentImageCacheEngine {
 
     /// Authenticated GET; one cookie refresh + retry on 401/403.
     private func getData(_ urlText: String, maxBytes: Int) async -> Data? {
-        guard let url = URL(string: urlText) else { return nil }
+        guard let url = URL(string: urlText) else {
+            lastGetFailure = "bad-url"; return nil
+        }
         var attempt = 0
         while true {
             attempt += 1
@@ -1210,10 +1223,25 @@ private actor PersistentImageCacheEngine {
             if let cookieHeader {
                 request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             }
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse else { return nil }
+            let fetched: (Data, URLResponse)
+            do {
+                fetched = try await session.data(for: request)
+            } catch {
+                let ns = error as NSError
+                lastGetFailure = "transport \(ns.domain) \(ns.code)"
+                return nil
+            }
+            let (data, response) = fetched
+            guard let http = response as? HTTPURLResponse else {
+                lastGetFailure = "non-http-response"; return nil
+            }
             if http.statusCode == 200 {
-                return data.count <= maxBytes ? data : nil
+                if data.count > maxBytes {
+                    lastGetFailure = "oversize bytes=\(data.count)"
+                    return nil
+                }
+                lastGetFailure = nil
+                return data
             }
             if (http.statusCode == 401 || http.statusCode == 403),
                attempt == 1, let refreshCookies,
@@ -1221,6 +1249,7 @@ private actor PersistentImageCacheEngine {
                 cookieHeader = fresh
                 continue
             }
+            lastGetFailure = "http-\(http.statusCode)"
             return nil
         }
     }

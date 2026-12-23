@@ -183,6 +183,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var lastClockValue: Double = -1
     private var lastClockAdvanceAt = Date()
     private var lastStallNudgeAt = Date.distantPast
+    // Build 50 remote-playback guard (log 2026-12-24:
+    // VPN-to-NAS opening froze 24.7s, nudges forever,
+    // FFmpeg fed the recognizer against a dead clock).
+    private var stallNudgeCount = 0
+    private var ffmpegGateGeneration = 0
     private var pendingTime: Double = 0
     private var pendingPlaying = false
     private var pendingRate: Float = 1
@@ -457,6 +462,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             loadingURL = url
             retries = 0
             failedNotified = false
+            stallNudgeCount = 0
+            ffmpegGateGeneration += 1
             // New video: drop any PCM from the previous one,
             // re-anchor PCM pacing at the start position and
             // buffer opening audio until the recognizer attaches.
@@ -815,9 +822,27 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // General stall (not a seek): picture clock frozen
                 // while the user wants playback. Nudge play; never
                 // reload/seek here (that rebuffers 4K).
+                // Build 50: cap the nudges. A remote/VPN
+                // opening that never lands escalates the
+                // learned network cache for the next load
+                // and, past 25s frozen in opening, reports
+                // failure once (explicit UI) instead of
+                // nudging forever against a dead clock.
                 lastStallNudgeAt = now
-                if !player.isPlaying { player.play() }
-                AppLog.write("player", "vlc stall nudge play vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) frozenSec=\(String(format: "%.1f", now.timeIntervalSince(lastClockAdvanceAt)))")
+                stallNudgeCount += 1
+                let frozen = now.timeIntervalSince(lastClockAdvanceAt)
+                if stallNudgeCount == 2 {
+                    UserDefaults.standard.set(8000, forKey: "vlcAdaptiveCacheMs")
+                    AppLog.write("player", "vlc adaptive cache escalated to 8000ms for next load (remote stall)")
+                }
+                if player.state == .opening, frozen > 25, !failedNotified {
+                    failedNotified = true
+                    AppLog.write("player", "vlc opening failed: frozenSec=\(String(format: "%.1f", frozen)) nudges=\(stallNudgeCount); reporting failure, no more nudges")
+                    onFailed?()
+                } else if stallNudgeCount <= 4 {
+                    if !player.isPlaying { player.play() }
+                    AppLog.write("player", "vlc stall nudge play vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) frozenSec=\(String(format: "%.1f", frozen)) nudge=\(stallNudgeCount)/4")
+                }
             }
         }
         if avUnsupported {
@@ -1048,7 +1073,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // buffer on a black screen before first picture.
             // 2s LAN / 1.5s cellular starts fast; the stall
             // watchdog + seek boost cover dips.
-            let cacheMs = PlayerPrecacheManager.shared.isCellular ? 1500 : 2000
+            // Build 50 adaptive: a previous remote stall
+            // (VPN-to-NAS looks like LAN Wi-Fi here)
+            // escalates HTTP cache to 8s; fast LAN loads
+            // keep the small start cache. Learned value
+            // decays back after a clean playing load
+            // (tick clock-advance path is untouched).
+            let learnedCacheMs = UserDefaults.standard.integer(forKey: "vlcAdaptiveCacheMs")
+            let baseCacheMs = PlayerPrecacheManager.shared.isCellular ? 1500 : 2000
+            let cacheMs = isHTTP ? max(baseCacheMs, learnedCacheMs) : baseCacheMs
             func makeMedia(soutFIFO: String?, startTime: Double) -> VLCMedia? {
                 guard let media = VLCMedia(url: url) else { return nil }
                 if let host = url.host {
@@ -1185,7 +1218,38 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     }
                 }
             }
-            startFFmpeg(0)
+            // Build 50 gate: do not feed the recognizer
+            // until the picture is truly playing. FFmpeg
+            // opening ahead of a frozen VLC clock caused
+            // clock desync + startup-no-result recovery
+            // loops (log 2026-12-24). Paused-intent loads
+            // start immediately as before; sync params
+            // and recognition logic are untouched.
+            if self.pendingPlaying && self.player.state != .playing {
+                let gateGen = self.ffmpegGateGeneration
+                let gateStart = Date()
+                func waitForPicture() {
+                    guard gateGen == self.ffmpegGateGeneration,
+                          self.currentURL == url,
+                          !self.fallbackStopped else { return }
+                    if self.player.state == .playing
+                        || !self.userPlaying {
+                        AppLog.write("player", "ffmpeg gate open: picture playing after \(String(format: "%.1f", Date().timeIntervalSince(gateStart)))s")
+                        startFFmpeg(0)
+                        return
+                    }
+                    if Date().timeIntervalSince(gateStart) > 20 {
+                        AppLog.write("player", "ffmpeg gate timeout 20s: picture still \(Self.stateName(self.player.state)); starting audio anyway")
+                        startFFmpeg(0)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForPicture() }
+                }
+                AppLog.write("player", "ffmpeg gate: waiting for picture playing before feeding recognizer")
+                waitForPicture()
+            } else {
+                startFFmpeg(0)
+            }
         }
     }
 
@@ -1272,6 +1336,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func stop() {
+        ffmpegGateGeneration += 1
         ffmpegAudio.stop()
         ffmpegActive = false
         audioTapGeneration += 1

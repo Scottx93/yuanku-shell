@@ -132,6 +132,17 @@ struct ContentView: View {
     @State private var loadError: String?
     @State private var webLoaded = false
     @State private var serverNotConnected = false
+    // Build 50 connection UX: retry backoff + LAN hint.
+    @State private var retryCount = 0
+    @State private var retryWaiting = false
+    private var serverIsPrivateLAN: Bool {
+        guard let host = URL(string: serverURL)?.host else { return false }
+        return host.hasPrefix("10.") || host.hasPrefix("192.168.")
+            || host.hasPrefix("172.16.") || host.hasPrefix("172.17.")
+            || host.hasPrefix("172.18.") || host.hasPrefix("172.19.")
+            || host.hasPrefix("172.2") || host.hasPrefix("172.30.")
+            || host.hasPrefix("172.31.") || host.hasSuffix(".local")
+    }
     @State private var showAddStorage = false
     /// Page background (#f4f5f7 light / #111318 dark, matching web --bg)
     /// fills the whole screen incl. status-bar area: no colour split.
@@ -184,7 +195,15 @@ struct ContentView: View {
                         // and falsely show 服务器未连接 on exit.
                         guard !webLoaded else { return }
                         serverNotConnected = false
-                        try? await Task.sleep(nanoseconds: 6_000_000_000)
+                        // Build 50: a cancelled sleep returns
+                        // instantly; without this check every
+                        // retry/reload logged a false
+                        // "connection timeout 6s" 20ms later
+                        // (log 2026-12-24, 24x).
+                        do {
+                            try await Task.sleep(nanoseconds: 6_000_000_000)
+                        } catch { return }
+                        guard !Task.isCancelled else { return }
                         if !webLoaded && loadError == nil {
                             serverNotConnected = true
                             AppLog.write("server", "connection timeout 6s url=\(serverURL) loadError=\(loadError ?? "none")")
@@ -196,7 +215,9 @@ struct ContentView: View {
                         Image(systemName: "wifi.slash").font(.largeTitle)
                             .accessibilityHidden(true)
                         Text("服务器未连接").font(.headline)
-                        Text("请确认电脑已开机、源库服务正在运行，且手机与电脑在同一 Wi-Fi。")
+                        Text(serverIsPrivateLAN
+                             ? "家里网络不可达：请确认已连家里 Wi-Fi，或在外面先开启 VPN 回家，再重试。"
+                             : "请确认电脑已开机、源库服务正在运行，且手机与电脑在同一 Wi-Fi。")
                             .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                         if let loadError {
                             Text(loadError).font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
@@ -205,13 +226,26 @@ struct ContentView: View {
                         HStack(spacing: 24) {
                             Button("去设置") { selectedTab = .settings }
                                 .higTextTapTarget()
-                            Button("重试") {
-                                AppLog.write("server", "retry tapped url=\(serverURL) lastError=\(loadError ?? "none")")
+                            Button(retryWaiting ? "重试中…" : "重试") {
+                                // Build 50 backoff: 0/2/4/8s cap
+                                // instead of hammering an
+                                // unreachable LAN address.
+                                let delay = [0.0, 2, 4, 8][min(retryCount, 3)]
+                                retryCount += 1
+                                AppLog.write("server", "retry tapped url=\(serverURL) lastError=\(loadError ?? "none") attempt=\(retryCount) backoffSec=\(delay) privateLAN=\(serverIsPrivateLAN)")
                                 loadError = nil
                                 webLoaded = false
                                 serverNotConnected = false
-                                reloadToken = UUID()
+                                retryWaiting = true
+                                Task { @MainActor in
+                                    if delay > 0 {
+                                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                                    }
+                                    retryWaiting = false
+                                    reloadToken = UUID()
+                                }
                             }
+                            .disabled(retryWaiting)
                             .font(.body.weight(.semibold))
                             .higTextTapTarget()
                         }
@@ -3189,7 +3223,7 @@ struct LicensesView: View {
         ("VLCKit 4.0.0-b1 / libVLC", "LGPL-2.1 or later", "VideoLAN 官方播放库（官方 SPM 包），VLC 引擎以独立动态框架形式随 App 提供，未修改。源码：code.videolan.org/videolan/VLCKit"),
         ("FFmpeg", "LGPL-2.1 or later", "VLCKit 内含 FFmpeg 解码库（libavcodec/libavformat 等），以动态库形式提供，未修改。源码：ffmpeg.org"),
         ("AMSMB2 / libsmb2", "LGPL-2.1", "SMB2/3 客户端，动态框架形式提供。源码：github.com/amosavian/AMSMB2、github.com/sahlberg/libsmb2"),
-        ("SwiftWhisper / whisper.cpp / Whisper 模型", "MIT", "预生成字幕的语音识别。源码：github.com/exPHAT/SwiftWhisper、github.com/ggerganov/whisper.cpp"),
+        ("WhisperKit / Whisper 模型", "MIT", "预生成字幕的语音识别（CoreML / 神经引擎）。源码：github.com/argmaxinc/argmax-oss-swift"),
         ("Apple Speech / Translation", "Apple 系统框架", "实时 AI 字幕的识别与翻译由 iOS 系统端侧模型完成，模型由系统管理，不随 App 分发。"),
     ]
     var body: some View {
