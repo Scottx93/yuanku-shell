@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 import AVFoundation
 import AVKit
 import MediaToolbox
@@ -5219,6 +5220,55 @@ private struct DetailChipFlow: Layout {
     }
 }
 
+/// Build 61 影片详情编辑候选 (Scott 2026-12-24「这个编辑
+/// 和资源库里不一致」): the player edit form mirrors the
+/// library video-edit modal (server/index.html
+/// openVideoEdit) field for field, so its candidate rows
+/// are decoded from the page's own DATA.actors /
+/// buildStudios() through the bridge -- the same lists,
+/// counts, ratings and region judgement the modal shows,
+/// never a native re-derivation.
+private struct DetailEditActorCandidate: Decodable, Identifiable {
+    let name: String
+    let display: String
+    let count: Int
+    let rating: Int
+    let region: String
+    let photo: String?
+    var id: String { name }
+}
+private struct DetailEditStudioCandidate: Decodable, Identifiable {
+    let name: String
+    let region: String
+    let count: Int
+    var id: String { region + ":" + name }
+}
+private struct DetailEditSaveResult: Decodable {
+    struct Studio: Decodable {
+        let name: String
+        let region: String
+    }
+    let ok: Bool
+    let mp4Queued: Bool?
+    let actors: [String]?
+    let studio: Studio?
+    let error: String?
+    enum CodingKeys: String, CodingKey {
+        case ok, actors, studio, error
+        case mp4Queued = "mp4_queued"
+    }
+}
+private struct DetailEditPayload: Decodable {
+    let admin: Bool
+    let studioName: String
+    let studioRegion: String
+    let actors: [String]
+    let actorCandidates: [DetailEditActorCandidate]
+    let studioCandidates: [DetailEditStudioCandidate]
+    let tagPool: [String]
+    let hasCover: Bool
+}
+
 /// Resolution label + gold rule (Scott 2026-12-24
 /// 「4k 以上不管什么 都给4k金标」): 4K-and-above is gold
 /// no matter the dynamic range (HDR or SDR), codec, or
@@ -5452,9 +5502,40 @@ struct LivePlayerView: View {
     @State private var airPlayActive = false
     @State private var showVideoDetail = false
     @State private var detailEditing = false
+    /// Build 61 edit form state, mirroring the library
+    /// modal's locals: manual studio input (overrides the
+    /// picked existing studio), picked studio, region,
+    /// actor chips + search/filter/sort, studio
+    /// search/filter. Candidate lists come from the page
+    /// (DetailEditPayload) when 修改 is tapped.
     @State private var detailStudio = ""
-    @State private var detailActors = ""
     @State private var detailRegion = "asia"
+    @State private var detailEditActors: [String] = []
+    @State private var detailActorInput = ""
+    @State private var detailActorRegionFilter = "all"
+    @AppStorage("veActorSort") private var detailActorSort = "count"
+    @State private var detailActorCandidates:
+        [DetailEditActorCandidate] = []
+    @State private var detailStudioCandidates:
+        [DetailEditStudioCandidate] = []
+    @State private var detailSelectedStudioName = ""
+    @State private var detailSelectedStudioRegion = ""
+    @State private var detailStudioSearch = ""
+    @State private var detailStudioRegionFilter = "all"
+    @State private var detailEditLoading = false
+    @State private var detailEditMsg = ""
+    @State private var detailCoverMsg = ""
+    @State private var detailHasCover = false
+    @State private var detailCoverBusy = false
+    @State private var detailCoverDeleteArmed = false
+    @State private var detailCoverPicking = false
+    @State private var detailCoverPickerItem: PhotosPickerItem? = nil
+    @State private var detailFramePicking = false
+    @State private var detailFrameTime = 0.0
+    @State private var detailFrameDuration = 0.0
+    @State private var detailFrameImage: UIImage? = nil
+    @State private var detailFrameMsg = ""
+    @State private var detailFrameSeq = 0
     @State private var detailSaving = false
     @State private var detailError = ""
     @State private var detailSavedStudio: String? = nil
@@ -5466,7 +5547,6 @@ struct LivePlayerView: View {
     /// in place and saved back through /api/userdata.
     @State private var detailTagList: [String] = []
     @State private var detailTagRel: String? = nil
-    @State private var detailTagAdding = false
     @State private var detailTagInput = ""
     @State private var detailTagSaving = false
     /// False until the page's real videoTags[rel] has been
@@ -5474,6 +5554,11 @@ struct LivePlayerView: View {
     /// resume) must not overwrite the server list with a
     /// locally-empty one, so add/remove stay disabled.
     @State private var detailTagsLoaded = false
+    /// Video-tag candidate pool (page allVideoTags()),
+    /// refreshed with the tag list / edit payload; the
+    /// inline ＋标签 input offers it like the web pop menu.
+    @State private var detailTagPool: [String] = []
+    @FocusState private var detailTagInputFocused: Bool
     @State private var seekFeedbackForward = true
     @State private var seekFeedbackTotal = 0
     @State private var seekFeedbackTarget: Double = 0
@@ -7513,7 +7598,19 @@ struct LivePlayerView: View {
                       trailingAnchored: true, topAnchored: true,
                       anchorFrame: topSlotFrame,
                       preferredContentHeight: 164,
-                      onClose: { optionPanel = nil }) {
+                      onClose: {
+                          // Same-touch release after the
+                          // long-press (see topSlotButton):
+                          // the dimmer tap landing when the
+                          // finger lifts must not close the
+                          // panel it just opened. Option
+                          // rows close via closeOptionPanel,
+                          // unaffected; an outside tap after
+                          // the 0.6s window closes as usual.
+                          guard Date() > suppressTopSlotTapUntil
+                          else { return }
+                          optionPanel = nil
+                      }) {
             VStack(spacing: 0) {
                 optionRow(
                     icon: "arrow.down.right.and.arrow.up.left.circle",
@@ -7747,20 +7844,25 @@ struct LivePlayerView: View {
         }
     }
 
-    /// 影片详情浮动面板（Scott 2026-12-24「...里的影片详情是
+    /// 影片详情全屏页（Scott 2026-12-24 15:42「全屏这个
+    /// 页面 做全屏」+「顶部下拉关闭」；原「...里的影片详情是
     /// 资源库那样的网页 可以方便修改布局」；资源库主页排版
     /// 不变，只改这个面板）：按资源库详情页完整页面布局——
     /// 大封面（番号 + 分辨率徽标压在封面左下）/标题/厂牌·
     /// 文件日期·时长·文件大小/五星评分/演员黄签（实心黄）/
-    /// 影片标签蓝签（蓝描边）+「＋标签」/编辑入口/文件属性，
-    /// 整页可滚动、两档跟手放大（FloatingPanel）。打开时
-    /// 更多选单已收起，不叠层。数据只用 PlaylistItem 字段 +
-    /// 播放器时长/像素 + 封面缓存，缺字段整行省略不编造：
-    /// 服务端无发行日期字段，日期行如实标「文件日期」
-    /// (mtime)；番号只用服务端 meta.code，不从文件名猜。
-    /// 厂牌/地区/演员编辑保存走原有 /api/video/edit；影片
-    /// 标签走 userdata videoTags（与网页端同一份，真实
-    /// 保存）；片名/番号/日期无可编辑字段，只读展示。
+    /// 标签蓝签（蓝描边）+内嵌「＋标签」/「修改」入口/
+    /// 文件属性，整页可滚动；真全屏实色页，顶部下拉
+    /// 跟手关闭回播放（滚到顶继续下拉才触发，未到顶
+    /// 正常滚动）。打开时更多选单已收起，不叠层。
+    /// 数据只用 PlaylistItem 字段 + 播放器时长/像素 +
+    /// 封面缓存，缺字段整行省略不编造：服务端无发行
+    /// 日期字段，日期行如实标「文件日期」(mtime)；番号
+    /// 只用服务端 meta.code，不从文件名猜。Build 61
+    /// (Scott 2026-12-24「这个编辑和资源库里不一致」):
+    /// 点「修改」整页换成与资源库视频编辑弹窗
+    /// (openVideoEdit) 一致的表单——文件名/封面/标签/
+    /// 修改演员/修改厂牌，候选与保存接口同网页端；
+    /// 评分/片名/番号/日期不是弹窗字段，只在详情展示。
     private var detailStudioText: String? {
         let s = detailSavedStudio ?? item.studio
         return (s?.isEmpty == false) ? s : nil
@@ -7872,12 +7974,24 @@ struct LivePlayerView: View {
     }
 
     private var videoDetailPanel: some View {
-        FloatingPanel(title: "影片详情",
-                      expandable: true,
+        FloatingPanel(title: detailEditing ? "修改" : "影片详情",
+                      fullScreen: true,
                       contentAtTop: detailAtTop,
-                      onClose: { showVideoDetail = false }) {
+                      onClose: {
+                          // Closing discards unsaved form
+                          // edits, like closing the modal.
+                          showVideoDetail = false
+                          detailEditing = false
+                          detailFramePicking = false
+                      }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                  if detailEditing {
+                    // Build 61: 修改 form, same fields /
+                    // order / interactions as the library
+                    // video-edit modal (openVideoEdit).
+                    videoDetailEditForm
+                  } else {
                     // 大封面 + 番号/分辨率徽标
                     if detailCoverImage != nil || item.rel != nil {
                         // Cover fills the panel inner width
@@ -8003,188 +8117,38 @@ struct LivePlayerView: View {
                             }
                         }
                     }
-                    // 影片标签蓝签（蓝描边）+「＋标签」
+                    // 标签蓝签（蓝描边，同网页 .vtag）+
+                    // 内嵌「＋标签」输入与候选（同网页
+                    // videoTagsHtml/wireVideoTagInputs，
+                    // 详情展示与修改表单共用 detailTagEditor）
                     if item.rel != nil || !detailTagList.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("影片标签").font(.caption)
+                            Text("标签").font(.caption)
                                 .foregroundColor(.secondary)
-                            DetailChipFlow {
-                                ForEach(detailTagList,
-                                        id: \.self) { tag in
-                                    HStack(spacing: 5) {
-                                        Text(tag)
-                                            .font(.subheadline
-                                                .weight(.semibold))
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        if item.rel != nil {
-                                            Button {
-                                                tapHaptic()
-                                                saveDetailTags(
-                                                    detailTagList
-                                                        .filter {
-                                                            $0 != tag
-                                                        })
-                                            } label: {
-                                                Image(systemName:
-                                                        "xmark")
-                                                    .font(.caption2
-                                                        .weight(.bold))
-                                                    .frame(width: 22,
-                                                           height: 22)
-                                                    .contentShape(
-                                                        Rectangle())
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(detailTagSaving
-                                                || !detailTagsLoaded)
-                                            .accessibilityLabel(
-                                                "删除标签 \(tag)")
-                                        }
-                                    }
-                                    .foregroundColor(
-                                        Color(red: 0.30,
-                                              green: 0.64,
-                                              blue: 1))
-                                    .padding(.leading, 12)
-                                    .padding(.trailing, 4)
-                                    .padding(.vertical, 4)
-                                    .overlay(Capsule().stroke(
-                                        Color(red: 0.30,
-                                              green: 0.64,
-                                              blue: 1)))
-                                    .background(
-                                        Color(red: 0.30,
-                                              green: 0.64,
-                                              blue: 1)
-                                            .opacity(0.14),
-                                        in: Capsule())
-                                }
-                                if item.rel != nil
-                                    && !detailTagAdding {
-                                    Button {
-                                        tapHaptic()
-                                        detailTagAdding = true
-                                    } label: {
-                                        Text("＋标签")
-                                            .font(.subheadline
-                                                .weight(.semibold))
-                                            .foregroundColor(
-                                                Color(red: 0.30,
-                                                      green: 0.64,
-                                                      blue: 1))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 7)
-                                            .overlay(Capsule()
-                                                .stroke(Color(
-                                                    red: 0.30,
-                                                    green: 0.64,
-                                                    blue: 1)
-                                                    .opacity(0.6)))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(!detailTagsLoaded)
-                                }
-                            }
-                            if item.rel != nil
-                                && !detailTagsLoaded {
-                                Text("标签尚未从服务端读回（需先打开资源库并登录），读回前不可增删。")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
-                            }
-                            if detailTagAdding {
-                                HStack(spacing: 10) {
-                                    TextField("新标签",
-                                              text: $detailTagInput)
-                                        .padding(12)
-                                        .background(
-                                            Color.secondary
-                                                .opacity(0.12),
-                                            in: RoundedRectangle(
-                                                cornerRadius: 12))
-                                        .submitLabel(.done)
-                                        .onSubmit { addDetailTag() }
-                                    Button("添加") { addDetailTag() }
-                                        .buttonStyle(
-                                            .borderedProminent)
-                                        .disabled(detailTagSaving
-                                            || detailTagInput
-                                                .trimmingCharacters(
-                                                    in: .whitespaces)
-                                                .isEmpty)
-                                    Button("取消") {
-                                        detailTagAdding = false
-                                        detailTagInput = ""
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-                            }
+                            detailTagEditor
                         }
                     }
                     Divider()
-                    // 编辑入口：厂牌/地区/演员可编辑保存；
-                    // 片名/番号/日期无可编辑字段，只读。
-                    if detailEditing {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("编辑厂牌 / 地区 / 演员")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            TextField("厂牌", text: $detailStudio)
-                                .padding(12)
-                                .background(
-                                    Color.secondary.opacity(0.12),
-                                    in: RoundedRectangle(
-                                        cornerRadius: 12))
-                            Picker("地区", selection: $detailRegion) {
-                                Text("亚洲").tag("asia")
-                                Text("欧美").tag("west")
-                            }
-                            .pickerStyle(.segmented)
-                            TextField("演员（逗号分隔）",
-                                      text: $detailActors)
-                                .padding(12)
-                                .background(
-                                    Color.secondary.opacity(0.12),
-                                    in: RoundedRectangle(
-                                        cornerRadius: 12))
-                            Text("片名、番号、日期在服务端没有可编辑字段，以上为只读展示；影片标签在上方直接增删。")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                            HStack(spacing: 12) {
-                                Button("取消") {
-                                    detailEditing = false
-                                    detailError = ""
-                                }
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 44)
-                                .buttonStyle(.bordered)
-                                Button(detailSaving ? "保存中…"
-                                                    : "保存") {
-                                    saveVideoDetail()
-                                }
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 44)
-                                .buttonStyle(.borderedProminent)
-                                .disabled(detailSaving)
-                            }
-                        }
-                    } else if item.rel != nil {
+                    // 修改入口（同资源库卡片「修改」按钮）：
+                    // 点开整页换成与资源库弹窗一致的修改
+                    // 表单；片名/番号/日期在弹窗里同样没有
+                    // 可编辑字段（只显示文件名），不假保存。
+                    if item.rel != nil {
                         Button {
                             tapHaptic()
-                            detailStudio = detailStudioText ?? ""
-                            detailActors = detailActorList
-                                .joined(separator: ", ")
-                            detailRegion =
-                                (detailSavedRegion ?? item.region)
-                                    == "west" ? "west" : "asia"
-                            detailError = ""
-                            detailEditing = true
+                            openVideoDetailEdit()
                         } label: {
-                            Text("编辑厂牌 / 地区 / 演员")
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 44)
+                            HStack(spacing: 8) {
+                                if detailEditLoading {
+                                    ProgressView()
+                                }
+                                Text("修改")
+                            }
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 44)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(detailEditLoading)
                     } else {
                         Text("相册/文件来源没有服务端详情，厂牌与演员不可编辑。")
                             .font(.footnote)
@@ -8241,6 +8205,7 @@ struct LivePlayerView: View {
                                 .textSelection(.enabled)
                         }
                     }
+                  }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 20)
@@ -8263,16 +8228,802 @@ struct LivePlayerView: View {
         }
     }
 
+    // MARK: - 影片详情修改表单 (build 61, 同资源库弹窗)
+    //
+    // Field-for-field mirror of the library video-edit
+    // modal (server/index.html openVideoEdit, Scott
+    // 2026-12-24「这个编辑和资源库里不一致」): filename /
+    // 封面 (upload-replace, pick frame, delete; saved
+    // immediately) / 标签 (inline ＋标签 + candidate pool,
+    // saved immediately) / 修改演员 (chips ✕, 全部/亚洲/
+    // 欧美 filter, 按视频数/按名字/按评分 sort, search,
+    // avatar candidate rows tap-to-add, manual add,
+    // Enter adds) / 修改厂牌 (已有厂牌选择（点选）with
+    // region filter + search + name/region·count rows,
+    // 手动添加新厂牌 input overriding the pick, 亚洲/欧美
+    // + 未分类) / editNote / 取消 · 保存修改. Actors +
+    // studio save together via POST /api/video/edit on
+    // 保存修改, exactly like the modal; cover and tags
+    // keep their own immediate saves. Rating / title /
+    // code / date are not modal fields, so they stay in
+    // the detail display only -- no fake editing.
+
+    private func detailEditLabel(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundColor(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func detailEditSublabel(_ text: String) -> some View {
+        Text(text).font(.caption.weight(.bold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func detailFilterButton(
+        _ title: String, selected: Bool,
+        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline
+                    .weight(selected ? .bold : .regular))
+                .foregroundColor(selected
+                    ? Color(red: 0.96, green: 0.71, blue: 0.01)
+                    : .secondary)
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9)
+                    .stroke(selected
+                        ? Color(red: 0.96, green: 0.71,
+                                blue: 0.01)
+                        : Color.secondary.opacity(0.25)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// 标签 editor shared by detail display and the edit
+    /// form: blue .vtag chips with ✕, inline ＋标签 input
+    /// (maxlength 30, Enter adds) and the candidate pool
+    /// (page allVideoTags() minus current, filtered by the
+    /// typed text) offered while the input is focused --
+    /// same interaction as wireVideoTagInputs.
+    @ViewBuilder
+    private var detailTagEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DetailChipFlow {
+                ForEach(detailTagList, id: \.self) { tag in
+                    HStack(spacing: 5) {
+                        Text(tag)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if item.rel != nil {
+                            Button {
+                                tapHaptic()
+                                saveDetailTags(detailTagList
+                                    .filter { $0 != tag })
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(detailTagSaving
+                                      || !detailTagsLoaded)
+                            .accessibilityLabel("删除标签 \(tag)")
+                        }
+                    }
+                    .foregroundColor(Color(red: 0.30,
+                                           green: 0.64, blue: 1))
+                    .padding(.leading, 12).padding(.trailing, 4)
+                    .padding(.vertical, 4)
+                    .overlay(Capsule().stroke(
+                        Color(red: 0.30, green: 0.64, blue: 1)))
+                    .background(Color(red: 0.30, green: 0.64,
+                                      blue: 1).opacity(0.14),
+                                in: Capsule())
+                }
+                if item.rel != nil {
+                    TextField("＋标签", text: $detailTagInput)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                        .frame(width: 92)
+                        .padding(.vertical, 7)
+                        .overlay(Capsule().stroke(
+                            Color(red: 0.30, green: 0.64,
+                                  blue: 1).opacity(0.45)))
+                        .focused($detailTagInputFocused)
+                        .submitLabel(.done)
+                        .onSubmit { addDetailTag() }
+                        .onChange(of: detailTagInput) { _, new in
+                            if new.count > 30 {
+                                detailTagInput =
+                                    String(new.prefix(30))
+                            }
+                        }
+                        .disabled(!detailTagsLoaded
+                                  || detailTagSaving)
+                        .accessibilityLabel("添加标签")
+                }
+            }
+            if item.rel != nil && !detailTagsLoaded {
+                Text("标签尚未从服务端读回（需先打开资源库并登录），读回前不可增删。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            if detailTagInputFocused
+                && !detailTagCandidates.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(detailTagCandidates,
+                                id: \.self) { tag in
+                            Button {
+                                tapHaptic()
+                                detailTagInput = ""
+                                addDetailTagValue(tag)
+                            } label: {
+                                Text(tag)
+                                    .frame(maxWidth: .infinity,
+                                           minHeight: 44,
+                                           alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: min(220, CGFloat(
+                    detailTagCandidates.count) * 44))
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: 20))
+                .overlay(RoundedRectangle(cornerRadius: 20)
+                    .stroke(Color.secondary.opacity(0.25)))
+            }
+        }
+    }
+    private var detailTagCandidates: [String] {
+        let kw = detailTagInput
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return detailTagPool.filter {
+            !detailTagList.contains($0)
+                && (kw.isEmpty
+                    || $0.lowercased().contains(kw))
+        }
+    }
+
+    private var detailFilteredActorCandidates:
+        [DetailEditActorCandidate] {
+        let kw = detailActorInput
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        var list = detailActorCandidates.filter { a in
+            !detailEditActors.contains {
+                $0.lowercased() == a.name.lowercased()
+            }
+            && (detailActorRegionFilter == "all"
+                || a.region == detailActorRegionFilter)
+            && (kw.isEmpty
+                || a.name.lowercased().contains(kw))
+        }
+        switch detailActorSort {
+        case "name":
+            list.sort {
+                $0.name.localizedCompare($1.name)
+                    == .orderedAscending
+            }
+        case "rating":
+            list.sort {
+                if $0.rating != $1.rating {
+                    return $0.rating > $1.rating
+                }
+                if $0.count != $1.count {
+                    return $0.count > $1.count
+                }
+                return $0.name.localizedCompare($1.name)
+                    == .orderedAscending
+            }
+        default:
+            list.sort {
+                if $0.count != $1.count {
+                    return $0.count > $1.count
+                }
+                return $0.name.localizedCompare($1.name)
+                    == .orderedAscending
+            }
+        }
+        return Array(list.prefix(60))
+    }
+    private var detailFilteredStudioCandidates:
+        [DetailEditStudioCandidate] {
+        let kw = detailStudioSearch
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return detailStudioCandidates.filter { o in
+            (detailStudioRegionFilter == "all"
+                || o.region == detailStudioRegionFilter)
+            && (kw.isEmpty
+                || o.name.lowercased().contains(kw))
+        }
+    }
+    private var detailActorSortLabel: String {
+        switch detailActorSort {
+        case "name": return "按名字"
+        case "rating": return "按评分"
+        default: return "按视频数"
+        }
+    }
+
+    /// Candidate avatar: cached actor photo when the
+    /// image cache has it, else the web's initials disc
+    /// (initials() + colorOf() hue).
+    @ViewBuilder
+    private func detailActorAvatar(
+        _ candidate: DetailEditActorCandidate) -> some View {
+        if let photo = candidate.photo, !photo.isEmpty,
+           let file = PersistentImageCache
+                .cachedPhotoFileURL(file: photo),
+           let image = UIImage(contentsOfFile: file.path) {
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+        } else {
+            Text(detailInitials(candidate.name))
+                .font(.caption.weight(.bold))
+                .foregroundColor(.white)
+                .frame(width: 36, height: 36)
+                .background(detailAvatarColor(candidate.name),
+                            in: Circle())
+        }
+    }
+    private func detailInitials(_ name: String) -> String {
+        let base = name
+            .components(separatedBy: CharacterSet(
+                charactersIn: "（(")).first ?? name
+        let trimmed = base.trimmingCharacters(in: .whitespaces)
+        if trimmed.unicodeScalars.contains(where: {
+            (0x3040...0x30FF).contains($0.value)
+                || (0x4E00...0x9FFF).contains($0.value)
+                || (0xAC00...0xD7AF).contains($0.value)
+        }) {
+            return String(trimmed.prefix(2))
+        }
+        return trimmed.split(separator: " ").prefix(2)
+            .compactMap { $0.first }
+            .map { String($0).uppercased() }.joined()
+    }
+    private func detailAvatarColor(_ name: String) -> Color {
+        var h = 0
+        for unit in name.utf16 { h = (h * 31 + Int(unit)) % 360 }
+        return Color(hue: Double(h) / 360, saturation: 0.45,
+                     brightness: 0.55)
+    }
+
+    private var videoDetailEditForm: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 文件名（只读，同弹窗 .fname）
+            Text(item.rel.map {
+                    ($0 as NSString).lastPathComponent
+                 } ?? item.title)
+                .font(.footnote).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            // 封面
+            detailEditLabel("封面")
+            HStack(alignment: .top, spacing: 12) {
+                Group {
+                    if let cover = detailCoverImage {
+                        Image(uiImage: cover).resizable()
+                            .scaledToFill()
+                    } else {
+                        VStack {
+                            if detailHasCover {
+                                Image(systemName: "photo")
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text("无封面").font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity)
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.4),
+                                    style: StrokeStyle(
+                                        lineWidth: 1,
+                                        dash: [4, 3])))
+                    }
+                }
+                .frame(width: 80, height: 112)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 8) {
+                    Button(detailHasCover
+                           ? "🖼 更换封面" : "🖼 上传封面") {
+                        detailCoverPicking = true
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(detailCoverBusy)
+                    Button("🎞 从视频选取") {
+                        openDetailFramePicker()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(detailCoverBusy)
+                    if detailHasCover {
+                        Button(detailCoverDeleteArmed
+                               ? "确认删除封面？" : "删除封面",
+                               role: .destructive) {
+                            deleteDetailCover()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(detailCoverBusy)
+                    }
+                    Text(detailCoverMsg.isEmpty
+                         ? "封面只存服务端显示，不写视频文件"
+                         : detailCoverMsg)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            if detailFramePicking {
+                detailFramePicker
+            }
+            // 标签
+            detailEditLabel("标签")
+            detailTagEditor
+            // 修改演员
+            detailEditLabel("修改演员")
+            if !detailEditActors.isEmpty {
+                DetailChipFlow {
+                    ForEach(detailEditActors, id: \.self) { name in
+                        HStack(spacing: 5) {
+                            Text(name).font(.subheadline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Button {
+                                tapHaptic()
+                                detailEditActors.removeAll {
+                                    $0 == name
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除演员 \(name)")
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.12),
+                                    in: Capsule())
+                        .overlay(Capsule().stroke(
+                            Color(red: 0.96, green: 0.71,
+                                  blue: 0.01)))
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                detailFilterButton(
+                    "全部",
+                    selected: detailActorRegionFilter == "all") {
+                    detailActorRegionFilter = "all"
+                }
+                detailFilterButton(
+                    "亚洲",
+                    selected: detailActorRegionFilter == "asia") {
+                    detailActorRegionFilter = "asia"
+                }
+                detailFilterButton(
+                    "欧美",
+                    selected: detailActorRegionFilter == "west") {
+                    detailActorRegionFilter = "west"
+                }
+                Spacer(minLength: 0)
+                Menu {
+                    Button("按视频数") { detailActorSort = "count" }
+                    Button("按名字") { detailActorSort = "name" }
+                    Button("按评分") { detailActorSort = "rating" }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(detailActorSortLabel)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.secondary.opacity(0.12),
+                                in: RoundedRectangle(
+                                    cornerRadius: 9))
+                }
+                .accessibilityLabel("演员排序")
+            }
+            TextField("搜索已有演员，或手动输入后添加",
+                      text: $detailActorInput)
+                .padding(12)
+                .background(Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .submitLabel(.done)
+                .onSubmit { addDetailEditActor(detailActorInput) }
+                .onChange(of: detailActorInput) { _, new in
+                    if new.count > 80 {
+                        detailActorInput = String(new.prefix(80))
+                    }
+                }
+            detailActorPickList
+            // 修改厂牌
+            detailEditLabel("修改厂牌")
+            detailEditSublabel("已有厂牌选择（点选）")
+            HStack(spacing: 8) {
+                detailFilterButton(
+                    "全部",
+                    selected: detailStudioRegionFilter == "all") {
+                    detailStudioRegionFilter = "all"
+                }
+                detailFilterButton(
+                    "亚洲",
+                    selected: detailStudioRegionFilter == "asia") {
+                    detailStudioRegionFilter = "asia"
+                }
+                detailFilterButton(
+                    "欧美",
+                    selected: detailStudioRegionFilter == "west") {
+                    detailStudioRegionFilter = "west"
+                }
+                Spacer(minLength: 0)
+            }
+            TextField("搜索已有厂牌…",
+                      text: $detailStudioSearch)
+                .padding(12)
+                .background(Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .onChange(of: detailStudioSearch) { _, new in
+                    if new.count > 120 {
+                        detailStudioSearch =
+                            String(new.prefix(120))
+                    }
+                }
+            detailStudioPickList
+            detailEditSublabel("手动添加新厂牌")
+            TextField("手动输入新厂牌名", text: $detailStudio)
+                .padding(12)
+                .background(Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .onChange(of: detailStudio) { _, new in
+                    if new.count > 120 {
+                        detailStudio = String(new.prefix(120))
+                    } else if !new.trimmingCharacters(
+                                in: .whitespaces).isEmpty {
+                        // Manual input overrides the pick
+                        // (same as the modal).
+                        detailSelectedStudioName = ""
+                        detailSelectedStudioRegion = ""
+                    }
+                }
+            HStack(spacing: 8) {
+                detailFilterButton(
+                    "亚洲", selected: detailRegion == "asia") {
+                    setDetailEditRegion("asia")
+                }
+                detailFilterButton(
+                    "欧美", selected: detailRegion == "west") {
+                    setDetailEditRegion("west")
+                }
+                detailFilterButton("未分类", selected: false) {
+                    detailSelectedStudioName = ""
+                    detailSelectedStudioRegion = ""
+                    detailStudio = ""
+                    detailStudioSearch = ""
+                }
+                Spacer(minLength: 0)
+            }
+            Text("保存后同步到服务端，重新扫描保留；MP4/MOV/M4V 的演员/厂牌元数据在后台更新。")
+                .font(.footnote).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !detailEditMsg.isEmpty {
+                Text(detailEditMsg).font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            HStack(spacing: 12) {
+                Button("取消") {
+                    detailEditing = false
+                    detailFramePicking = false
+                    detailEditMsg = ""
+                    detailError = ""
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .buttonStyle(.bordered)
+                .disabled(detailSaving)
+                Button {
+                    saveVideoDetail()
+                } label: {
+                    Text(detailSaving ? "保存中…" : "保存修改")
+                        .font(.body.weight(.bold))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity,
+                               minHeight: 44)
+                        .background(
+                            Color(red: 0.96, green: 0.71,
+                                  blue: 0.01),
+                            in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(detailSaving)
+                .opacity(detailSaving ? 0.55 : 1)
+            }
+        }
+        .photosPicker(isPresented: $detailCoverPicking,
+                      selection: $detailCoverPickerItem,
+                      matching: .images)
+        .onChange(of: detailCoverPickerItem) { _, picked in
+            guard let picked else { return }
+            detailCoverPickerItem = nil
+            Task {
+                if let data = try? await picked
+                    .loadTransferable(type: Data.self) {
+                    uploadDetailCover(data)
+                } else {
+                    detailCoverMsg = "图片读取失败"
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var detailActorPickList: some View {
+        let list = detailFilteredActorCandidates
+        let typed = detailActorInput
+            .trimmingCharacters(in: .whitespaces)
+        let showManual = !typed.isEmpty && !detailEditActors
+            .contains { $0.lowercased() == typed.lowercased() }
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                ForEach(list) { candidate in
+                    Button {
+                        tapHaptic()
+                        addDetailEditActor(candidate.name)
+                    } label: {
+                        HStack(spacing: 10) {
+                            detailActorAvatar(candidate)
+                            Text(candidate.display)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            Text("\(candidate.count) 部视频"
+                                 + (candidate.rating > 0
+                                    ? " · ★\(candidate.rating)"
+                                    : ""))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .background(Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9)
+                            .stroke(Color.secondary
+                                .opacity(0.18)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if list.isEmpty {
+                    Text("没有符合的演员，可手动输入后添加")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.vertical, 6)
+                }
+                if showManual {
+                    Button {
+                        tapHaptic()
+                        addDetailEditActor(typed)
+                    } label: {
+                        Text("添加「\(typed)」")
+                            .font(.body.weight(.bold))
+                            .foregroundColor(
+                                Color(red: 0.96, green: 0.71,
+                                      blue: 0.01))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 44)
+                            .background(
+                                Color.secondary.opacity(0.08),
+                                in: RoundedRectangle(
+                                    cornerRadius: 9))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .stroke(Color.secondary
+                                        .opacity(0.18)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(height: min(264, max(44,
+            CGFloat(list.count + (showManual ? 1 : 0)
+                    + (list.isEmpty ? 1 : 0)) * 56)))
+    }
+
+    @ViewBuilder
+    private var detailStudioPickList: some View {
+        let list = detailFilteredStudioCandidates
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                ForEach(list) { option in
+                    let selected =
+                        detailSelectedStudioName == option.name
+                        && detailSelectedStudioRegion
+                            == option.region
+                    Button {
+                        tapHaptic()
+                        detailSelectedStudioName = option.name
+                        detailSelectedStudioRegion = option.region
+                        detailRegion = option.region
+                        detailStudio = ""
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(option.name)
+                                .font(.body.weight(
+                                    selected ? .bold : .regular))
+                                .foregroundColor(selected
+                                    ? Color(red: 0.96, green: 0.71,
+                                            blue: 0.01)
+                                    : .primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            Text((option.region == "asia"
+                                  ? "亚洲" : "欧美")
+                                 + " · \(option.count) 部视频")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .background(Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9)
+                            .stroke(selected
+                                ? Color(red: 0.96, green: 0.71,
+                                        blue: 0.01)
+                                : Color.secondary.opacity(0.18)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(
+                        selected ? .isSelected : [])
+                }
+                if list.isEmpty {
+                    Text("没有符合的已有厂牌，可在下面手动添加")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.vertical, 6)
+                }
+            }
+        }
+        .frame(height: min(220, max(44,
+            CGFloat(list.count + (list.isEmpty ? 1 : 0))
+                * 50)))
+    }
+
+    /// 从视频选取封面 (same flow as the modal frame
+    /// picker): slider scrubs server frame grabs, 设为封面
+    /// posts the chosen time.
+    @ViewBuilder
+    private var detailFramePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从视频选取封面").font(.headline)
+            ZStack {
+                Color.black
+                if let frame = detailFrameImage {
+                    Image(uiImage: frame).resizable()
+                        .scaledToFit()
+                }
+            }
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            HStack {
+                Text(fmt(detailFrameTime))
+                Spacer()
+                Text(detailFrameMsg)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(fmt(detailFrameDuration))
+            }
+            .font(.footnote)
+            .monospacedDigit()
+            Slider(value: $detailFrameTime,
+                   in: 0...max(1, detailFrameDuration),
+                   step: 0.1)
+                .tint(Color(red: 0.96, green: 0.71, blue: 0.01))
+                .onChange(of: detailFrameTime) { _, _ in
+                    scheduleDetailFramePreview()
+                }
+            Text("拖动滑杆选帧，确认后设为封面")
+                .font(.footnote).foregroundColor(.secondary)
+            HStack(spacing: 12) {
+                Button("取消") { detailFramePicking = false }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .buttonStyle(.bordered)
+                    .disabled(detailCoverBusy)
+                Button {
+                    useDetailFrameCover()
+                } label: {
+                    Text("设为封面")
+                        .font(.body.weight(.bold))
+                        .foregroundColor(.black)
+                        .frame(maxWidth: .infinity,
+                               minHeight: 44)
+                        .background(
+                            Color(red: 0.96, green: 0.71,
+                                  blue: 0.01),
+                            in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(detailFrameImage == nil
+                          || detailCoverBusy)
+                .opacity(detailFrameImage == nil
+                         || detailCoverBusy ? 0.55 : 1)
+            }
+        }
+        .padding(14)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func addDetailEditActor(_ raw: String) {
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        if !detailEditActors.contains(where: {
+            $0.lowercased() == name.lowercased()
+        }) {
+            detailEditActors.append(name)
+        }
+        detailActorInput = ""
+    }
+    private func setDetailEditRegion(_ region: String) {
+        detailRegion = region
+        // Picked studio from the other region moves into
+        // the manual input, same as the modal.
+        if !detailSelectedStudioName.isEmpty
+            && detailSelectedStudioRegion != region {
+            detailStudio = detailSelectedStudioName
+            detailSelectedStudioName = ""
+            detailSelectedStudioRegion = ""
+        }
+    }
+
     /// ＋标签：trim/去重后整表保存（同网页 addVideoTag
     /// 规则：内部空白折叠、已存在不重复加）。
     private func addDetailTag() {
         let value = detailTagInput
+        detailTagInput = ""
+        addDetailTagValue(value)
+    }
+    private func addDetailTagValue(_ raw: String) {
+        let value = raw
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
         guard !value.isEmpty else { return }
-        detailTagInput = ""
-        detailTagAdding = false
         guard !detailTagList.contains(value) else { return }
+        if !detailTagPool.contains(value) {
+            detailTagPool.append(value)
+        }
         saveDetailTags(detailTagList + [value])
     }
 
@@ -8336,6 +9087,396 @@ struct LivePlayerView: View {
         }
     }
 
+    /// 打开修改表单 (build 61): same gate and seeding as
+    /// the library modal -- admin check via /api/users
+    /// (a failed check request proceeds, exactly like
+    /// openVideoEdit's catch), current studio/actors from
+    /// videoStudioOf(v)/v.actors, candidate lists from
+    /// DATA.actors/buildStudios(), preselect the current
+    /// studio when it exists in the list else prefill the
+    /// manual input, region filters default to this
+    /// video's region.
+    private func openVideoDetailEdit() {
+        guard let rel = item.rel, let bridge else {
+            detailError = "网页未登录，无法修改"; return
+        }
+        detailEditLoading = true
+        detailError = ""
+        Task {
+            let js = """
+            let admin = true;
+            try {
+              const d = await (await fetch('/api/users')).json();
+              if (!d || !d.me || d.me.role !== 'admin')
+                admin = false;
+            } catch (e) {}
+            const v = (DATA.videos || [])
+              .find(x => x.rel === rel);
+            if (!v) return 'error novideo';
+            const cur = videoStudioOf(v);
+            const seen = new Map();
+            for (const st of buildStudios()) {
+              if (st.name) seen.set(st.region + ':' + st.name,
+                {name: st.name, region: st.region,
+                 count: st.count});
+            }
+            const studios = [...seen.values()].sort((a, b) =>
+              b.count - a.count
+              || a.name.localeCompare(b.name));
+            const actors = (DATA.actors || [])
+              .filter(a => !a.unknown)
+              .map(a => ({name: a.name,
+                display: actorDisplayName(a),
+                count: a.count || 0,
+                rating: ratingOf(a.name) || 0,
+                region: regionOf(a),
+                photo: photoOverrides[a.name]
+                  || a.photo || null}));
+            return JSON.stringify({admin: admin,
+              studioName: cur.name || '',
+              studioRegion: cur.region,
+              actors: (v.actors || []).slice(),
+              actorCandidates: actors,
+              studioCandidates: studios,
+              tagPool: (typeof allVideoTags === 'function'
+                ? allVideoTags() : []),
+              hasCover: !!(typeof COVERS !== 'undefined'
+                && COVERS[rel])});
+            """
+            do {
+                let text = try await bridge.eval(
+                    js, arguments: ["rel": rel])
+                detailEditLoading = false
+                guard detailTagRel == rel else { return }
+                guard let data = text.data(using: .utf8),
+                      let payload = try? JSONDecoder().decode(
+                        DetailEditPayload.self, from: data)
+                else {
+                    detailError = "资源库数据未读回，请先打开资源库并登录"
+                    return
+                }
+                guard payload.admin else {
+                    detailError = "只有管理员可以修改视频"
+                    return
+                }
+                detailActorCandidates = payload.actorCandidates
+                detailStudioCandidates =
+                    payload.studioCandidates
+                detailTagPool = payload.tagPool
+                detailHasCover = payload.hasCover
+                detailEditActors = payload.actors
+                detailActorInput = ""
+                if !["count", "name", "rating"]
+                    .contains(detailActorSort) {
+                    detailActorSort = "count"
+                }
+                let region = ["asia", "west"]
+                    .contains(payload.studioRegion)
+                    ? payload.studioRegion : "asia"
+                detailRegion = region
+                detailActorRegionFilter = region
+                detailStudioRegionFilter = region
+                detailStudioSearch = ""
+                detailStudio = ""
+                detailSelectedStudioName = ""
+                detailSelectedStudioRegion = ""
+                if !payload.studioName.isEmpty {
+                    let hit = payload.studioCandidates.first {
+                        $0.name == payload.studioName
+                            && $0.region == region
+                    } ?? payload.studioCandidates.first {
+                        $0.name == payload.studioName
+                    }
+                    if let hit {
+                        detailSelectedStudioName = hit.name
+                        detailSelectedStudioRegion = hit.region
+                        detailRegion = hit.region
+                        detailStudioRegionFilter = hit.region
+                    } else {
+                        detailStudio = payload.studioName
+                    }
+                }
+                detailEditMsg = ""
+                detailCoverMsg = ""
+                detailCoverDeleteArmed = false
+                detailFramePicking = false
+                detailEditing = true
+            } catch {
+                detailEditLoading = false
+                detailError =
+                    "修改打开失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 封面上传/更换 (modal: POST /api/cover/manual,
+    /// 10MB, JPG/PNG/WebP/GIF; saved immediately, cover
+    /// lives server-side only). A picked HEIC is
+    /// re-encoded to JPEG first -- the modal's file
+    /// picker simply cannot offer one.
+    private func uploadDetailCover(_ raw: Data) {
+        guard let rel = item.rel, let bridge else {
+            detailCoverMsg = "网页未登录，无法保存"; return
+        }
+        var data = raw
+        var mime = ""
+        let head = [UInt8](raw.prefix(12))
+        if head.count >= 3, head[0] == 0xFF, head[1] == 0xD8 {
+            mime = "image/jpeg"
+        } else if head.count >= 4, head[0] == 0x89,
+                  head[1] == 0x50 {
+            mime = "image/png"
+        } else if head.count >= 3, head[0] == 0x47,
+                  head[1] == 0x49, head[2] == 0x46 {
+            mime = "image/gif"
+        } else if head.count >= 12,
+                  String(decoding: head[0..<4], as: UTF8.self)
+                    == "RIFF",
+                  String(decoding: head[8..<12], as: UTF8.self)
+                    == "WEBP" {
+            mime = "image/webp"
+        } else if let image = UIImage(data: raw),
+                  let jpeg = image.jpegData(
+                    compressionQuality: 0.9) {
+            data = jpeg
+            mime = "image/jpeg"
+        } else {
+            detailCoverMsg = "只支持 JPG / PNG / WebP / GIF 图片"
+            return
+        }
+        guard data.count <= 10 * 1024 * 1024 else {
+            detailCoverMsg = "图片需在 10MB 以内"; return
+        }
+        detailCoverBusy = true
+        let b64 = data.base64EncodedString()
+        let shown = UIImage(data: data)
+        Task {
+            let js = """
+            const bin = atob(b64);
+            const buf = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++)
+              buf[i] = bin.charCodeAt(i);
+            const r = await fetch(
+              '/api/cover/manual?rel='
+                + encodeURIComponent(rel),
+              {method: 'POST', headers: {'Content-Type': mime},
+               body: new Blob([buf], {type: mime})});
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.ok)
+              return 'error ' + ((j && j.error) || r.status);
+            if (typeof COVERS !== 'undefined')
+              COVERS = j.covers || COVERS;
+            const y = window.scrollY; route();
+            window.scrollTo(0, y);
+            return 'ok';
+            """
+            do {
+                let out = try await bridge.eval(js, arguments: [
+                    "rel": rel, "b64": b64, "mime": mime])
+                detailCoverBusy = false
+                if out == "ok" {
+                    detailCoverImage = shown
+                    detailHasCover = true
+                    detailCoverDeleteArmed = false
+                    detailCoverMsg = "封面已保存"
+                } else {
+                    detailCoverMsg = String(
+                        out.dropFirst("error ".count))
+                }
+            } catch {
+                detailCoverBusy = false
+                detailCoverMsg = error.localizedDescription
+            }
+        }
+    }
+
+    /// 删除封面 (modal: first tap arms 确认删除封面？,
+    /// second posts /api/cover/delete).
+    private func deleteDetailCover() {
+        guard detailCoverDeleteArmed else {
+            detailCoverDeleteArmed = true; return
+        }
+        guard let rel = item.rel, let bridge else {
+            detailCoverMsg = "网页未登录，无法保存"; return
+        }
+        detailCoverBusy = true
+        Task {
+            let js = """
+            const r = await fetch(
+              '/api/cover/delete?rel='
+                + encodeURIComponent(rel),
+              {method: 'POST',
+               headers: {'Content-Type': 'application/json'},
+               body: '{}'});
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.ok)
+              return 'error ' + ((j && j.error) || r.status);
+            if (typeof COVERS !== 'undefined')
+              COVERS = j.covers || COVERS;
+            const y = window.scrollY; route();
+            window.scrollTo(0, y);
+            return 'ok';
+            """
+            do {
+                let out = try await bridge.eval(
+                    js, arguments: ["rel": rel])
+                detailCoverBusy = false
+                detailCoverDeleteArmed = false
+                if out == "ok" {
+                    detailCoverImage = nil
+                    detailHasCover = false
+                    detailCoverMsg = "封面已删除"
+                } else {
+                    detailCoverMsg = String(
+                        out.dropFirst("error ".count))
+                }
+            } catch {
+                detailCoverBusy = false
+                detailCoverDeleteArmed = false
+                detailCoverMsg = error.localizedDescription
+            }
+        }
+    }
+
+    /// 🎞 从视频选取: duration from
+    /// /api/cover/frame/info, initial frame at 10%
+    /// (modal default), previews via GET
+    /// /api/cover/frame?t= debounced 300ms.
+    private func openDetailFramePicker() {
+        guard let rel = item.rel, let bridge else {
+            detailCoverMsg = "网页未登录，无法保存"; return
+        }
+        detailCoverBusy = true
+        Task {
+            let js = """
+            const r = await fetch(
+              '/api/cover/frame/info?rel='
+                + encodeURIComponent(rel));
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.ok)
+              return 'error ' + ((j && j.error) || r.status);
+            return 'ok ' + (j.duration || 0);
+            """
+            do {
+                let out = try await bridge.eval(
+                    js, arguments: ["rel": rel])
+                detailCoverBusy = false
+                guard out.hasPrefix("ok "),
+                      let dur = Double(out.dropFirst(3))
+                else {
+                    detailCoverMsg = String(
+                        out.dropFirst("error ".count))
+                    return
+                }
+                detailFrameDuration = dur
+                detailFrameTime = dur > 10
+                    ? (dur * 0.1).rounded(.down) : 0
+                detailFrameImage = nil
+                detailFrameMsg = ""
+                detailFramePicking = true
+                scheduleDetailFramePreview()
+            } catch {
+                detailCoverBusy = false
+                detailCoverMsg = error.localizedDescription
+            }
+        }
+    }
+    private func scheduleDetailFramePreview() {
+        guard detailFramePicking, let rel = item.rel,
+              let bridge else { return }
+        detailFrameSeq += 1
+        let seq = detailFrameSeq
+        let time = detailFrameTime
+        detailFrameMsg = "抽帧中…"
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard seq == detailFrameSeq,
+                  detailFramePicking else { return }
+            let js = """
+            const r = await fetch(
+              '/api/cover/frame?rel='
+                + encodeURIComponent(rel) + '&t=' + t);
+            if (!r.ok) {
+              const j = await r.json().catch(() => ({}));
+              return 'error ' + ((j && j.error) || r.status);
+            }
+            const buf = new Uint8Array(
+              await r.arrayBuffer());
+            let bin = '';
+            for (let i = 0; i < buf.length; i += 8192) {
+              bin += String.fromCharCode.apply(
+                null, buf.subarray(i, i + 8192));
+            }
+            return 'ok ' + btoa(bin);
+            """
+            do {
+                let out = try await bridge.eval(js, arguments: [
+                    "rel": rel, "t": time])
+                guard seq == detailFrameSeq,
+                      detailFramePicking else { return }
+                if out.hasPrefix("ok "),
+                   let data = Data(base64Encoded:
+                        String(out.dropFirst(3))),
+                   let image = UIImage(data: data) {
+                    detailFrameImage = image
+                    detailFrameMsg = ""
+                } else {
+                    detailFrameMsg = out.hasPrefix("error ")
+                        ? String(out.dropFirst(6))
+                        : "抽帧失败"
+                }
+            } catch {
+                guard seq == detailFrameSeq else { return }
+                detailFrameMsg = error.localizedDescription
+            }
+        }
+    }
+    private func useDetailFrameCover() {
+        guard let rel = item.rel, let bridge else {
+            detailFrameMsg = "网页未登录，无法保存"; return
+        }
+        detailCoverBusy = true
+        detailFrameMsg = "抽帧中…"
+        let time = detailFrameTime
+        let shown = detailFrameImage
+        Task {
+            let js = """
+            const r = await fetch(
+              '/api/cover/frame?rel='
+                + encodeURIComponent(rel) + '&t=' + t,
+              {method: 'POST',
+               headers: {'Content-Type': 'application/json'},
+               body: '{}'});
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.ok)
+              return 'error ' + ((j && j.error) || r.status);
+            if (typeof COVERS !== 'undefined')
+              COVERS = j.covers || COVERS;
+            const y = window.scrollY; route();
+            window.scrollTo(0, y);
+            return 'ok';
+            """
+            do {
+                let out = try await bridge.eval(js, arguments: [
+                    "rel": rel, "t": time])
+                detailCoverBusy = false
+                if out == "ok" {
+                    detailCoverImage = shown
+                    detailHasCover = true
+                    detailCoverDeleteArmed = false
+                    detailFramePicking = false
+                    detailCoverMsg = "封面已保存"
+                } else {
+                    detailFrameMsg = String(
+                        out.dropFirst("error ".count))
+                }
+            } catch {
+                detailCoverBusy = false
+                detailFrameMsg = error.localizedDescription
+            }
+        }
+    }
+
     /// 详情封面：先读 PersistentImageCache 本地缓存（与列表
     /// 封面同一来源），未缓存则按需拉取一次；无 rel（相册/
     /// 文件/SMB）无服务端封面，直接不显示。
@@ -8346,7 +9487,6 @@ struct LivePlayerView: View {
         if detailTagRel != item.rel {
             detailTagRel = item.rel
             detailTagList = item.tags
-            detailTagAdding = false
             detailTagInput = ""
             // Saved-edit overrides belong to the previous
             // video; never carry them onto the next one.
@@ -8354,39 +9494,54 @@ struct LivePlayerView: View {
             detailSavedActors = nil
             detailSavedRegion = nil
             detailEditing = false
+            detailFramePicking = false
+            detailCoverMsg = ""
+            detailEditMsg = ""
+            detailCoverDeleteArmed = false
+            detailHasCover = false
             detailError = ""
             detailTagsLoaded = item.rel == nil
             if let rel = item.rel, let bridge {
                 // Read the page's current list (source of
                 // truth) before any add/remove can save.
                 let js = """
-                return JSON.stringify(
+                return JSON.stringify({tags:
                   (typeof videoTagsOf === 'function')
-                    ? videoTagsOf(rel) : []);
+                    ? videoTagsOf(rel) : [],
+                  pool: (typeof allVideoTags === 'function')
+                    ? allVideoTags() : []});
                 """
                 if let text = try? await bridge.eval(
                         js, arguments: ["rel": rel]),
                    let data = text.data(using: .utf8),
-                   let list = try? JSONSerialization
-                        .jsonObject(with: data) as? [String],
+                   let obj = try? JSONSerialization
+                        .jsonObject(with: data)
+                        as? [String: Any],
+                   let list = obj["tags"] as? [String],
                    detailTagRel == rel {
                     detailTagList = list
+                    detailTagPool = obj["pool"] as? [String]
+                        ?? detailTagPool
                     detailTagsLoaded = true
                 }
             }
         }
         detailCoverImage = nil
         guard let rel = item.rel else { return }
+        // hasCover truth comes from the edit payload
+        // (page COVERS); a loaded image also proves it.
         if let url = PersistentImageCache.shared
             .cachedCoverURL(rel: rel),
            let image = UIImage(contentsOfFile: url.path) {
             detailCoverImage = image
+            detailHasCover = true
             return
         }
         if let url = await PersistentImageCache.shared
             .ensureCoverCached(rel: rel),
            let image = UIImage(contentsOfFile: url.path) {
             detailCoverImage = image
+            detailHasCover = true
         }
     }
 
@@ -9844,15 +10999,48 @@ struct LivePlayerView: View {
         .onGeometryChange(for: CGRect.self) {
             $0.frame(in: .global)
         } action: { topSlotFrame = $0 }
-        .onLongPressGesture(minimumDuration: 0.45) {
-            tapHaptic()
-            suppressTopSlotTapUntil =
-                Date().addingTimeInterval(1)
-            withAnimation(chromeAnimation) {
-                showSubtitleMenu = false
-                optionPanel = .topSlot
-            }
-        }
+        // Build 61 fix (Scott 2026-12-24 15:19「长按更换
+        // 不生效」): .onLongPressGesture on the Group
+        // wrapping a Button never fires -- the Button's
+        // own press gesture wins arbitration and swallows
+        // the parent long-press, so the 替换为 panel never
+        // opened (tap worked, hold did nothing).
+        // simultaneousGesture lets the long-press recognize
+        // alongside the Button press; the Button action
+        // still fires on release, so it stays suppressed
+        // (below). The sequenced DragGesture only starts
+        // after the long-press succeeds and ends at finger
+        // lift, which is when the suppression window is
+        // shortened -- holding for seconds no longer
+        // outlives a fixed 1s window and lets the release
+        // tap toggle 画面适配 / fire 投屏/小窗 over the
+        // freshly opened panel. While held, suppression
+        // runs 10s (self-heals if the touch is cancelled
+        // and the sequence never ends); the panel's own
+        // onClose honours the same window so the release
+        // landing on its dimmer cannot tap-close it in
+        // the same touch. Short tap: long-press fails,
+        // sequence never starts, Button action unchanged.
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45,
+                             maximumDistance: 20)
+                .onEnded { _ in
+                    tapHaptic()
+                    suppressTopSlotTapUntil =
+                        Date().addingTimeInterval(10)
+                    withAnimation(chromeAnimation) {
+                        showSubtitleMenu = false
+                        optionPanel = .topSlot
+                    }
+                    AppLog.write("player",
+                        "top slot long-press -> replace panel")
+                }
+                .sequenced(before:
+                    DragGesture(minimumDistance: 0))
+                .onEnded { _ in
+                    suppressTopSlotTapUntil =
+                        Date().addingTimeInterval(0.6)
+                })
         .accessibilityActions {
             Button("替换顶栏按钮") {
                 withAnimation(chromeAnimation) {
@@ -10596,55 +11784,85 @@ struct LivePlayerView: View {
             _ = try? await bridge.eval(js, arguments: ["rel": rel, "val": value])
         }
     }
-    /// 影片详情编辑保存: existing POST /api/video/edit
-    /// {rel, studio:{name,region}, actors:[...]} via the
-    /// web bridge (admin session). Title/code/date have no
-    /// editable server field/API, so they stay read-only
-    /// here rather than fake-saving (video tags save
-    /// separately via userdata videoTags). Filename
-    /// untouched; server syncs MP4 artist/album tags in
-    /// background.
+    /// 保存修改 (build 61, 同弹窗 veSave): a typed but
+    /// unadded actor is added first; studio name is the
+    /// manual input when present, else the picked
+    /// existing studio, else empty (未分类); POST
+    /// /api/video/edit {rel, studio:{name,region},
+    /// actors} via the bridge (admin session), page
+    /// overrides updated + applyVideoOverrides + reroute
+    /// like the modal, result message by mp4_queued, form
+    /// closes back to the detail display after 600ms.
+    /// Cover/tags already saved immediately on their own
+    /// channels; title/code/date/rating are not modal
+    /// fields and are never fake-saved here.
     private func saveVideoDetail() {
         guard let rel = item.rel, let bridge else {
-            detailError = "网页未登录，无法保存"; return
+            detailEditMsg = "网页未登录，无法保存"; return
         }
-        detailSaving = true; detailError = ""
-        let actors = detailActors
-            .split(whereSeparator: { ",，、".contains($0) })
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let studio = detailStudio
+        addDetailEditActor(detailActorInput)
+        detailSaving = true
+        detailEditMsg = "保存中…"
+        let actors = detailEditActors
+        let manual = detailStudio
             .trimmingCharacters(in: .whitespaces)
+        let studio = manual.isEmpty
+            ? detailSelectedStudioName : manual
         let region = detailRegion
         Task {
             let js = """
-            const r = await fetch('/api/video/edit', {method:'POST',
-              cache: 'no-store',
-              headers:{'Content-Type':'application/json'},
-              body: JSON.stringify({rel: rel,
-                studio: {name: studio, region: region},
-                actors: actors})});
+            const r = await fetch('/api/video/edit',
+              {method: 'POST', cache: 'no-store',
+               headers: {'Content-Type': 'application/json'},
+               body: JSON.stringify({rel: rel,
+                 studio: {name: studio, region: region},
+                 actors: actors})});
             const d = await r.json().catch(() => null);
-            return (r.ok && d && d.ok) ? 'ok'
-                : 'error ' + r.status + ' ' + ((d && d.error) || '');
+            if (!r.ok || !d || !d.ok) {
+              return JSON.stringify({ok: false,
+                error: String((d && d.error) || r.status)});
+            }
+            videoActorOverrides[rel] = d.actors;
+            videoStudioOverrides[rel] = d.studio;
+            applyVideoOverrides();
+            const y = window.scrollY; route();
+            window.scrollTo(0, y);
+            return JSON.stringify({ok: true,
+              mp4_queued: !!d.mp4_queued,
+              actors: d.actors, studio: d.studio});
             """
             do {
                 let out = try await bridge.eval(js, arguments: [
                     "rel": rel, "studio": studio,
                     "region": region, "actors": actors])
-                detailSaving = false
-                if out == "ok" {
-                    detailSavedStudio = studio
-                    detailSavedActors = actors
-                    detailSavedRegion = region
+                let result = out.data(using: .utf8).flatMap {
+                    try? JSONDecoder().decode(
+                        DetailEditSaveResult.self, from: $0)
+                }
+                if let result, result.ok {
+                    detailSavedStudio =
+                        result.studio?.name ?? studio
+                    detailSavedActors = result.actors ?? actors
+                    detailSavedRegion =
+                        result.studio?.region ?? region
+                    detailEditMsg = result.mp4Queued == true
+                        ? "已保存，MP4 元数据后台同步"
+                        : "已保存（此格式不写元数据）"
+                    announce(detailEditMsg)
+                    try? await Task.sleep(
+                        nanoseconds: 600_000_000)
+                    detailSaving = false
                     detailEditing = false
-                    announce("影片详情已保存")
+                    detailFramePicking = false
+                    detailEditMsg = ""
                 } else {
-                    detailError = "保存失败（\(out)），输入已保留"
+                    detailSaving = false
+                    detailEditMsg = result?.error
+                        ?? "保存失败，输入已保留"
                 }
             } catch {
                 detailSaving = false
-                detailError = "保存失败：\(error.localizedDescription)，输入已保留"
+                detailEditMsg = error.localizedDescription
             }
         }
     }
