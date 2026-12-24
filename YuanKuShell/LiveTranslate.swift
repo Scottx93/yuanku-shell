@@ -5389,6 +5389,29 @@ struct LivePlayerView: View {
     /// not SMB. Manual pick always wins over this.
     @State private var probeLockedLang: String? = nil
     @State private var showSubtitleMenu = false
+    /// dd subtitle panel page: 0 main / 1 AI 字幕 / 2 字幕设定.
+    @State private var subtitlePanelPage = 0
+    // 字幕设定 style (dd panel, Scott 2026-12-24), all
+    // persisted, presentation-layer only.
+    @AppStorage("subtitleSizeMode") private var subtitleSizeMode = 1
+    @AppStorage("subtitleCustomSize") private var subtitleCustomSize = 20.0
+    @AppStorage("subtitleBackground") private var subtitleBackground = true
+    @AppStorage("subtitleBold") private var subtitleBold = true
+    @AppStorage("subtitleOpacity") private var subtitleOpacity = 1.0
+    @AppStorage("subtitlePreset") private var subtitlePreset = 2
+    @AppStorage("subtitleOutlineSize") private var subtitleOutlineSize = 2.0
+    @AppStorage("subtitleOutlineColor") private var subtitleOutlineColor = "black"
+    @AppStorage("subtitleShadowSize") private var subtitleShadowSize = 2.0
+    @AppStorage("subtitleShadowColor") private var subtitleShadowColor = "black"
+    @AppStorage("subtitleShadowOffset") private var subtitleShadowOffset = 1.0
+    @AppStorage("subtitleTextColor") private var subtitleTextColor = "white"
+    @AppStorage("subtitleCustomColorHex") private var subtitleCustomColorHex = "FFFFFF"
+    @AppStorage("subtitleFontDesign") private var subtitleFontDesign = "default"
+    @AppStorage("subtitleVerticalOffset") private var subtitleVerticalOffset = 0.0
+    @AppStorage("subtitleDelay") private var subtitleDelay = 0.0
+    @State private var delayedLiveTranslated = ""
+    @State private var delayedLiveOriginal = ""
+    @State private var subtitleDelaySeq = 0
     @State private var showMoreMenu = false
     @State private var showTargetOptions = false
     @State private var translateGeneration = 0
@@ -5756,26 +5779,29 @@ struct LivePlayerView: View {
                         // is active, even with source display off.
                         let primary = cue.translated.isEmpty ? cue.original : cue.translated
                         if !primary.isEmpty {
-                            Text(primary).font(.title3.weight(.semibold)).foregroundColor(.white)
-                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                            styledSubtitleText(primary, primary: true)
                                 .multilineTextAlignment(.center).lineLimit(2)
                         }
                         if showOriginalSubtitle && !cue.original.isEmpty && cue.original != primary {
-                            Text(cue.original).font(.footnote).foregroundColor(.white.opacity(0.9))
-                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                            styledSubtitleText(cue.original, primary: false)
                                 .multilineTextAlignment(.center).lineLimit(1)
                         }
-                    }.padding(12).background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16).padding(.bottom, subtitleBottom)
+                    }.padding(12)
+                        .background(subtitleBackground
+                                    ? .black.opacity(PlayerChrome.overlayOpacity)
+                                    : .clear,
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, subtitleBottom)
+                        .offset(y: subtitleVerticalOffset)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
-            } else if controller.enabled && !controller.translated.isEmpty {
+            } else if controller.enabled && !delayedLiveTranslated.isEmpty {
                 VStack {
                     Spacer()
                     VStack(spacing: 4) {
-                        if !controller.translated.isEmpty {
-                            Text(controller.translated).font(.title3.weight(.semibold)).foregroundColor(.white)
-                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                        if !delayedLiveTranslated.isEmpty {
+                            styledSubtitleText(delayedLiveTranslated, primary: true)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2).truncationMode(.head)
                         }
@@ -5784,14 +5810,19 @@ struct LivePlayerView: View {
                         // displayed while translation is in flight
                         // (150ms throttle + provisional landing keep
                         // that gap minimal).
-                        if showOriginalSubtitle && !controller.translated.isEmpty && !controller.original.isEmpty && controller.original != controller.translated {
-                            Text(controller.original).font(.footnote).foregroundColor(.white.opacity(0.9))
-                                .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
+                        if showOriginalSubtitle && !delayedLiveTranslated.isEmpty && !delayedLiveOriginal.isEmpty && delayedLiveOriginal != delayedLiveTranslated {
+                            styledSubtitleText(delayedLiveOriginal, primary: false)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(1).truncationMode(.head)
                         }
-                    }.padding(12).background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 16).padding(.bottom, subtitleBottom)
+                    }.padding(12)
+                        .background(subtitleBackground
+                                    ? .black.opacity(PlayerChrome.overlayOpacity)
+                                    : .clear,
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, subtitleBottom)
+                        .offset(y: subtitleVerticalOffset)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
             }
@@ -6136,7 +6167,7 @@ struct LivePlayerView: View {
                             }
                             Spacer()
                             if playerShowSubtitleButton {
-                            Button { tapHaptic(); showSubtitleMenu = true } label: {
+                            Button { tapHaptic(); subtitlePanelPage = 0; withAnimation(chromeAnimation) { showSubtitleMenu = true } } label: {
                                 // dd layout: pure text, no
                                 // glass circle (Scott screenshot).
                                 Text("字幕")
@@ -6186,6 +6217,9 @@ struct LivePlayerView: View {
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
                 }
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
+            }
+            if showSubtitleMenu {
+                subtitlePanelOverlay
             }
             if showMoreMenu {
                 moreMenuOverlay(topInset: topInset)
@@ -6353,6 +6387,29 @@ struct LivePlayerView: View {
                 finishSubtitleWait(hint: nil)
             }
         }
+        .onChange(of: controller.translated) { _ in
+            // 延迟显示 (presentation only): hold the live
+            // line for subtitleDelay seconds before showing.
+            // Recognition/sync pipeline untouched.
+            subtitleDelaySeq += 1
+            let seq = subtitleDelaySeq
+            let translated = controller.translated
+            let original = controller.original
+            if subtitleDelay <= 0 {
+                delayedLiveTranslated = translated
+                delayedLiveOriginal = original
+            } else {
+                Task {
+                    try? await Task.sleep(nanoseconds:
+                        UInt64(subtitleDelay * 1_000_000_000))
+                    await MainActor.run {
+                        guard subtitleDelaySeq == seq else { return }
+                        delayedLiveTranslated = translated
+                        delayedLiveOriginal = original
+                    }
+                }
+            }
+        }
         .onChange(of: speed) { _ in
             // Rate change resync: drop in-flight subtitle/translation.
             translateSeq += 1; translateDebounce?.cancel()
@@ -6369,11 +6426,6 @@ struct LivePlayerView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
-        }
-        .sheet(isPresented: $showSubtitleMenu) {
-            subtitleMenu
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
         }
         // Build 51 first-generation model choice (player host).
         .sheet(isPresented: Binding(
@@ -6937,8 +6989,361 @@ struct LivePlayerView: View {
     }
     #endif
 
+    // MARK: dd subtitle panel (Scott 2026-12-24)
+    /// Bottom frosted panel, three pages switched in
+    /// place: main rows / AI 字幕 / 字幕设定. Mapping:
+    /// 字幕 row = on/off status, 副字幕 = 原文对照,
+    /// AI 字幕 = existing menu (toggle, target, pregen,
+    /// recognition languages), 字幕设定 = style panel.
+    /// No 搜寻字幕 row: 源库 has no online subtitle search.
+    @ViewBuilder
+    private var subtitlePanelOverlay: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.25).ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(chromeAnimation) {
+                            showSubtitleMenu = false
+                        }
+                    }
+                    .accessibilityLabel("关闭字幕菜单")
+                    .accessibilityAddTraits(.isButton)
+                VStack(spacing: 0) {
+                    if subtitlePanelPage == 0 {
+                        subtitleMainPage
+                    } else {
+                        HStack {
+                            Text(subtitlePanelPage == 1
+                                 ? "AI 字幕" : "字幕设定")
+                                .font(.headline)
+                            Spacer()
+                            Button {
+                                withAnimation(chromeAnimation) {
+                                    subtitlePanelPage = 0
+                                }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("返回字幕菜单")
+                        }
+                        .padding(.horizontal, 20).padding(.top, 14)
+                        if subtitlePanelPage == 1 {
+                            subtitleMenu
+                                .frame(maxHeight: geo.size.height * 0.62)
+                        } else {
+                            subtitleSettingsPage
+                                .frame(maxHeight: geo.size.height * 0.68)
+                        }
+                    }
+                }
+                .frame(width: min(360, geo.size.width * 0.86))
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: 28))
+                .overlay(RoundedRectangle(cornerRadius: 28)
+                    .stroke(.white.opacity(0.18)))
+                .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+                .padding(.bottom, 76)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+    private func subtitlePanelRow(icon: String, title: String,
+                                  subtitle: String,
+                                  chevron: Bool = true,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.body.weight(.semibold)).frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body)
+                    Text(subtitle).font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .foregroundColor(.primary)
+            .padding(.horizontal, 20).frame(minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+    private var subtitleMainPage: some View {
+        VStack(spacing: 0) {
+            subtitlePanelRow(
+                icon: "captions.bubble", title: "字幕",
+                subtitle: subtitlesOnUI
+                    ? (pregenCues.isEmpty ? "已开启 · 实时翻译"
+                       : "已开启 · 高精字幕")
+                    : "关闭字幕") {
+                withAnimation(chromeAnimation) { subtitlePanelPage = 1 }
+            }
+            subtitlePanelRow(
+                icon: "text.bubble", title: "副字幕",
+                subtitle: showOriginalSubtitle ? "原文对照 · 开" : "无",
+                chevron: false) {
+                tapHaptic(); showOriginalSubtitle.toggle()
+            }
+            Divider().padding(.horizontal, 20)
+            subtitlePanelRow(
+                icon: "sparkles", title: "AI 字幕",
+                subtitle: subtitlesOnUI ? "已开启" : "未开启") {
+                withAnimation(chromeAnimation) { subtitlePanelPage = 1 }
+            }
+            Divider().padding(.horizontal, 20)
+            subtitlePanelRow(
+                icon: "textformat.size", title: "字幕设定",
+                subtitle: ["小", "中等", "大", "超大", "自定义"]
+                    [min(max(subtitleSizeMode, 0), 4)]) {
+                withAnimation(chromeAnimation) { subtitlePanelPage = 2 }
+            }
+        }
+        .padding(.vertical, 10)
+    }
+    // MARK: 字幕设定 style page
+    private func styleColor(_ name: String) -> Color {
+        switch name {
+        case "yellow": return .yellow
+        case "gray": return Color(white: 0.8)
+        case "blue": return Color(red: 0.6, green: 0.8, blue: 1)
+        case "green": return Color(red: 0.6, green: 1, blue: 0.7)
+        case "pink": return Color(red: 1, green: 0.7, blue: 0.85)
+        case "black": return .black
+        case "custom":
+            var v: UInt64 = 0
+            Scanner(string: subtitleCustomColorHex).scanHexInt64(&v)
+            return Color(red: Double((v >> 16) & 0xFF) / 255,
+                         green: Double((v >> 8) & 0xFF) / 255,
+                         blue: Double(v & 0xFF) / 255)
+        default: return .white
+        }
+    }
+    private var subtitleFontSize: CGFloat {
+        [16, 20, 24, 30][min(max(subtitleSizeMode, 0), 3)]
+            + (subtitleSizeMode == 4
+               ? CGFloat(subtitleCustomSize) - 20 : 0)
+    }
+    @ViewBuilder
+    private func styledSubtitleText(_ text: String,
+                                    primary: Bool) -> some View {
+        let size = primary ? subtitleFontSize
+            : max(12, subtitleFontSize * 0.65)
+        let design: Font.Design = subtitleFontDesign == "rounded"
+            ? .rounded : subtitleFontDesign == "monospaced"
+            ? .monospaced : subtitleFontDesign == "serif"
+            ? .serif : .default
+        Text(text)
+            .font(.system(size: size,
+                          weight: subtitleBold ? .semibold : .regular,
+                          design: design))
+            .foregroundColor(styleColor(subtitleTextColor)
+                             .opacity(subtitleOpacity))
+            .shadow(color: subtitlePreset == 1
+                    ? styleColor(subtitleOutlineColor)
+                    : subtitlePreset == 2
+                    ? styleColor(subtitleShadowColor).opacity(0.7)
+                    : .clear,
+                    radius: subtitlePreset == 1
+                    ? CGFloat(subtitleOutlineSize) / 2
+                    : CGFloat(subtitleShadowSize) / 2,
+                    y: subtitlePreset == 2
+                    ? CGFloat(subtitleShadowOffset) : 0)
+    }
+    private func stepperRow(_ title: String, value: String,
+                            minus: @escaping () -> Void,
+                            plus: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title).font(.body)
+            Spacer()
+            HStack(spacing: 0) {
+                Button { tapHaptic(); minus() } label: {
+                    Image(systemName: "minus")
+                        .frame(width: 40, height: 34)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("\(title)减少")
+                Text(value).font(.body.monospacedDigit())
+                    .frame(minWidth: 52)
+                Button { tapHaptic(); plus() } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 40, height: 34)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("\(title)增加")
+            }
+            .background(Color.primary.opacity(0.08), in: Capsule())
+        }
+        .padding(.horizontal, 20).frame(minHeight: 48)
+    }
+    private func colorDots(selection: Binding<String>,
+                           colors: [(String, Color)]) -> some View {
+        HStack(spacing: 12) {
+            ForEach(colors, id: \.0) { name, color in
+                Button { tapHaptic(); selection.wrappedValue = name } label: {
+                    Circle().fill(color)
+                        .frame(width: 26, height: 26)
+                        .overlay(Circle().stroke(
+                            selection.wrappedValue == name
+                            ? Color.accentColor : Color.secondary.opacity(0.4),
+                            lineWidth: selection.wrappedValue == name ? 3 : 1))
+                }
+                .accessibilityLabel(name)
+            }
+        }
+    }
+    private var subtitleSettingsPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Picker("大小", selection: $subtitleSizeMode) {
+                    Text("小").tag(0); Text("中等").tag(1)
+                    Text("大").tag(2); Text("超大").tag(3)
+                    Text("自定义").tag(4)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 20).padding(.vertical, 10)
+                if subtitleSizeMode == 4 {
+                    stepperRow("字号",
+                               value: "\(Int(subtitleCustomSize))",
+                               minus: { subtitleCustomSize = max(12, subtitleCustomSize - 1) },
+                               plus: { subtitleCustomSize = min(40, subtitleCustomSize + 1) })
+                }
+                Toggle("字幕背景", isOn: $subtitleBackground)
+                    .padding(.horizontal, 20).frame(minHeight: 48)
+                HStack {
+                    Text("微调").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("重置") {
+                        subtitleDelay = 0; subtitleVerticalOffset = 0
+                    }.font(.subheadline)
+                }
+                .padding(.horizontal, 20).padding(.top, 8)
+                stepperRow("延迟显示",
+                           value: String(format: "%.1fs", subtitleDelay),
+                           minus: { subtitleDelay = max(-5, subtitleDelay - 0.1) },
+                           plus: { subtitleDelay = min(5, subtitleDelay + 0.1) })
+                stepperRow("垂直偏移",
+                           value: "\(Int(subtitleVerticalOffset))",
+                           minus: { subtitleVerticalOffset = max(-60, subtitleVerticalOffset - 2) },
+                           plus: { subtitleVerticalOffset = min(60, subtitleVerticalOffset + 2) })
+                Divider().padding(.horizontal, 20).padding(.vertical, 6)
+                Menu {
+                    Picker("字体", selection: $subtitleFontDesign) {
+                        Text("系统预设").tag("default")
+                        Text("圆体").tag("rounded")
+                        Text("等宽").tag("monospaced")
+                        Text("衬线").tag("serif")
+                    }
+                } label: {
+                    HStack {
+                        Text("字体").foregroundColor(.primary)
+                        Spacer()
+                        Text(["default": "系统预设", "rounded": "圆体",
+                              "monospaced": "等宽", "serif": "衬线"]
+                             [subtitleFontDesign] ?? "系统预设")
+                            .foregroundColor(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 20).frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                Toggle("粗体", isOn: $subtitleBold)
+                    .padding(.horizontal, 20).frame(minHeight: 48)
+                stepperRow("不透明度",
+                           value: String(format: "%.1f", subtitleOpacity),
+                           minus: { subtitleOpacity = max(0.2, subtitleOpacity - 0.1) },
+                           plus: { subtitleOpacity = min(1, subtitleOpacity + 0.1) })
+                Picker("预设", selection: $subtitlePreset) {
+                    Text("预设").tag(0); Text("描边").tag(1)
+                    Text("阴影").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 20).padding(.vertical, 10)
+                if subtitlePreset == 1 {
+                    stepperRow("描边大小",
+                               value: String(format: "%.1f", subtitleOutlineSize),
+                               minus: { subtitleOutlineSize = max(0, subtitleOutlineSize - 0.5) },
+                               plus: { subtitleOutlineSize = min(6, subtitleOutlineSize + 0.5) })
+                    HStack {
+                        Text("描边颜色"); Spacer()
+                        colorDots(selection: $subtitleOutlineColor,
+                                  colors: [("black", .black), ("white", .white),
+                                           ("yellow", .yellow), ("blue", .blue)])
+                    }
+                    .padding(.horizontal, 20).frame(minHeight: 48)
+                }
+                if subtitlePreset == 2 {
+                    stepperRow("阴影大小",
+                               value: String(format: "%.1f", subtitleShadowSize),
+                               minus: { subtitleShadowSize = max(0, subtitleShadowSize - 0.5) },
+                               plus: { subtitleShadowSize = min(8, subtitleShadowSize + 0.5) })
+                    stepperRow("阴影位置",
+                               value: String(format: "%.1f", subtitleShadowOffset),
+                               minus: { subtitleShadowOffset = max(-4, subtitleShadowOffset - 0.5) },
+                               plus: { subtitleShadowOffset = min(6, subtitleShadowOffset + 0.5) })
+                    HStack {
+                        Text("阴影颜色"); Spacer()
+                        colorDots(selection: $subtitleShadowColor,
+                                  colors: [("black", .black), ("white", .white),
+                                           ("gray", .gray), ("blue", .blue)])
+                    }
+                    .padding(.horizontal, 20).frame(minHeight: 48)
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("文字颜色")
+                        Text(subtitleTextColor == "white" ? "纯白"
+                             : subtitleTextColor == "custom" ? "自定义" : "")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    colorDots(selection: $subtitleTextColor,
+                              colors: [("white", .white), ("yellow", .yellow),
+                                       ("gray", Color(white: 0.8)),
+                                       ("blue", Color(red: 0.6, green: 0.8, blue: 1)),
+                                       ("green", Color(red: 0.6, green: 1, blue: 0.7)),
+                                       ("pink", Color(red: 1, green: 0.7, blue: 0.85))])
+                    ColorPicker("", selection: Binding(
+                        get: { styleColor("custom") },
+                        set: { color in
+                            subtitleTextColor = "custom"
+                            let ui = UIColor(color)
+                            var r: CGFloat = 0, g: CGFloat = 0,
+                                b: CGFloat = 0, a: CGFloat = 0
+                            ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+                            subtitleCustomColorHex = String(
+                                format: "%02X%02X%02X",
+                                Int(r * 255), Int(g * 255), Int(b * 255))
+                        }))
+                    .labelsHidden().frame(width: 34)
+                }
+                .padding(.horizontal, 20).frame(minHeight: 56)
+                Button("恢复预设") {
+                    tapHaptic()
+                    subtitleSizeMode = 1; subtitleCustomSize = 20
+                    subtitleBackground = true; subtitleBold = true
+                    subtitleOpacity = 1; subtitlePreset = 2
+                    subtitleOutlineSize = 2; subtitleOutlineColor = "black"
+                    subtitleShadowSize = 2; subtitleShadowColor = "black"
+                    subtitleShadowOffset = 1; subtitleTextColor = "white"
+                    subtitleFontDesign = "default"
+                    subtitleVerticalOffset = 0; subtitleDelay = 0
+                }
+                .frame(maxWidth: .infinity).frame(minHeight: 50)
+                Spacer(minLength: 16)
+            }
+        }
+    }
     private var subtitleMenu: some View {
-        NavigationStack {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top, spacing: 12) {
@@ -7167,22 +7572,6 @@ struct LivePlayerView: View {
                 Spacer(minLength: 24)
             }
         }
-        .navigationTitle("AI字幕")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button { showSubtitleMenu = false } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
-                        .frame(width: PlayerChrome.minTouchTarget,
-                               height: PlayerChrome.minTouchTarget)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("关闭")
-            }
-        }
-        }
         .task { await refreshModelStatuses() }
     }
 
@@ -7300,7 +7689,7 @@ struct LivePlayerView: View {
         let t = scrubbing ? scrubValue
             : (useVLC ? current
                : (playerTime?.isFinite == true ? playerTime! : current))
-        return pregenCues.first { t >= $0.start && t < $0.end + 0.3 }
+        return pregenCues.first { t - subtitleDelay >= $0.start && t - subtitleDelay < $0.end + 0.3 }
     }
     /// Generation/local-track completion: refresh playback time
     /// from the player and force the overlay to re-look-up the
