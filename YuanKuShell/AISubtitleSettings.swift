@@ -741,15 +741,21 @@ struct WhisperModelChoiceView: View {
     var initial: WhisperModel
     var onChoose: (WhisperModel) -> Void
     var onCancel: () -> Void
+    /// Build 57: true when hosted in the player's floating
+    /// panel (panel provides title/close); false keeps the
+    /// root sheet's own NavigationStack + 取消.
+    var embedded: Bool = false
     @State private var picked: WhisperModel
     @ObservedObject private var kitModels = WhisperKitModelManager.shared
 
     init(initial: WhisperModel,
          onChoose: @escaping (WhisperModel) -> Void,
-         onCancel: @escaping () -> Void) {
+         onCancel: @escaping () -> Void,
+         embedded: Bool = false) {
         self.initial = initial
         self.onChoose = onChoose
         self.onCancel = onCancel
+        self.embedded = embedded
         _picked = State(initialValue: initial)
     }
 
@@ -769,7 +775,23 @@ struct WhisperModelChoiceView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        if embedded {
+            choiceContent
+        } else {
+            NavigationStack {
+                choiceContent
+                    .navigationTitle("选择字幕模型")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { onCancel() }
+                        }
+                    }
+            }
+        }
+    }
+
+    private var choiceContent: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("生成字幕需要先把识别模型下载到本机，只下载一次。模型越大精度越高，生成越慢、越耗电。")
@@ -824,16 +846,8 @@ struct WhisperModelChoiceView: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("选择字幕模型")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { onCancel() }
-                }
-            }
             .sensoryFeedback(.selection, trigger: picked)
             .task { kitModels.refresh() }
-        }
     }
 }
 
