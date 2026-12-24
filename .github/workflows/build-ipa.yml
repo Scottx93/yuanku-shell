@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-ipa
+  group: build-ipa-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
