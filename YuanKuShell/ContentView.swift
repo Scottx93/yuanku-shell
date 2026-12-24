@@ -1056,6 +1056,9 @@ struct SettingsTabView: View {
     // 说明/播放器按钮） still fold in place, default shut.
     @State private var showMediaSources = false
     @State private var showDataBackup = false
+    @State private var showBackupImporter = false
+    @State private var pendingImportURL: URL? = nil
+    @State private var confirmImportBackup = false
     @State private var showMuseGuide = false
     // 播放组内「播放器按钮」11 个显隐开关的子折叠，默认收起。
     @State private var showPlayerButtonSettings = false
@@ -1217,11 +1220,13 @@ struct SettingsTabView: View {
             }
 
             Section {
-                settingsNavRow(title: "媒体服务器", systemName: "server.rack",
-                               subtitle: serverURL.isEmpty ? "未添加" : serverURL, route: .mediaServer)
+                // Build 60 (Scott 2026-12-24): 地址不在列表显示,
+                // 点进媒体服务器子页才显示。
+                settingsNavRow(title: "媒体服务器", systemName: "server.rack", route: .mediaServer)
                 settingsNavRow(title: "日志与反馈", systemName: "doc.text", route: .logFeedback)
-                settingsNavRow(title: "关于源库", systemName: "info.circle",
-                               subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")", route: .about)
+                // Build 60 (Scott 2026-12-24): 版本不在列表显示,
+                // 点进关于源库子页才显示。
+                settingsNavRow(title: "关于源库", systemName: "info.circle", route: .about)
             } header: {
                 Text("更多")
             }
@@ -1787,19 +1792,32 @@ VStack(alignment: .leading, spacing: 0) {
         if !backupInfo.isEmpty {
             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
         }
-        HStack {
-            Button("备份到本地") { Task { await backup() } }
-                .disabled(backupProgress != nil)
-                .higTextTapTarget()
-            Spacer()
-            Button("下载备份") { Task { await downloadBackup() } }
-                .disabled(backupName.isEmpty || backupProgress != nil)
-                .higTextTapTarget()
-            if let backupDownloadURL {
-                ShareLink(item: backupDownloadURL) { Text("分享备份") }
-                    .higTextTapTarget()
-                    .accessibilityLabel("分享备份文件")
-            }
+        // Build 60: two buttons in one List row misrouted taps
+        // (tapping 下载备份 started a new backup). Separate rows,
+        // borderless style, own tap areas. Semantics: 下载备份 only
+        // downloads the existing latest file; 备份到本地 generates
+        // a new backup then downloads it.
+        Button("备份到本地（生成新备份并下载）") { Task { await backup() } }
+            .disabled(backupProgress != nil)
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        Button("下载备份（已有最近备份）") { Task { await downloadBackup() } }
+            .disabled(backupName.isEmpty || backupProgress != nil)
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        Button("导入备份（选本地 zip 恢复到服务端）") { showBackupImporter = true }
+            .disabled(backupProgress != nil)
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        if let backupDownloadURL {
+            ShareLink(item: backupDownloadURL) { Text("分享备份") }
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .accessibilityLabel("分享备份文件")
         }
         if let backupProgress {
             VStack(alignment: .leading, spacing: 4) {
@@ -1811,6 +1829,21 @@ VStack(alignment: .leading, spacing: 0) {
         }
         Text("含图片、评价、标签、封面。")
             .font(.footnote).foregroundColor(.secondary)
+    }
+    .fileImporter(isPresented: $showBackupImporter,
+                  allowedContentTypes: [.zip]) { result in
+        if case .success(let url) = result {
+            pendingImportURL = url
+            confirmImportBackup = true
+        }
+    }
+    .confirmationDialog("导入备份会覆盖服务端现有评分、标签、评价、封面和照片，导入前服务端会自动留一份当前数据。确认导入？",
+                        isPresented: $confirmImportBackup, titleVisibility: .visible) {
+        Button("确认导入", role: .destructive) {
+            if let url = pendingImportURL { Task { await importBackup(url) } }
+            pendingImportURL = nil
+        }
+        Button("取消", role: .cancel) { pendingImportURL = nil }
     }
     .padding(.leading, 42)
     .padding(.vertical, 6)
@@ -2662,7 +2695,9 @@ HStack(spacing: 6) {
             status = "备份完成：" + formatted.replacingOccurrences(of: "最近备份：", with: "")
             AppLog.write("backup", "done \(backupName)")
             ticker.cancel()
-            await finishBackupProgress(ok: true)
+            // Build 60: 备份到本地 = generate + download.
+            backupProgress = nil
+            await downloadBackup()
         }
         // Pre-check + record previous backup name (8s, fail fast).
         var previousName = backupName
@@ -2763,6 +2798,43 @@ HStack(spacing: 6) {
         } catch {
             ticker.cancel(); backupProgress = nil
             status = "下载备份失败：" + error.localizedDescription
+        }
+    }
+
+    /// Build 60: import a local backup zip, restore server-side.
+    /// Server validates + snapshots current data first; only data
+    /// files are restored, never server.py / index.html.
+    private func importBackup(_ fileURL: URL) async {
+        guard backupProgress == nil else { return }
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+            status = "导入备份失败：读不到所选文件"; return
+        }
+        guard var req = await backupRequest("api/backup/import", method: "POST", timeout: 180) else {
+            status = "导入备份失败：服务器地址无效"; return
+        }
+        req.setValue("application/zip", forHTTPHeaderField: "Content-Type")
+        let ticker = startBackupTicker(stage: "导入备份中…")
+        defer { ticker.cancel() }
+        do {
+            let (respData, resp) = try await URLSession.shared.upload(for: req, from: data)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let dict = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
+            guard code == 200, (dict?["ok"] as? Bool) == true else {
+                ticker.cancel(); backupProgress = nil
+                status = "导入备份失败：" + ((dict?["error"] as? String) ?? "服务器返回 \(code)")
+                return
+            }
+            let n = (dict?["restored"] as? NSNumber)?.intValue ?? 0
+            status = "导入备份完成：恢复 \(n) 个文件，刷新资源库查看"
+            AppLog.write("backup", "imported \(fileURL.lastPathComponent) files=\(n)")
+            ticker.cancel()
+            backupStageBase = "导入完成"; backupStage = "导入完成"
+            await finishBackupProgress(ok: true)
+        } catch {
+            ticker.cancel(); backupProgress = nil
+            status = "导入备份失败：" + error.localizedDescription
         }
     }
 
