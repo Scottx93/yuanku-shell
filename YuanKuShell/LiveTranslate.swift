@@ -5177,18 +5177,24 @@ private struct DetailChipFlow: Layout {
     func sizeThatFits(proposal: ProposedViewSize,
                       subviews: Subviews,
                       cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+        // Width is always the panel inner width: an
+        // unspecified/infinite proposal must not lay all
+        // chips on one overflowing row (Scott 2026-12-24
+        // 影片详情出错：内容比面板宽左右溢出).
+        let maxWidth = proposal.width ?? 320
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let natural = sub.sizeThatFits(.unspecified)
+            let size = sub.sizeThatFits(ProposedViewSize(
+                width: min(natural.width, maxWidth),
+                height: natural.height))
             if x > 0, x + size.width > maxWidth {
                 x = 0; y += rowHeight + spacing; rowHeight = 0
             }
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
-        return CGSize(width: maxWidth == .infinity ? x : maxWidth,
-                      height: y + rowHeight)
+        return CGSize(width: maxWidth, height: y + rowHeight)
     }
     func placeSubviews(in bounds: CGRect,
                        proposal: ProposedViewSize,
@@ -5197,7 +5203,10 @@ private struct DetailChipFlow: Layout {
         var x = bounds.minX, y = bounds.minY
         var rowHeight: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let natural = sub.sizeThatFits(.unspecified)
+            let size = sub.sizeThatFits(ProposedViewSize(
+                width: min(natural.width, bounds.width),
+                height: natural.height))
             if x > bounds.minX, x + size.width > bounds.maxX {
                 x = bounds.minX; y += rowHeight + spacing
                 rowHeight = 0
@@ -7256,22 +7265,27 @@ struct LivePlayerView: View {
             HStack(spacing: 12) {
                 if let icon {
                     Image(systemName: icon).font(.title3)
+                        .foregroundColor(checked ? .white
+                                         : .primary)
                         .frame(width: 26)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body)
                         .foregroundColor(destructive ? .red
+                                         : checked ? .white
                                          : .primary)
                     if let subtitle {
                         Text(subtitle).font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(checked
+                                ? .white.opacity(0.75)
+                                : .secondary)
                     }
                 }
                 Spacer()
                 if checked {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundColor(.accentColor)
+                        .foregroundColor(.white)
                 }
                 if chevron {
                     Image(systemName: "chevron.right")
@@ -7279,8 +7293,12 @@ struct LivePlayerView: View {
                         .foregroundColor(.secondary)
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 12)
             .frame(minHeight: 52)
+            .background(checked ? Color.panelSelection
+                                : .clear,
+                        in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 8)
             .contentShape(Rectangle())
             .opacity(disabled ? 0.4 : 1)
         }
@@ -7316,7 +7334,7 @@ struct LivePlayerView: View {
                                     Image(systemName: "airplayvideo")
                                         .font(.title2)
                                         .foregroundColor(
-                                            airPlayActive ? .blue
+                                            airPlayActive ? .white
                                                           : .primary)
                                     Text("投屏").font(.subheadline)
                                         .foregroundColor(.primary)
@@ -7545,24 +7563,27 @@ struct LivePlayerView: View {
                             HStack(spacing: 12) {
                                 Text("\(i + 1)")
                                     .font(.body.monospacedDigit())
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(i == index
+                                        ? .white.opacity(0.75)
+                                        : .secondary)
                                     .frame(width: 28)
                                 Text(it.title).font(.body)
                                     .foregroundColor(i == index
-                                        ? .accentColor : .primary)
+                                        ? .white : .primary)
                                     .lineLimit(1)
                                 Spacer()
                                 if i == index {
                                     Image(systemName: "play.fill")
-                                        .foregroundColor(
-                                            .accentColor)
+                                        .foregroundColor(.white)
                                 }
                             }
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, 12)
                             .frame(minHeight: 52)
                             .background(i == index
-                                ? Color.accentColor.opacity(0.14)
-                                : .clear)
+                                ? Color.panelSelection : .clear,
+                                in: RoundedRectangle(
+                                    cornerRadius: 14))
+                            .padding(.horizontal, 8)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -7616,6 +7637,11 @@ struct LivePlayerView: View {
                         Text(item.smbPath
                              ?? item.url.lastPathComponent)
                             .font(.footnote)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false,
+                                       vertical: true)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
                     }
                     Button {
                         tapHaptic()
@@ -7656,13 +7682,20 @@ struct LivePlayerView: View {
                                         .frame(width: 24)
                                         .opacity(reportIssue == issue
                                                  ? 1 : 0)
-                                        .foregroundColor(
-                                            .accentColor)
+                                        .foregroundColor(.white)
                                     Text(issue)
-                                        .foregroundColor(.primary)
+                                        .foregroundColor(
+                                            reportIssue == issue
+                                            ? .white : .primary)
                                     Spacer()
                                 }
+                                .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
+                                .background(reportIssue == issue
+                                    ? Color.panelSelection
+                                    : .clear,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -7691,6 +7724,8 @@ struct LivePlayerView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 20)
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
             }
             .scrollDismissesKeyboard(.interactively)
         }
@@ -7784,6 +7819,8 @@ struct LivePlayerView: View {
             if let code = item.code, !code.isEmpty {
                 Text(code)
                     .font(.footnote.weight(.bold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .foregroundColor(.white)
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(Color.black.opacity(0.55),
@@ -7818,6 +7855,22 @@ struct LivePlayerView: View {
         }
     }
 
+    /// Detail info row: label fixed, value right-aligned
+    /// and truncating, row never wider than the panel.
+    private func detailInfoRow(_ label: String,
+                               _ value: String) -> some View {
+        HStack(spacing: 16) {
+            Text(label).lineLimit(1)
+            Spacer(minLength: 8)
+            Text(value)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.trailing)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private var videoDetailPanel: some View {
         FloatingPanel(title: "影片详情",
                       expandable: true,
@@ -7827,28 +7880,40 @@ struct LivePlayerView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     // 大封面 + 番号/分辨率徽标
                     if detailCoverImage != nil || item.rel != nil {
+                        // Cover fills the panel inner width
+                        // only: a scaledToFill image at a
+                        // fixed height reports its aspect
+                        // width (240pt tall 16:9 = 427pt)
+                        // as ideal width and stretched the
+                        // whole detail content wider than
+                        // the panel, clipping both sides
+                        // (Scott 2026-12-24 影片详情出错).
+                        // Clear container fixes the width;
+                        // the image only paints inside it,
+                        // so swipe-expand width changes
+                        // re-crop smoothly with no jump.
                         ZStack(alignment: .bottomLeading) {
-                            if let cover = detailCoverImage {
-                                Image(uiImage: cover)
-                                    .resizable().scaledToFill()
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 240)
-                                    .clipped()
-                                    .accessibilityHidden(true)
-                            } else {
-                                Rectangle()
-                                    .fill(Color.secondary
-                                        .opacity(0.12))
-                                    .frame(height: 240)
-                                    .overlay {
+                            Color.secondary.opacity(0.12)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 240)
+                                .overlay {
+                                    if let cover = detailCoverImage {
+                                        Image(uiImage: cover)
+                                            .resizable()
+                                            .scaledToFill()
+                                    } else {
                                         Image(systemName: "photo")
                                             .font(.title)
                                             .foregroundColor(
                                                 .secondary)
                                     }
-                                    .accessibilityHidden(true)
-                            }
-                            detailBadgeChips.padding(12)
+                                }
+                                .clipped()
+                                .accessibilityHidden(true)
+                            detailBadgeChips
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                                .padding(12)
                         }
                         .clipShape(RoundedRectangle(
                             cornerRadius: 16))
@@ -7859,32 +7924,37 @@ struct LivePlayerView: View {
                     // 标题
                     Text(item.title)
                         .font(.title3.weight(.semibold))
+                        .lineLimit(nil)
                         .fixedSize(horizontal: false,
                                    vertical: true)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     // 厂牌 / 文件日期 / 时长 / 文件大小
+                    // Custom rows, not LabeledContent: the
+                    // value truncates instead of pushing
+                    // the row wider than the panel.
                     VStack(alignment: .leading, spacing: 8) {
                         if let studio = detailStudioText {
-                            LabeledContent("厂牌", value: studio)
+                            detailInfoRow("厂牌", studio)
                         }
                         if let region = detailRegionText {
-                            LabeledContent("地区", value: region)
+                            detailInfoRow("地区", region)
                         }
                         if let date = detailFileDateText {
-                            LabeledContent("文件日期",
-                                           value: date)
+                            detailInfoRow("文件日期", date)
                         }
                         if duration > 0 {
-                            LabeledContent("时长",
-                                           value: fmt(duration))
+                            detailInfoRow("时长", fmt(duration))
                         }
                         if let size = detailFileSizeText {
-                            LabeledContent("文件大小",
-                                           value: size)
+                            detailInfoRow("文件大小", size)
                         }
                     }
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
                     // 五星评分（同更多选单，点同星清除）
                     HStack(spacing: 4) {
-                        Text("评分")
+                        Text("评分").lineLimit(1)
                         Spacer()
                         ForEach(1...5, id: \.self) { star in
                             Button {
@@ -7919,6 +7989,8 @@ struct LivePlayerView: View {
                                     Text(name)
                                         .font(.subheadline
                                             .weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                         .foregroundColor(.black)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
@@ -7943,6 +8015,8 @@ struct LivePlayerView: View {
                                         Text(tag)
                                             .font(.subheadline
                                                 .weight(.semibold))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
                                         if item.rel != nil {
                                             Button {
                                                 tapHaptic()
@@ -8130,7 +8204,9 @@ struct LivePlayerView: View {
                             // rule as the cover badge:
                             // 4K-and-above gold (HDR/SDR
                             // alike), below plain.
-                            LabeledContent("分辨率") {
+                            HStack(spacing: 16) {
+                                Text("分辨率").lineLimit(1)
+                                Spacer(minLength: 8)
                                 HStack(spacing: 6) {
                                     Text("\(detailPixelSize.0)×\(detailPixelSize.1)")
                                     if let badge = detailResBadge {
@@ -8157,12 +8233,25 @@ struct LivePlayerView: View {
                             Text(item.rel ?? item.smbPath
                                  ?? item.url.lastPathComponent)
                                 .font(.footnote)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
                                 .textSelection(.enabled)
                         }
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 20)
+                // Content width is always the panel inner
+                // width, floating or swipe-expanded to
+                // full screen: it tracks the panel width
+                // interpolation instead of keeping a
+                // wider intrinsic width (no overflow,
+                // no jump at either detent).
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
             }
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) {
@@ -8526,7 +8615,7 @@ struct LivePlayerView: View {
                         .frame(width: 26, height: 26)
                         .overlay(Circle().stroke(
                             selection.wrappedValue == name
-                            ? Color.accentColor : Color.secondary.opacity(0.4),
+                            ? Color.primary : Color.secondary.opacity(0.4),
                             lineWidth: selection.wrappedValue == name ? 3 : 1))
                 }
                 .accessibilityLabel(name)
@@ -8607,13 +8696,21 @@ struct LivePlayerView: View {
                                     .frame(width: 24)
                                     .opacity(subtitleFontDesign
                                              == value ? 1 : 0)
-                                    .foregroundColor(.accentColor)
+                                    .foregroundColor(.white)
                                 Text(label)
-                                    .foregroundColor(.primary)
+                                    .foregroundColor(
+                                        subtitleFontDesign == value
+                                        ? .white : .primary)
                                 Spacer()
                             }
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .background(subtitleFontDesign
+                                        == value
+                                ? Color.panelSelection : .clear,
+                                in: RoundedRectangle(
+                                    cornerRadius: 12))
+                            .padding(.horizontal, 8)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -8748,7 +8845,7 @@ struct LivePlayerView: View {
                              ? "关闭 AI 字幕" : "开启 AI 字幕")
                             .font(.body.weight(.medium))
                     }
-                    .foregroundColor(subtitlesOnUI ? .red : .accentColor)
+                    .foregroundColor(subtitlesOnUI ? .red : .primary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
                 }
@@ -8774,10 +8871,17 @@ struct LivePlayerView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "checkmark").frame(width: 24)
                                     .opacity(targetLanguage == code ? 1 : 0)
-                                Text(name).font(.body).foregroundColor(.primary)
+                                    .foregroundColor(.white)
+                                Text(name).font(.body)
+                                    .foregroundColor(targetLanguage == code
+                                                     ? .white : .primary)
                                 Spacer()
                             }
-                            .padding(.horizontal, 20).padding(.vertical, 12)
+                            .padding(.horizontal, 12).padding(.vertical, 12)
+                            .background(targetLanguage == code
+                                        ? Color.panelSelection : .clear,
+                                        in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal, 8)
                             .frame(minHeight: PlayerChrome.minTouchTarget)
                             .contentShape(Rectangle())
                         }
@@ -8960,22 +9064,35 @@ struct LivePlayerView: View {
                     .frame(width: 24)
                     .opacity(selected ? 1 : 0)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.title3).foregroundColor(.primary)
+                    Text(title).font(.title3)
+                        .foregroundColor(selected ? .white
+                                         : .primary)
                     if let subtitle {
-                        Text(subtitle).font(.footnote).foregroundColor(.secondary)
+                        Text(subtitle).font(.footnote)
+                            .foregroundColor(selected
+                                ? .white.opacity(0.75)
+                                : .secondary)
                     } else if let statusLabel {
-                        Text(statusLabel).font(.footnote).foregroundColor(.secondary)
+                        Text(statusLabel).font(.footnote)
+                            .foregroundColor(selected
+                                ? .white.opacity(0.75)
+                                : .secondary)
                     }
                 }
                 Spacer()
                 if autoBadge {
                     Text("自动").font(.caption.weight(.semibold))
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.18), in: Capsule())
-                        .foregroundColor(.primary)
+                        .background(Color.panelSelection, in: Capsule())
+                        .foregroundColor(.white)
                 }
             }
-            .padding(.horizontal, 20).padding(.vertical, 12)
+            .foregroundColor(selected ? .white : .primary)
+            .padding(.horizontal, 12).padding(.vertical, 12)
+            .background(selected ? Color.panelSelection
+                                 : .clear,
+                        in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 8)
             .contentShape(Rectangle())
         }
     }
@@ -9652,7 +9769,7 @@ struct LivePlayerView: View {
                 } label: {
                     Image(systemName: "airplayvideo")
                         .font(.title2.weight(.semibold))
-                        .foregroundColor(airPlayActive ? .blue : .white)
+                        .foregroundColor(.white)
                         .frame(width: PlayerChrome.minTouchTarget,
                                height: PlayerChrome.minTouchTarget)
                         .contentShape(Rectangle())

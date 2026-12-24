@@ -1118,6 +1118,19 @@ struct SettingsTabView: View {
     @State private var confirmRemoveSource = false
     @State private var confirmLogout = false
 
+    // Build 59 (Scott 2026-12-24 点击后错乱跳转): explicit
+    // navigation state. The dd 四宫格 put four NavigationLinks
+    // in ONE List row, so List row tap handling made taps land
+    // on the wrong destination. Now every entry is a plain
+    // Button that appends its own route; one
+    // navigationDestination resolves each route to exactly
+    // its subpage, and back pops the path normally.
+    private enum SettingsRoute: Hashable {
+        case playback, aiSubtitles, appearance, cache
+        case mediaServer, logFeedback, about
+    }
+    @State private var settingsPath: [SettingsRoute] = []
+
 
     private var museGuideText: String {
         """
@@ -1152,7 +1165,7 @@ struct SettingsTabView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $settingsPath) {
         // Build 43: native inset-grouped List (system row
         // height / separators / materials, Liquid Glass on
         // iOS 27) instead of the build 42 gradient + custom
@@ -1179,41 +1192,24 @@ struct SettingsTabView: View {
         // Build 58 dd 式设置 (Scott 2026-12-24 预览第 10 区
         // 确认方向, 本地待确认未编译): 顶部「偏好设定」白色
         // 大圆角卡四宫格 (播放设定/AI字幕/外观/缓存管理),
-        // 下方「更多」列表 (一般/媒体服务器/隐私保护/
-        // 日志与反馈/关于源库)。下载不在设置 (在文件页),
+        // 下方「更多」列表 (媒体服务器/日志与反馈/关于源库)。下载不在设置 (在文件页),
         // 不放下载行; 问题反馈改名日志与反馈 (导出日志/
-        // 查看日志)。全部原有功能保留一次: 字幕开关与
-        // 服务端音频抽取在一般, 字幕管理/端侧模型在
-        // AI字幕, 账号/用户管理与 Muse 说明在隐私保护,
+        // 查看日志)。全部原有功能保留一次: 字幕开关在
+        // AI字幕, 服务端音频抽取在媒体服务器, 字幕管理/端侧模型在
+        // AI字幕, 账号/用户管理在媒体服务器, Muse 说明在关于源库,
         // 服务器/来源/备份在媒体服务器, 版本/许可在关于。
         // 资源库排版不变; 底色仍与资源库一致。
         List {
             Section {
                 HStack(spacing: 0) {
                     settingsGridItem(title: "播放设定",
-                                     systemName: "play.rectangle") {
-                        settingsSubpage("播放设定") {
-                            Section { playbackSettingsContent }
-                        }
-                    }
+                                     systemName: "play.rectangle", route: .playback)
                     settingsGridItem(title: "AI字幕",
-                                     systemName: "captions.bubble") {
-                        settingsSubpage("AI字幕") {
-                            Section { aiSubtitleSettingsContent }
-                        }
-                    }
+                                     systemName: "captions.bubble", route: .aiSubtitles)
                     settingsGridItem(title: "外观",
-                                     systemName: "circle.lefthalf.filled") {
-                        settingsSubpage("外观") {
-                            Section { appearanceSettingsContent }
-                        }
-                    }
+                                     systemName: "circle.lefthalf.filled", route: .appearance)
                     settingsGridItem(title: "缓存管理",
-                                     systemName: "internaldrive") {
-                        settingsSubpage("缓存管理") {
-                            Section { cacheSettingsContent }
-                        }
-                    }
+                                     systemName: "internaldrive", route: .cache)
                 }
                 .padding(.vertical, 10)
             } header: {
@@ -1221,33 +1217,11 @@ struct SettingsTabView: View {
             }
 
             Section {
-                settingsNavRow(title: "一般", systemName: "slider.horizontal.3") {
-                    settingsSubpage("一般") {
-                        Section { generalSettingsContent }
-                    }
-                }
                 settingsNavRow(title: "媒体服务器", systemName: "server.rack",
-                               subtitle: serverURL.isEmpty ? "未添加" : serverURL) {
-                    settingsSubpage("媒体服务器") {
-                        Section { mediaServerSettingsContent }
-                    }
-                }
-                settingsNavRow(title: "隐私保护", systemName: "lock.shield") {
-                    settingsSubpage("隐私保护") {
-                        Section { privacySettingsContent }
-                    }
-                }
-                settingsNavRow(title: "日志与反馈", systemName: "doc.text") {
-                    settingsSubpage("日志与反馈") {
-                        Section { logFeedbackContent }
-                    }
-                }
+                               subtitle: serverURL.isEmpty ? "未添加" : serverURL, route: .mediaServer)
+                settingsNavRow(title: "日志与反馈", systemName: "doc.text", route: .logFeedback)
                 settingsNavRow(title: "关于源库", systemName: "info.circle",
-                               subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")") {
-                    settingsSubpage("关于源库") {
-                        Section { aboutSettingsContent }
-                    }
-                }
+                               subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")", route: .about)
             } header: {
                 Text("更多")
             }
@@ -1266,6 +1240,38 @@ struct SettingsTabView: View {
         // 设置 refresh by pulling down at the top, instead of
         // force-refreshing on every tab switch.
         .refreshable { await forceRefresh() }
+        .navigationDestination(for: SettingsRoute.self) { route in
+            switch route {
+            case .playback:
+                settingsSubpage("播放设定") {
+                    Section { playbackSettingsContent }
+                }
+            case .aiSubtitles:
+                settingsSubpage("AI字幕") {
+                    Section { aiSubtitleSettingsContent }
+                }
+            case .appearance:
+                settingsSubpage("外观") {
+                    Section { appearanceSettingsContent }
+                }
+            case .cache:
+                settingsSubpage("缓存管理") {
+                    Section { cacheSettingsContent }
+                }
+            case .mediaServer:
+                settingsSubpage("媒体服务器") {
+                    Section { mediaServerSettingsContent; accountSettingsContent }
+                }
+            case .logFeedback:
+                settingsSubpage("日志与反馈") {
+                    Section { logFeedbackContent }
+                }
+            case .about:
+                settingsSubpage("关于源库") {
+                    Section { aboutSettingsContent; museGuideSettingsContent }
+                }
+            }
+        }
         // Build 44: no 设置 title at all (Scott) -- hide the
         // navigation bar so the 客户端 section header sits at
         // the safe-area top instead of sliding clipped under
@@ -1341,13 +1347,12 @@ struct SettingsTabView: View {
     }
 
 
-    // MARK: - dd 式设置子页 (build 58 本地, 待 Scott 确认)
+    // MARK: - dd 式设置子页 (build 59 本地, 待 Scott 确认)
 
-    private func settingsGridItem<Destination: View>(
-        title: String, systemName: String,
-        @ViewBuilder destination: @escaping () -> Destination
+    private func settingsGridItem(
+        title: String, systemName: String, route: SettingsRoute
     ) -> some View {
-        NavigationLink(destination: destination) {
+        Button { settingsPath.append(route) } label: {
             VStack(spacing: 8) {
                 Image(systemName: systemName)
                     .font(.system(size: 24, weight: .regular))
@@ -1360,15 +1365,14 @@ struct SettingsTabView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .navigationLinkIndicatorVisibility(.hidden)
         .accessibilityLabel(title)
     }
 
-    private func settingsNavRow<Destination: View>(
+    private func settingsNavRow(
         title: String, systemName: String, subtitle: String = "",
-        @ViewBuilder destination: @escaping () -> Destination
+        route: SettingsRoute
     ) -> some View {
-        NavigationLink(destination: destination) {
+        Button { settingsPath.append(route) } label: {
             HStack(spacing: 12) {
                 SettingsGlyph(systemName: systemName)
                 Text(title).font(.body).foregroundStyle(.primary)
@@ -1383,7 +1387,6 @@ struct SettingsTabView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .navigationLinkIndicatorVisibility(.hidden)
         .accessibilityLabel(subtitle.isEmpty ? title : "\(title)，\(subtitle)")
     }
 
@@ -1505,28 +1508,15 @@ VStack(alignment: .leading, spacing: 0) {
 .padding(.vertical, 6)
     }
 
-    @ViewBuilder private var generalSettingsContent: some View {
+    @ViewBuilder private var aiSubtitleSettingsContent: some View {
+    // Build 59 (Scott 2026-12-24 去掉一般): 字幕总开关
+    // 归 AI字幕 (原在一般)。
     Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
         .font(.body).settingsExpandedRow()
         .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
     Toggle("原文对照", isOn: $showOriginalSubtitle)
         .font(.body).settingsExpandedRow()
         .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
-    // Build 44: protocol 0.3 server-side audio
-    // extraction for pregeneration; off falls
-    // back to local extraction.
-    VStack(alignment: .leading, spacing: 4) {
-        Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
-            .font(.body)
-            .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
-        Text("关闭后改在本机抽取。")
-            .font(.footnote).foregroundColor(.secondary)
-    }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
-    }
-
-    @ViewBuilder private var aiSubtitleSettingsContent: some View {
     Button { showPregenManage = true } label: {
         HStack(spacing: 12) {
             Text("字幕管理").font(.body).foregroundColor(.primary)
@@ -1710,6 +1700,20 @@ VStack(alignment: .leading, spacing: 0) {
     .padding(.leading, 42)
     .padding(.vertical, 6)
 
+    // Build 59 (Scott 2026-12-24 去掉一般): 服务端音频
+    // 抽取归媒体服务器 (原在一般)。Build 44: protocol
+    // 0.3 server-side audio extraction for pregeneration;
+    // off falls back to local extraction.
+    VStack(alignment: .leading, spacing: 4) {
+        Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
+            .font(.body)
+            .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
+        Text("关闭后改在本机抽取。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+
     // 服务端媒体来源 (user 2026-12-21 设置分大类):
     // 来源文件夹与重新扫描在服务端。
     settingsSubFoldHeader(title: "媒体来源",
@@ -1814,7 +1818,8 @@ VStack(alignment: .leading, spacing: 0) {
     }
     }
 
-    @ViewBuilder private var privacySettingsContent: some View {
+    // Build 59 (Scott 2026-12-24 去掉隐私保护): 账号/用户管理归媒体服务器, Muse 说明归关于源库。
+    @ViewBuilder private var accountSettingsContent: some View {
     VStack(alignment: .leading, spacing: 10) {
         Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
         if meName.isEmpty {
@@ -1831,6 +1836,9 @@ VStack(alignment: .leading, spacing: 0) {
     .padding(.vertical, 6)
 
 
+    }
+
+    @ViewBuilder private var museGuideSettingsContent: some View {
     settingsSubFoldHeader(title: "如何用 Muse 操作",
                           expanded: showMuseGuide) {
         withAnimation(reduceMotion ? nil : .default) {
