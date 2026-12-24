@@ -167,17 +167,19 @@ private extension View {
     func higTextTapTarget() -> some View {
         frame(minHeight: 44).contentShape(Rectangle())
     }
-    /// Build 57 settings rows: one row height (52pt) for
-    /// toggles / pickers / disclosure rows so switches and
-    /// chevrons sit on a single rhythm inside each card.
+    /// Build 64 (Scott 2026-12-24 排版): compact unified
+    /// settings rhythm -- 44pt rows with 3pt list insets.
+    /// Before, 52pt rows plus default list insets plus
+    /// 6pt vertical padding plus a 42pt indent left over
+    /// from the old grouped layout made every subpage
+    /// row tall, loose and pushed far from the card edge.
     func settingsRow() -> some View {
-        frame(minHeight: 52).contentShape(Rectangle())
+        frame(minHeight: 44).contentShape(Rectangle())
+            .listRowInsets(EdgeInsets(top: 3, leading: 20,
+                                      bottom: 3, trailing: 20))
     }
-    /// Expanded rows indent to the group title (30pt glyph
-    /// + 12pt gap), so an expanded group reads as belonging
-    /// to its header instead of scattering to the card edge.
     func settingsExpandedRow() -> some View {
-        padding(.leading, 42).settingsRow()
+        settingsRow()
     }
 }
 
@@ -553,7 +555,7 @@ struct ContentView: View {
             }
             if showTasksTab {
             Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
-                GenerationTasksView(onBrowseLibrary: { selectedTab = showLibraryTab ? .library : .settings })
+                GenerationTasksView()
             }
             .badge(pregenManager.taskBadgeText.map { Text($0) })
             .accessibilityLabel(Text(pregenManager.taskBadgeText.map { "任务，任务进度 \($0)" } ?? "任务"))
@@ -691,7 +693,6 @@ struct LocalFoldersMergedView: View {
 /// holding several buttons fires neighbouring actions
 /// too (tapping 重新生成 also popped 取消任务).
 struct GenerationTasksView: View {
-    var onBrowseLibrary: () -> Void = {}
     @ObservedObject private var pregenManager = PregenManager.shared
     @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var confirmClearCompletedTasks = false
@@ -757,10 +758,6 @@ struct GenerationTasksView: View {
                     Label("暂无任务", systemImage: "captions.bubble.fill")
                 } description: {
                     Text("字幕生成和视频下载任务都显示在这里。在视频列表点「批量生成字幕」多选，或点「下载」下载到本机。")
-                } actions: {
-                    Button("去资源库") { onBrowseLibrary() }
-                        .buttonStyle(.borderedProminent)
-                        .higTextTapTarget()
                 }
             } else {
             List {
@@ -1085,8 +1082,8 @@ struct SettingsTabView: View {
     @State private var forceRefreshInFlight = false
     @State private var forceRefreshPending = false
     // User management (server /api/users; admin-only, enforced server-side)
-    @State private var meName: String = ""
-    @State private var meRole: String = ""   // "admin" / "user" / "" unknown (offline)
+    @AppStorage("cachedMeName") private var meName: String = ""
+    @AppStorage("cachedMeRole") private var meRole: String = ""   // cached last account; refreshed from /api/users
     @State private var users: [[String: Any]] = []
     @State private var newUserName: String = ""
     @State private var newUserPassword: String = ""
@@ -1281,7 +1278,7 @@ struct SettingsTabView: View {
                     settingsGridItem(title: "缓存管理",
                                      systemName: "internaldrive", route: .cache)
                 }
-                .padding(.vertical, 10)
+                .padding(.vertical, 4)
             } header: {
                 Text("偏好设定")
             }
@@ -1299,7 +1296,8 @@ struct SettingsTabView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .listSectionSpacing(18)
+        .environment(\.defaultMinListRowHeight, 44)
+        .listSectionSpacing(12)
         // Build 57: the iOS 27 floating tab bar (pill + the
         // prominent + circle) overlays the list's bottom;
         // without scroll-content bottom margin the last rows
@@ -1433,7 +1431,7 @@ struct SettingsTabView: View {
                 Text(title).font(.subheadline)
                     .foregroundStyle(.primary).lineLimit(1)
             }
-            .frame(maxWidth: .infinity, minHeight: 64)
+            .frame(maxWidth: .infinity, minHeight: 56)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1467,7 +1465,8 @@ struct SettingsTabView: View {
     ) -> some View {
         List { content() }
             .listStyle(.insetGrouped)
-            .listSectionSpacing(18)
+            .environment(\.defaultMinListRowHeight, 44)
+            .listSectionSpacing(12)
             .contentMargins(.bottom, 104, for: .scrollContent)
             .navigationTitle(title)
             .yuankuPageBackground()
@@ -1501,7 +1500,7 @@ VStack(alignment: .leading, spacing: 12) {
                         .lineLimit(1)
                 }
                 .foregroundStyle(selected ? .primary : .secondary)
-                .frame(maxWidth: .infinity, minHeight: 58)
+                .frame(maxWidth: .infinity, minHeight: 52)
                 .background {
                     if selected {
                         Capsule(style: .continuous)
@@ -1521,7 +1520,8 @@ VStack(alignment: .leading, spacing: 12) {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("外观模式")
 }
-.padding(.vertical, 6)
+.padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
 VStack(alignment: .leading, spacing: 10) {
     Text("软件语言").font(.footnote.weight(.semibold))
@@ -1535,13 +1535,14 @@ VStack(alignment: .leading, spacing: 10) {
         Spacer()
     }
     .padding(.horizontal, 16)
-    .frame(minHeight: 52)
+    .frame(minHeight: 48)
     .overlay(Capsule(style: .continuous)
         .stroke(Color(.separator), lineWidth: 1))
     .accessibilityElement(children: .combine)
     .accessibilityLabel("软件语言，跟随系统")
 }
-.padding(.vertical, 6)
+.padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
 VStack(alignment: .leading, spacing: 12) {
     HStack(spacing: 12) {
@@ -1558,7 +1559,8 @@ VStack(alignment: .leading, spacing: 12) {
         OrientationManager.settingChanged()
     }
 }
-.padding(.vertical, 6)
+.padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
 VStack(alignment: .leading, spacing: 0) {
     Text("菜单栏").font(.footnote.weight(.semibold))
@@ -1576,7 +1578,8 @@ VStack(alignment: .leading, spacing: 0) {
     Text("设置常显，避免找不到入口。")
         .font(.footnote).foregroundColor(.secondary)
 }
-.padding(.vertical, 6)
+.padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
 
     @ViewBuilder private var aiSubtitleSettingsContent: some View {
@@ -1641,7 +1644,8 @@ VStack(alignment: .leading, spacing: 0) {
             .font(.footnote).foregroundColor(.secondary)
     }
     .settingsExpandedRow()
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     VStack(alignment: .leading, spacing: 3) {
         Toggle("任务小窗", isOn: $pregenPiPEnabled)
             .font(.body)
@@ -1653,7 +1657,8 @@ VStack(alignment: .leading, spacing: 0) {
             .font(.footnote).foregroundColor(.secondary)
     }
     .settingsExpandedRow()
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     // 按钮显隐开关折叠进「播放器按钮」子组，
     // 默认收起，无数量标签。
     Button {
@@ -1676,34 +1681,34 @@ VStack(alignment: .leading, spacing: 0) {
     .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
     if showPlayerButtonSettings {
     Toggle("投屏入口", isOn: $playerShowAirPlay)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowAirPlay)
     Toggle("画面适配按钮（顶栏位置）", isOn: $playerShowAspect)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowAspect)
     Text("长按顶栏该按钮可替换为投屏或小窗，再长按换回；此开关控制该位置显隐，「投屏入口」只控制更多选单里的投屏。")
         .font(.footnote).foregroundColor(.secondary)
-        .padding(.leading, 58).settingsRow()
+        .padding(.leading, 16).settingsRow()
     Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
     Toggle("选集按钮", isOn: $playerShowEpisodes)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowEpisodes)
     Toggle("倍速按钮", isOn: $playerShowSpeed)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowSpeed)
     Toggle("下一集按钮", isOn: $playerShowNext)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowNext)
     Toggle("锁定按钮", isOn: $playerShowLock)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowLock)
     Toggle("旋转按钮", isOn: $playerShowRotate)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowRotate)
     Toggle("更多选单", isOn: $playerShowMore)
-        .font(.body).padding(.leading, 58).settingsRow()
+        .font(.body).padding(.leading, 16).settingsRow()
         .sensoryFeedback(.selection, trigger: playerShowMore)
     }
     SeekDurationRow(title: "快退时长",
@@ -1735,7 +1740,8 @@ VStack(alignment: .leading, spacing: 0) {
         }
     }
     .settingsExpandedRow()
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     .accessibilityElement(children: .combine)
     .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
     .onAppear {
@@ -1768,8 +1774,8 @@ VStack(alignment: .leading, spacing: 0) {
                 .higTextTapTarget()
         }
     }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
     // Build 59 (Scott 2026-12-24 去掉一般): 服务端音频
     // 抽取归媒体服务器 (原在一般)。Build 44: protocol
@@ -1782,8 +1788,8 @@ VStack(alignment: .leading, spacing: 0) {
         Text("关闭后改在本机抽取。")
             .font(.footnote).foregroundColor(.secondary)
     }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
     // 服务端媒体来源 (user 2026-12-21 设置分大类):
     // 来源文件夹与重新扫描在服务端。
@@ -1793,9 +1799,8 @@ VStack(alignment: .leading, spacing: 0) {
             showMediaSources.toggle()
         }
     }
-    .padding(.leading, 42)
     if showMediaSources {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 4) {
         if meRole != "user" {
         Text("来源文件夹").font(.subheadline.weight(.semibold))
         if sources.isEmpty {
@@ -1841,8 +1846,9 @@ VStack(alignment: .leading, spacing: 0) {
             Text("由管理员管理。").font(.footnote).foregroundColor(.secondary)
         }
     }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.leading, 16)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
 
     if meRole != "user" {
@@ -1852,9 +1858,8 @@ VStack(alignment: .leading, spacing: 0) {
             showDataBackup.toggle()
         }
     }
-    .padding(.leading, 42)
     if showDataBackup {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 4) {
         if !backupInfo.isEmpty {
             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
         }
@@ -1913,8 +1918,9 @@ VStack(alignment: .leading, spacing: 0) {
         }
         Button("取消", role: .cancel) { pendingImportURL = nil }
     }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.leading, 16)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
     }
     }
@@ -1924,14 +1930,14 @@ VStack(alignment: .leading, spacing: 0) {
     // 标题 + 当前账号副标 + chevron, 整行点按跳转。
     @ViewBuilder private var accountSettingsContent: some View {
     Button {
-        if !meName.isEmpty { showUserMgmt = true }
+        if !meName.isEmpty { showUserMgmt = true } else { Task { await forceRefresh() } }
     } label: {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(meRole == "admin" ? "用户管理" : "账号设置")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text(meName.isEmpty ? "登录资源库后显示。" : "当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
+                Text(meName.isEmpty ? "未读取到账号信息，点按重试。" : "当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
                     .font(.footnote).foregroundColor(.secondary)
             }
             Spacer()
@@ -1941,8 +1947,8 @@ VStack(alignment: .leading, spacing: 0) {
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
 
 
     }
@@ -1954,9 +1960,8 @@ VStack(alignment: .leading, spacing: 0) {
             showMuseGuide.toggle()
         }
     }
-    .padding(.leading, 42)
     if showMuseGuide {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 4) {
         Text("尖括号换成你自己的。")
             .font(.footnote).foregroundColor(.secondary)
         Button(guideCopied ? "已复制" : "复制说明") {
@@ -1974,8 +1979,9 @@ VStack(alignment: .leading, spacing: 0) {
         }
         .font(.body).frame(minHeight: 44)
     }
-    .padding(.leading, 42)
-    .padding(.vertical, 6)
+    .padding(.leading, 16)
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
     }
 
@@ -1992,6 +1998,7 @@ VStack(alignment: .leading, spacing: 0) {
         .accessibilityHint("查看、复制或分享导出 App 日志")
         Text("播放或字幕出问题时，先导出日志再反馈。")
             .font(.footnote).foregroundColor(.secondary)
+            .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
 
     @ViewBuilder private var aboutSettingsContent: some View {
@@ -2370,8 +2377,7 @@ HStack(spacing: 6) {
                 Spacer()
                 SettingsChevron(expanded: expanded)
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .settingsRow()
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -2454,7 +2460,7 @@ HStack(spacing: 6) {
         """
         guard let out = await run("读取设置", js, quiet: true),
               let data = out.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { await loadAccountDirect(); return }
         let uEnv = root["u"] as? [String: Any]
         let userdata = (uEnv?["data"] as? [String: Any])?["userdata"] as? [String: Any]
         if let list = ((root["s"] as? [String: Any])?["data"] as? [String: Any])?["sources"] as? [String] {
@@ -2474,6 +2480,11 @@ HStack(spacing: 6) {
             meExpiresAt = (me["expiresAt"] as? NSNumber)?.doubleValue
             users = (usData?["users"] as? [[String: Any]]) ?? []
         }
+        // Build 64: 资源库 tab hidden at launch -> no WKWebView,
+        // bridge eval fails and me stayed empty though logged in.
+        // Fall back to a direct /api/users fetch carrying the
+        // WKWebView cookie store session.
+        if meName.isEmpty { await loadAccountDirect() }
         // Maintenance / auth / offline are different states (§3.6, §9.4).
         if let err = Self.apiErrorText(uEnv) {
             status = err == "服务端无响应"
@@ -2482,6 +2493,24 @@ HStack(spacing: 6) {
         } else {
             status = "设置已与网页同步读取"
         }
+    }
+
+
+    private func loadAccountDirect() async {
+        guard let base = URL(string: serverURL), !serverURL.isEmpty else { return }
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        var req = URLRequest(url: base.appendingPathComponent("api/users"))
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 4
+        for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let me = root["me"] as? [String: Any] else { return }
+        meName = (me["username"] as? String) ?? meName
+        meRole = (me["role"] as? String) ?? meRole
+        meExpiresAt = (me["expiresAt"] as? NSNumber)?.doubleValue
+        users = (root["users"] as? [[String: Any]]) ?? users
     }
 
     /// Apply a POST /api/users envelope {_status, data, me, users}.
