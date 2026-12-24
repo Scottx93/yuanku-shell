@@ -853,6 +853,10 @@ struct PhotosBrowserView: View {
     // the picker dismissal against the player cover, and
     // translation could not be used; manual play from the
     // list takes the normal local-file pipeline.)
+    // Build 70: when the added list is non-empty, the big
+    // album empty state contradicts it ("相册里没有视频"
+    // above a list of videos) -- hide it and keep only a
+    // compact add entry above the list.
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importingPicked = false
@@ -886,7 +890,11 @@ struct PhotosBrowserView: View {
             Text("只删源库里保存的副本，不影响相册原件。")
         }
         .toolbar {
-            if status == .limited {
+            // Build 70: the compact add entry replaces the
+            // empty state when the added list is non-empty;
+            // don't duplicate it in the toolbar then.
+            if status == .limited,
+               assets.isEmpty == false || addedDocs.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         pickingPhotos = true
@@ -958,7 +966,9 @@ struct PhotosBrowserView: View {
     private var albumContent: some View {
         switch status {
         case .authorized, .limited:
-            if assets.isEmpty {
+            if assets.isEmpty, !addedDocs.isEmpty {
+                compactAddEntry
+            } else if assets.isEmpty {
                 ContentUnavailableView {
                     Label("相册里没有视频", systemImage: "photo.on.rectangle")
                 } description: {
@@ -1035,6 +1045,9 @@ struct PhotosBrowserView: View {
                 .padding(3)
             }
         case .denied, .restricted:
+            if !addedDocs.isEmpty {
+                compactAddEntry
+            } else {
             ContentUnavailableView {
                 Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
             } description: {
@@ -1056,10 +1069,45 @@ struct PhotosBrowserView: View {
                 .frame(minHeight: 44)
             }
             .frame(maxWidth: .infinity, minHeight: 340)
+            }
         default:
             ProgressView("正在连接相册…")
                 .frame(maxWidth: .infinity, minHeight: 340)
         }
+    }
+
+    /// Build 70: compact add entry shown instead of the
+    /// big empty state when the added list below is
+    /// non-empty. Opens the same system PhotosPicker
+    /// (videos only, no authorization popup); picked
+    /// videos join the list, never auto-play.
+    private var compactAddEntry: some View {
+        Button {
+            pickingPhotos = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "plus.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                Text("从相册添加视频")
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(importingPicked)
+        .yuankuCardBackground(
+            in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .accessibilityLabel("从相册添加视频")
+        .accessibilityHint("选视频添加到源库列表，点列表播放")
     }
 
     /// Videos added from the picker (Documents root, where

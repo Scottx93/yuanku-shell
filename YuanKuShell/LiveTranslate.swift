@@ -5268,6 +5268,18 @@ private struct DetailEditPayload: Decodable {
     let tagPool: [String]
     let hasCover: Bool
 }
+private struct FaceCapturePayload: Decodable {
+    let admin: Bool
+    let actors: [String]
+    let actorCandidates: [FaceActorCandidate]
+}
+private struct FaceCaptureSaveResult: Decodable {
+    let ok: Bool
+    let actors: [String]?
+    let path: String?
+    let error: String?
+    let partial: Bool?
+}
 
 /// Resolution label + gold rule (Scott 2026-12-24
 /// 「4k 以上不管什么 都给4k金标」): 4K-and-above is gold
@@ -5543,6 +5555,24 @@ struct LivePlayerView: View {
     @State private var detailSavedActors: [String]? = nil
     @State private var detailSavedRegion: String? = nil
     @State private var detailCoverImage: UIImage? = nil
+    /// Build 70 pause-frame face capture (Scott
+    /// 2026-12-25): paused top-right button grabs the
+    /// current server frame, Vision detects face
+    /// rectangles/crops only, then the user manually
+    /// binds a crop to a new or existing actor. No
+    /// identity recognition and no playback-pipeline
+    /// changes; saving reuses /api/video/edit +
+    /// /api/photo + userdata photoOverrides.
+    @State private var showFaceCapture = false
+    @State private var faceFrameImage: UIImage? = nil
+    @State private var faceCrops: [DetectedFaceCrop] = []
+    @State private var faceCandidates:
+        [FaceActorCandidate] = []
+    @State private var faceCurrentActors: [String] = []
+    @State private var faceLoading = false
+    @State private var faceSaving = false
+    @State private var faceMessage = ""
+    @State private var faceCaptureSeq = 0
     /// Build 57 detail-page tags: local copy of userdata
     /// videoTags[rel] (seeded from PlaylistItem.tags), edited
     /// in place and saved back through /api/userdata.
@@ -6446,6 +6476,27 @@ struct LivePlayerView: View {
                                 ? "分辨率 \(infoToastLabel)，高精字幕"
                                 : "分辨率 \(infoToastLabel)")
                         }
+                        if !isPlaying, item.rel != nil,
+                           bridge != nil {
+                            Button {
+                                tapHaptic()
+                                openFaceCapture()
+                            } label: {
+                                Image(systemName:
+                                        "person.crop.rectangle")
+                                    .font(.title2
+                                        .weight(.semibold))
+                                    .frame(
+                                        width: PlayerChrome
+                                            .minTouchTarget,
+                                        height: PlayerChrome
+                                            .minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("识别人脸")
+                            .accessibilityHint(
+                                "取当前暂停帧，检测并裁切人脸")
+                        }
                         if playerShowAspect {
                             topSlotButton
                         }
@@ -6635,6 +6686,31 @@ struct LivePlayerView: View {
             }
             if showVideoDetail {
                 videoDetailPanel
+            }
+            if showFaceCapture {
+                FaceCapturePanel(
+                    frame: faceFrameImage,
+                    faces: faceCrops,
+                    candidates: faceCandidates,
+                    currentActors: faceCurrentActors,
+                    defaultRegion: item.region ?? "asia",
+                    loading: faceLoading,
+                    saving: faceSaving,
+                    message: faceMessage,
+                    onSave: { name, region, isNew,
+                              addToCast, crop in
+                        saveFaceActor(
+                            name: name, region: region,
+                            isNew: isNew,
+                            addToCast: addToCast,
+                            crop: crop)
+                    },
+                    onClose: {
+                        guard !faceSaving else { return }
+                        faceCaptureSeq += 1
+                        showFaceCapture = false
+                    })
+                .id(faceLoading ? "face-loading" : "face-ready")
             }
             if pregenManager.modelChoiceHost == .player {
                 modelChoicePanel
@@ -11921,6 +11997,299 @@ struct LivePlayerView: View {
             }
         }
     }
+    /// Build 70: open pause-frame face capture. The
+    /// frame comes from the existing server frame
+    /// endpoint at the paused clock; actor candidates
+    /// and the current cast come from the logged-in
+    /// page DATA (same source as 影片详情修改), so a
+    /// stale playlist item never decides the cast.
+    private func openFaceCapture() {
+        guard let rel = item.rel, let bridge else { return }
+        optionPanel = nil
+        showSubtitleMenu = false
+        showReport = false
+        showVideoDetail = false
+        faceCaptureSeq += 1
+        let seq = faceCaptureSeq
+        let time = max(0, current)
+        faceFrameImage = nil
+        faceCrops = []
+        faceCandidates = []
+        faceCurrentActors = item.actors
+        faceMessage = ""
+        faceLoading = true
+        showFaceCapture = true
+        Task {
+            do {
+                let payloadJS = """
+                let admin = true;
+                try {
+                  const d = await (await fetch('/api/users')).json();
+                  if (!d || !d.me || d.me.role !== 'admin')
+                    admin = false;
+                } catch (e) {}
+                const v = (DATA.videos || [])
+                  .find(x => x.rel === rel);
+                if (!v) return 'error novideo';
+                const actors = (DATA.actors || [])
+                  .filter(a => !a.unknown)
+                  .map(a => ({name: a.name,
+                    display: actorDisplayName(a),
+                    count: a.count || 0,
+                    region: regionOf(a),
+                    photo: photoOverrides[a.name]
+                      || a.photo || null}));
+                return JSON.stringify({admin: admin,
+                  actors: (v.actors || []).slice(),
+                  actorCandidates: actors});
+                """
+                let payloadText = try await bridge.eval(
+                    payloadJS, arguments: ["rel": rel])
+                guard seq == faceCaptureSeq,
+                      showFaceCapture else { return }
+                guard let payloadData = payloadText
+                        .data(using: .utf8),
+                      let payload = try? JSONDecoder().decode(
+                        FaceCapturePayload.self,
+                        from: payloadData)
+                else {
+                    faceLoading = false
+                    faceMessage =
+                        "资源库数据未读回，请先打开资源库并登录。"
+                    return
+                }
+                guard payload.admin else {
+                    faceLoading = false
+                    faceMessage =
+                        "只有管理员可以新建演员或更新演员照片。"
+                    return
+                }
+                faceCandidates = payload.actorCandidates
+                faceCurrentActors = payload.actors
+
+                let frameJS = """
+                const r = await fetch(
+                  '/api/cover/frame?rel='
+                    + encodeURIComponent(rel) + '&t=' + t);
+                if (!r.ok) {
+                  const j = await r.json().catch(() => ({}));
+                  return 'error ' + ((j && j.error) || r.status);
+                }
+                const buf = new Uint8Array(
+                  await r.arrayBuffer());
+                let bin = '';
+                for (let i = 0; i < buf.length; i += 8192) {
+                  bin += String.fromCharCode.apply(
+                    null, buf.subarray(i, i + 8192));
+                }
+                return 'ok ' + btoa(bin);
+                """
+                let out = try await bridge.eval(
+                    frameJS,
+                    arguments: ["rel": rel, "t": time])
+                guard seq == faceCaptureSeq,
+                      showFaceCapture else { return }
+                guard out.hasPrefix("ok "),
+                      let data = Data(base64Encoded:
+                        String(out.dropFirst(3))),
+                      let image = UIImage(data: data)
+                else {
+                    faceLoading = false
+                    faceMessage = out.hasPrefix("error ")
+                        ? "取当前帧失败：\(String(out.dropFirst(6)))"
+                        : "取当前帧失败，请换一个暂停位置再试。"
+                    return
+                }
+                faceFrameImage = image
+                let crops = try await FaceCaptureProcessor
+                    .detectFaces(in: image)
+                guard seq == faceCaptureSeq,
+                      showFaceCapture else { return }
+                faceCrops = crops
+                faceLoading = false
+                faceMessage = crops.isEmpty
+                    ? "这一帧没有检测到人脸。"
+                    : "检测到 \(crops.count) 张人脸，请选择要绑定的那张。"
+                AppLog.write(
+                    "player",
+                    "face capture detected=\(crops.count) t=\(time) rel=\(rel)")
+            } catch {
+                guard seq == faceCaptureSeq else { return }
+                faceLoading = false
+                faceMessage =
+                    "人脸检测失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Manual binding only: optionally add the chosen
+    /// actor to this video's cast, upload the selected
+    /// crop to /api/photo, then persist photoOverrides
+    /// (and the new actor's region) in userdata. The
+    /// page globals are updated and rerouted in place,
+    /// matching 影片详情修改 / 网页改照片.
+    private func saveFaceActor(
+        name: String, region: String, isNew: Bool,
+        addToCast: Bool, crop: DetectedFaceCrop) {
+        guard let rel = item.rel, let bridge else {
+            faceMessage = "网页未登录，无法保存"; return
+        }
+        let cleanName = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            faceMessage = "演员名字不能为空"; return
+        }
+        faceSaving = true
+        faceMessage = "保存中…"
+        let jpegBase64 = crop.jpeg.base64EncodedString()
+        Task {
+            let js = """
+            const v = (DATA.videos || [])
+              .find(x => x.rel === rel);
+            if (!v) return JSON.stringify({ok:false,
+              error:'资源库里找不到当前影片'});
+            let actors = (v.actors || []).slice();
+            let castAdded = false;
+            if (addToCast && !actors.includes(name)) {
+              const cur = videoStudioOf(v);
+              const nextActors = actors.concat([name]);
+              const r = await fetch('/api/video/edit', {
+                method:'POST', cache:'no-store',
+                headers:{'Content-Type':'application/json'},
+                body: JSON.stringify({rel: rel,
+                  studio:{name:cur.name || '',
+                          region:cur.region},
+                  actors:nextActors})});
+              const d = await r.json().catch(() => null);
+              if (!r.ok || !d || !d.ok) {
+                return JSON.stringify({ok:false,
+                  error:String((d && d.error) || r.status)});
+              }
+              actors = d.actors || nextActors;
+              videoActorOverrides[rel] = actors;
+              videoStudioOverrides[rel] = d.studio;
+              castAdded = true;
+            }
+            const bin = atob(jpegBase64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++)
+              bytes[i] = bin.charCodeAt(i);
+            const pr = await fetch(
+              '/api/photo?name=' + encodeURIComponent(name),
+              {method:'POST', cache:'no-store',
+               headers:{'Content-Type':'image/jpeg'},
+               body: bytes});
+            const pd = await pr.json().catch(() => null);
+            if (!pr.ok || !pd || !pd.ok || !pd.path) {
+              return JSON.stringify({ok:false,
+                partial:castAdded, actors:actors,
+                error:String((pd && pd.error) || pr.status)});
+            }
+            const path = pd.path + '?t=' + Date.now();
+            const ur = await fetch('/api/userdata',
+              {cache:'no-store'});
+            const ud = await ur.json().catch(() => null);
+            if (!ur.ok || !ud || !ud.ok || !ud.userdata) {
+              return JSON.stringify({ok:false,
+                partial:true, actors:actors, path:path,
+                error:'照片已上传，但账号数据读回失败'});
+            }
+            const u = ud.userdata;
+            if (!u.photoOverrides
+                || typeof u.photoOverrides !== 'object')
+              u.photoOverrides = {};
+            u.photoOverrides[name] = path;
+            if (isNew) {
+              if (!u.actorRegionOverrides
+                  || typeof u.actorRegionOverrides !== 'object')
+                u.actorRegionOverrides = {};
+              u.actorRegionOverrides[name] = region;
+            }
+            const up = await fetch('/api/userdata', {
+              method:'POST', cache:'no-store',
+              headers:{'Content-Type':'application/json'},
+              body: JSON.stringify(u)});
+            const upd = await up.json().catch(() => null);
+            if (!up.ok || !upd || !upd.ok) {
+              return JSON.stringify({ok:false,
+                partial:true, actors:actors, path:path,
+                error:'照片已上传，但保存到账号数据失败'});
+            }
+            photoOverrides[name] = path;
+            try {
+              localStorage.setItem(
+                'actorPhotos.v1',
+                JSON.stringify(photoOverrides));
+            } catch(e) {}
+            if (isNew
+                && typeof actorRegionOverrides !== 'undefined') {
+              actorRegionOverrides[name] = region;
+              try {
+                localStorage.setItem(
+                  'actorRegionOverrides.v1',
+                  JSON.stringify(actorRegionOverrides));
+              } catch(e) {}
+            }
+            applyVideoOverrides();
+            const y = window.scrollY; route();
+            window.scrollTo(0, y);
+            return JSON.stringify({ok:true,
+              actors:actors, path:path});
+            """
+            do {
+                let out = try await bridge.eval(js, arguments: [
+                    "rel": rel, "name": cleanName,
+                    "region": region == "west"
+                        ? "west" : "asia",
+                    "isNew": isNew,
+                    "addToCast": addToCast,
+                    "jpegBase64": jpegBase64])
+                let result = out.data(using: .utf8).flatMap {
+                    try? JSONDecoder().decode(
+                        FaceCaptureSaveResult.self, from: $0)
+                }
+                faceSaving = false
+                if let result, result.ok {
+                    if let actors = result.actors {
+                        faceCurrentActors = actors
+                        detailSavedActors = actors
+                    }
+                    if isNew,
+                       !faceCandidates.contains(where: {
+                           $0.name == cleanName }) {
+                        faceCandidates.append(
+                            FaceActorCandidate(
+                                name: cleanName,
+                                display: cleanName,
+                                count: 1,
+                                region: region,
+                                photo: result.path))
+                    }
+                    faceMessage = isNew
+                        ? "已新建演员「\(cleanName)」，照片已保存并加入当前影片。"
+                        : "已更新「\(cleanName)」的演员照片。"
+                    announce(faceMessage)
+                    AppLog.write(
+                        "player",
+                        "face capture saved name=\(cleanName) new=\(isNew) addToCast=\(addToCast) rel=\(rel)")
+                } else {
+                    let error = result?.error ?? "保存失败"
+                    faceMessage = result?.partial == true
+                        ? "部分完成：\(error)。可直接再点保存重试。"
+                        : "保存失败：\(error)"
+                    if let actors = result?.actors {
+                        faceCurrentActors = actors
+                        detailSavedActors = actors
+                    }
+                }
+            } catch {
+                faceSaving = false
+                faceMessage =
+                    "保存失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     func submitReport() {
         let pos = player?.currentTime().seconds ?? 0
         // Protocol 0.1 §8.9: file is the video rel; success is
