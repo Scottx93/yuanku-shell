@@ -143,7 +143,7 @@ struct YuanKuAddView: View {
     }
 }
 
-private let videoExts = ["mp4","mov","m4v","mkv","wmv","avi","flv","ts","webm","mpg","mpeg","rmvb","3gp"]
+let videoExts = ["mp4","mov","m4v","mkv","wmv","avi","flv","ts","webm","mpg","mpeg","rmvb","3gp"]
 
 // MARK: - 开启连结
 struct OpenLinkView: View {
@@ -386,9 +386,12 @@ struct LocalFilesView: View {
                     docs = Self.listDocs()
                     status = imported.isEmpty
                         ? "相册导入失败（详见日志）"
-                        : "已从相册导入 \(imported.count) 个视频"
-                    AppLog.write("local", "photos import done count=\(imported.count) ms=\(ms)")
-                    if let first = imported.first { play(first) }
+                        : "已添加到源库 \(imported.count) 个视频，点下方列表播放"
+                    AppLog.write("local", "photos import done count=\(imported.count) ms=\(ms) autoplay=false")
+                    // Build 69: adding never auto-plays; the
+                    // user taps the list row to play (manual
+                    // play also keeps realtime translation on
+                    // the normal local-file pipeline).
                 }
             }
         }

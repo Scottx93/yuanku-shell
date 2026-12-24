@@ -845,117 +845,45 @@ struct PhotosBrowserView: View {
     // Build 67 (Scott 2026-12-25: 「我们也用系统选择器呢」):
     // adding videos uses the system PhotosPicker like
     // WeChat -- no limited-library authorization popup.
-    // The grid above still browses authorized/limited assets.
+    // Build 69 (Scott 2026-12-25: 「从相册添加变成直接
+    // 播放了，不是添加到源库用户再手动点击播放」):
+    // picked videos are added to the 源库 list below and
+    // the user taps to play -- never auto-play on add.
+    // (Auto-playing straight out of the picker also raced
+    // the picker dismissal against the player cover, and
+    // translation could not be used; manual play from the
+    // list takes the normal local-file pipeline.)
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importingPicked = false
+    @State private var addedDocs: [URL] = []
+    @State private var statusSeq = 0
+    @State private var pendingDeleteAdded: URL?
     @Environment(\.scenePhase) private var scenePhase
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
     // no remove/restore; album shows all system videos.
 
     var body: some View {
-        Group {
-            switch status {
-            case .authorized, .limited:
-                if assets.isEmpty {
-                    ContentUnavailableView {
-                        Label("相册里没有视频", systemImage: "photo.on.rectangle")
-                    } description: {
-                        Text(status == .limited
-                             ? "当前是受限访问，只显示你允许的照片。点下面用系统选择器选视频，不用改权限。"
-                             : "相册里暂时没有可播放的视频。")
-                    } actions: {
-                        Button("刷新相册") {
-                            AppLog.write("photos", "manual refresh")
-                            reload()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .frame(minHeight: 44)
-                        if status == .limited {
-                            Button("从相册添加视频") {
-                                pickingPhotos = true
-                            }
-                            .buttonStyle(.bordered)
-                            .frame(minHeight: 44)
-                        }
-                    }
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
-                                            GridItem(.flexible(), spacing: 3),
-                                            GridItem(.flexible(), spacing: 3)],
-                                  spacing: 3) {
-                            ForEach(assets, id: \.localIdentifier) { asset in
-                                PhotoAssetCell(asset: asset,
-                                               loading: loadingID == asset.localIdentifier) {
-                                    play(asset)
-                                }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        delete(asset)
-                                    } label: {
-                                        Label("删除原视频",
-                                              systemImage: "trash").foregroundStyle(.red)
-                                    }
-                                }
-                            }
-                            if status == .limited {
-                                // Build 67: trailing tile opens
-                                // the system PhotosPicker
-                                // (WeChat-style, no popup);
-                                // picked videos import & play.
-                                Button {
-                                    pickingPhotos = true
-                                } label: {
-                                    // Build 66: square defined by
-                                    // clear fill like PhotoAssetCell;
-                                    // VStack+aspectRatio(.fit)
-                                    // shrank to content height.
-                                    Color(.tertiarySystemFill)
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .overlay {
-                                            VStack(spacing: 8) {
-                                                Image(systemName: "plus")
-                                                    .font(.title2)
-                                                Text("从相册\n添加视频")
-                                                    .font(.footnote)
-                                                    .multilineTextAlignment(.center)
-                                            }
-                                            .foregroundStyle(.primary)
-                                        }
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("从相册添加视频")
-                            }
-                        }
-                        .padding(3)
-                    }
-                }
-            case .denied, .restricted:
-                ContentUnavailableView {
-                    Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
-                } description: {
-                    Text("浏览相册网格需要相册权限；也可以直接用系统选择器选视频，不用授权。")
-                } actions: {
-                    Button("从相册添加视频") {
-                        pickingPhotos = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .frame(minHeight: 44)
-                    Button("去系统设置") {
-                        if let url = URL(string: UIApplication
-                            .openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .frame(minHeight: 44)
-                }
-            default:
-                ProgressView("正在连接相册…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                albumContent
+                addedSection
             }
+        }
+        .bottomConfirmationDialog("删除这个已添加视频？",
+            isPresented: Binding(
+                get: { pendingDeleteAdded != nil },
+                set: { if !$0 { pendingDeleteAdded = nil } }),
+            titleVisibility: .visible) {
+            Button("删除文件", role: .destructive) {
+                if let doc = pendingDeleteAdded {
+                    deleteAdded(doc)
+                }
+                pendingDeleteAdded = nil
+            }
+            Button("取消", role: .cancel) { pendingDeleteAdded = nil }
+        } message: {
+            Text("只删源库里保存的副本，不影响相册原件。")
         }
         .toolbar {
             if status == .limited {
@@ -965,6 +893,7 @@ struct PhotosBrowserView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .disabled(importingPicked)
                     .accessibilityLabel("从相册添加视频")
                 }
             }
@@ -1004,6 +933,7 @@ struct PhotosBrowserView: View {
                 AppLog.write("photos", "change observer registered")
             }
             reload()
+            refreshAddedDocs()
         }
         .onDisappear {
             if let changeObserver {
@@ -1012,9 +942,9 @@ struct PhotosBrowserView: View {
             }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { reload() }
+            if phase == .active { reload(); refreshAddedDocs() }
         }
-        .refreshable { reload() }
+        .refreshable { reload(); refreshAddedDocs() }
         .photosPicker(isPresented: $pickingPhotos,
                       selection: $photoItems,
                       maxSelectionCount: 20, matching: .videos)
@@ -1024,59 +954,279 @@ struct PhotosBrowserView: View {
         }
     }
 
-    /// Build 67: system PhotosPicker import (no popup,
-    /// no authorization change). Reuses LocalFilesView's
-    /// fast original-copy path when the asset is fetchable
-    /// and falls back to system export under limited
-    /// access; imported videos play immediately and also
-    /// land in 本机已存视频.
+    @ViewBuilder
+    private var albumContent: some View {
+        switch status {
+        case .authorized, .limited:
+            if assets.isEmpty {
+                ContentUnavailableView {
+                    Label("相册里没有视频", systemImage: "photo.on.rectangle")
+                } description: {
+                    Text(status == .limited
+                         ? "当前是受限访问，只显示你允许的照片。点下面从相册添加视频到源库，添加后点列表播放，不用改权限。"
+                         : "相册里暂时没有可播放的视频。")
+                } actions: {
+                    Button("刷新相册") {
+                        AppLog.write("photos", "manual refresh")
+                        reload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
+                    if status == .limited {
+                        Button("从相册添加视频") {
+                            pickingPhotos = true
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 44)
+                        .disabled(importingPicked)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 340)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3)],
+                          spacing: 3) {
+                    ForEach(assets, id: \.localIdentifier) { asset in
+                        PhotoAssetCell(asset: asset,
+                                       loading: loadingID == asset.localIdentifier) {
+                            play(asset)
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                delete(asset)
+                            } label: {
+                                Label("删除原视频",
+                                      systemImage: "trash").foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    if status == .limited {
+                        // Build 67: trailing tile opens the
+                        // system PhotosPicker (WeChat-style,
+                        // no popup); picked videos are added
+                        // to the list below, not auto-played.
+                        Button {
+                            pickingPhotos = true
+                        } label: {
+                            // Build 66: square defined by
+                            // clear fill like PhotoAssetCell;
+                            // VStack+aspectRatio(.fit)
+                            // shrank to content height.
+                            Color(.tertiarySystemFill)
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay {
+                                    VStack(spacing: 8) {
+                                        Image(systemName: "plus")
+                                            .font(.title2)
+                                        Text("从相册\n添加视频")
+                                            .font(.footnote)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                    .foregroundStyle(.primary)
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(importingPicked)
+                        .accessibilityLabel("从相册添加视频")
+                    }
+                }
+                .padding(3)
+            }
+        case .denied, .restricted:
+            ContentUnavailableView {
+                Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
+            } description: {
+                Text("浏览相册网格需要相册权限；也可以从相册添加视频到源库，不用授权，添加后点列表播放。")
+            } actions: {
+                Button("从相册添加视频") {
+                    pickingPhotos = true
+                }
+                .buttonStyle(.borderedProminent)
+                .frame(minHeight: 44)
+                .disabled(importingPicked)
+                Button("去系统设置") {
+                    if let url = URL(string: UIApplication
+                        .openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+            }
+            .frame(maxWidth: .infinity, minHeight: 340)
+        default:
+            ProgressView("正在连接相册…")
+                .frame(maxWidth: .infinity, minHeight: 340)
+        }
+    }
+
+    /// Videos added from the picker (Documents root, where
+    /// picker imports land), newest first. The user taps a
+    /// row to play; adding never auto-plays (build 69).
+    @ViewBuilder
+    private var addedSection: some View {
+        if !addedDocs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("已添加到源库")
+                    .font(.headline)
+                ForEach(addedDocs, id: \.self) { doc in
+                    Button {
+                        AppLog.write("photos",
+                            "added manual play name=\(doc.lastPathComponent)")
+                        onPlay(doc, addedDocs.map {
+                            PlaylistItem(url: $0,
+                                         title: $0.lastPathComponent)
+                        })
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "play.rectangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(doc.lastPathComponent)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if let size = LocalFilesView
+                                    .fileSizeText(doc) {
+                                    Text(size)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .yuankuCardBackground(
+                        in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityLabel("已添加视频，\(doc.lastPathComponent)")
+                    .accessibilityHint("点按播放，带实时翻译")
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            pendingDeleteAdded = doc
+                        } label: {
+                            Label("删除文件",
+                                  systemImage: "trash").foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func refreshAddedDocs() {
+        let dir = LocalFilesView.docsDir()
+        let hidden = LocalFilesView.hiddenDocs()
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        addedDocs = items
+            .filter {
+                videoExts.contains($0.pathExtension.lowercased())
+                    && !hidden.contains(LocalFilesView.relKey($0))
+            }
+            .sorted {
+                let a = (try? $0.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                let b = (try? $1.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                return a > b
+            }
+    }
+
+    private func deleteAdded(_ doc: URL) {
+        do {
+            try FileManager.default.removeItem(at: doc)
+            LocalFilesView.unhideDoc(doc)
+            AppLog.write("photos",
+                "added deleted name=\(doc.lastPathComponent)")
+        } catch {
+            errorText = "删除失败：\(doc.lastPathComponent)"
+            AppLog.write("photos",
+                "added delete failed name=\(doc.lastPathComponent)")
+        }
+        refreshAddedDocs()
+    }
+
+    /// Build 69 (Scott 2026-12-25: 「添加到源库用户再
+    /// 手动点击播放」): picker selection is imported into
+    /// Documents (fast original copy when the asset is
+    /// fetchable, system export under limited access) and
+    /// appears in 已添加到源库 above; it does NOT auto-play.
+    /// Manual play from the list then takes the normal
+    /// local-file playback + realtime translation pipeline
+    /// (auto-playing out of the picker raced its dismissal
+    /// against the player cover and translation was unusable).
     private func importPicked(_ items: [PhotosPickerItem]) {
+        guard !importingPicked else { return }
         importingPicked = true
-        errorText = "正在导入 \(items.count) 个相册视频…"
+        statusSeq += 1
+        errorText = "正在添加 \(items.count) 个相册视频到源库…"
         AppLog.write("photos",
-                     "picker import start count=\(items.count)")
+                     "picker add start count=\(items.count)")
         Task {
             let t0 = Date()
-            var imported: [URL] = []
-            await withTaskGroup(of: URL?.self) { group in
-                var iterator = items.makeIterator()
+            // Import up to 3 concurrently, preserving the
+            // picker's selection order.
+            var resolved = [URL?](repeating: nil, count: items.count)
+            await withTaskGroup(of: (Int, URL?).self) { group in
+                var iterator = Array(items.enumerated()).makeIterator()
                 func enqueueNext() {
-                    guard let item = iterator.next() else { return }
+                    guard let (index, item) = iterator.next() else { return }
                     group.addTask {
                         do {
                             if let url = try await LocalFilesView
                                 .importOriginal(item) {
-                                return url
+                                return (index, url)
                             }
-                            return try await item.loadTransferable(
+                            let url = try await item.loadTransferable(
                                 type: ImportedMovie.self)?.url
+                            return (index, url)
                         } catch {
                             AppLog.write("photos",
-                                "picker import item failed error=\(error.localizedDescription)")
-                            return nil
+                                "picker add item failed error=\(error.localizedDescription)")
+                            return (index, nil)
                         }
                     }
                 }
                 for _ in 0..<min(3, items.count) { enqueueNext() }
-                for await url in group {
-                    if let url { imported.append(url) }
+                for await (index, url) in group {
+                    resolved[index] = url
                     enqueueNext()
                 }
             }
+            let added = resolved.compactMap { $0 }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             await MainActor.run {
                 importingPicked = false
                 photoItems = []
+                refreshAddedDocs()
                 AppLog.write("photos",
-                    "picker import done count=\(imported.count) ms=\(ms)")
-                if let first = imported.first {
-                    errorText = ""
-                    onPlay(first, imported.map {
-                        PlaylistItem(url: $0,
-                                     title: $0.lastPathComponent)
-                    })
+                    "picker add done count=\(added.count) ms=\(ms) autoplay=false")
+                if added.isEmpty {
+                    errorText = "添加失败（详见日志）"
                 } else {
-                    errorText = "相册导入失败（详见日志）"
+                    errorText = "已添加到源库 \(added.count) 个视频，点列表播放"
+                    let seq = statusSeq
+                    Task { @MainActor in
+                        try? await Task.sleep(
+                            nanoseconds: 3_500_000_000)
+                        if seq == statusSeq { errorText = "" }
+                    }
                 }
             }
         }
