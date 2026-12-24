@@ -822,6 +822,20 @@ struct SettingsTabView: View {
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
     @AppStorage("serverAudioExtractEnabled") private var serverAudioExtractEnabled: Bool = true
+    // Build 55 player chrome: seek step + per-button visibility
+    // (设置 › 播放). Keys/defaults mirror LivePlayerView exactly.
+    @AppStorage("playerSeekStepSeconds") private var playerSeekStepSeconds: Int = 10
+    @AppStorage("playerShowAirPlay") private var playerShowAirPlay: Bool = true
+    @AppStorage("playerShowAspect") private var playerShowAspect: Bool = true
+    @AppStorage("playerShowSubtitleButton") private var playerShowSubtitleButton: Bool = true
+    @AppStorage("playerShowEpisodes") private var playerShowEpisodes: Bool = true
+    @AppStorage("playerShowSpeed") private var playerShowSpeed: Bool = true
+    @AppStorage("playerShowPrevious") private var playerShowPrevious: Bool = true
+    @AppStorage("playerShowNext") private var playerShowNext: Bool = true
+    @AppStorage("playerShowSeekButtons") private var playerShowSeekButtons: Bool = true
+    @AppStorage("playerShowLock") private var playerShowLock: Bool = true
+    @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
+    @AppStorage("playerShowMore") private var playerShowMore: Bool = true
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
@@ -956,7 +970,7 @@ struct SettingsTabView: View {
                 }
 
                 collapsibleHeader(title: "播放",
-                                  subtitle: "视频小窗与任务小窗",
+                                  subtitle: "小窗、快进快退与按钮显隐",
                                   expanded: showPlaybackSettings,
                                   systemName: "play.fill") {
                     withAnimation(reduceMotion ? nil : .default) {
@@ -992,6 +1006,51 @@ struct SettingsTabView: View {
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
+                    // Build 55: double-tap / 快转倒转 step.
+                    Picker("快进/快退时长", selection: $playerSeekStepSeconds) {
+                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
+                            Text("\(sec) 秒").tag(sec)
+                        }
+                    }
+                    .font(.body).higTextTapTarget()
+                    .sensoryFeedback(.selection, trigger: playerSeekStepSeconds)
+                    Text("播放器双击左右半屏与快转/倒转按钮按此时长跳转。")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Text("播放器按钮").font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                    Toggle("投屏按钮", isOn: $playerShowAirPlay)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowAirPlay)
+                    Toggle("画面适配按钮", isOn: $playerShowAspect)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowAspect)
+                    Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
+                    Toggle("选集按钮", isOn: $playerShowEpisodes)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowEpisodes)
+                    Toggle("倍速按钮", isOn: $playerShowSpeed)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowSpeed)
+                    Toggle("上一集按钮", isOn: $playerShowPrevious)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowPrevious)
+                    Toggle("下一集按钮", isOn: $playerShowNext)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowNext)
+                    Toggle("快转/倒转按钮", isOn: $playerShowSeekButtons)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowSeekButtons)
+                    Toggle("锁定按钮", isOn: $playerShowLock)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowLock)
+                    Toggle("旋转按钮", isOn: $playerShowRotate)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowRotate)
+                    Toggle("更多按钮", isOn: $playerShowMore)
+                        .font(.body).higTextTapTarget()
+                        .sensoryFeedback(.selection, trigger: playerShowMore)
                     Text("缓存管理").font(.subheadline.weight(.semibold))
                         .frame(minHeight: 44)
                     HStack(spacing: 12) {
