@@ -839,11 +839,8 @@ struct SettingsTabView: View {
     @AppStorage("playerShowEpisodes") private var playerShowEpisodes: Bool = true
     @AppStorage("playerShowSpeed") private var playerShowSpeed: Bool = true
     @AppStorage("playerShowNext") private var playerShowNext: Bool = true
-    // dd layout (Scott 2026-12-24): no side seek buttons
-    // by default (double-tap seek instead). New key,
-    // default off; the old playerShowSeekButtons value
-    // is ignored so the dd layout applies on upgrade.
-    @AppStorage("playerShowSideSeekButtons") private var playerShowSeekButtons: Bool = false
+    // No side seek buttons (Scott 2026-12-24):
+    // double-tap left/right half seeks, YouTube style.
     @AppStorage("playerShowLock") private var playerShowLock: Bool = true
     @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
     @AppStorage("playerShowMore") private var playerShowMore: Bool = true
@@ -1053,9 +1050,9 @@ struct SettingsTabView: View {
                     }
                     .font(.body).higTextTapTarget()
                     .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
-                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，侧边快转/倒转按钮同理。")
+                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，连续双击累加。")
                         .font(.footnote).foregroundColor(.secondary)
-                    // 10 个按钮显隐开关折叠进「播放器按钮」子组，
+                    // 9 个按钮显隐开关折叠进「播放器按钮」子组，
                     // 默认收起；交互与字幕/播放折叠组一致。
                     Button {
                         withAnimation(reduceMotion ? nil : .default) {
@@ -1099,9 +1096,6 @@ struct SettingsTabView: View {
                     Toggle("下一集按钮", isOn: $playerShowNext)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowNext)
-                    Toggle("快转/倒转按钮", isOn: $playerShowSeekButtons)
-                        .font(.body).higTextTapTarget()
-                        .sensoryFeedback(.selection, trigger: playerShowSeekButtons)
                     Toggle("锁定按钮", isOn: $playerShowLock)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowLock)

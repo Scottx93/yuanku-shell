@@ -5275,11 +5275,8 @@ struct LivePlayerView: View {
     @AppStorage("playerShowEpisodes") private var playerShowEpisodes: Bool = true
     @AppStorage("playerShowSpeed") private var playerShowSpeed: Bool = true
     @AppStorage("playerShowNext") private var playerShowNext: Bool = true
-    // dd layout (Scott 2026-12-24): no side seek buttons
-    // by default (double-tap seek instead). New key,
-    // default off; the old playerShowSeekButtons value
-    // is ignored so the dd layout applies on upgrade.
-    @AppStorage("playerShowSideSeekButtons") private var playerShowSeekButtons: Bool = false
+    // No side seek buttons at all (Scott 2026-12-24):
+    // double-tap left/right half seeks, YouTube style.
     @AppStorage("playerShowLock") private var playerShowLock: Bool = true
     @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
     @AppStorage("playerShowMore") private var playerShowMore: Bool = true
@@ -5303,9 +5300,16 @@ struct LivePlayerView: View {
     /// Build 55 画面适配: 0 适应 / 1 填充 / 2 拉伸 (session only).
     @State private var aspectMode = 0
     @State private var videoPixelSize: CGSize = .zero
-    /// Transient 快进/快退 N 秒 capsule after a jump.
-    @State private var seekFeedback = ""
+    /// YouTube-style double-tap seek feedback (Scott
+    /// 2026-12-24): half-screen ripple + accumulated
+    /// "+N秒"/"-N秒" + target time, fades in ~0.7s.
+    /// Rapid repeats in one direction accumulate from
+    /// the previous target; switching direction resets.
+    @State private var seekFeedbackForward = true
+    @State private var seekFeedbackTotal = 0
+    @State private var seekFeedbackTarget: Double = 0
     @State private var seekFeedbackSeq = 0
+    @State private var seekFeedbackLastAt: Date? = nil
     private var aspectModeLabel: String {
         ["适应", "填充", "拉伸"][min(max(aspectMode, 0), 2)]
     }
@@ -5798,14 +5802,36 @@ struct LivePlayerView: View {
                         .combined(with: .offset(infoToastShrinkOffset))
                         .combined(with: .opacity)))
             }
-            if !seekFeedback.isEmpty {
-                Text(seekFeedback)
-                    .font(.headline.weight(.semibold)).foregroundColor(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(.black.opacity(PlayerChrome.overlayOpacity),
-                                in: Capsule())
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
+            if seekFeedbackTotal != 0 {
+                HStack(spacing: 0) {
+                    if seekFeedbackForward { Spacer(minLength: 0) }
+                    ZStack {
+                        Ellipse()
+                            .fill(.white.opacity(0.16))
+                            .frame(width: proxy.size.width * 0.66,
+                                   height: proxy.size.height * 0.92)
+                            .offset(x: seekFeedbackForward
+                                    ? proxy.size.width * 0.16
+                                    : -proxy.size.width * 0.16)
+                        VStack(spacing: 4) {
+                            Text(seekFeedbackForward
+                                 ? "+\(seekFeedbackTotal)秒"
+                                 : "-\(seekFeedbackTotal)秒")
+                                .font(.system(size: 34, weight: .bold))
+                            Text(fmt(seekFeedbackTarget))
+                                .font(.subheadline.weight(.medium))
+                                .opacity(0.85)
+                        }
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45),
+                                radius: 6, y: 1)
+                    }
+                    .frame(width: proxy.size.width / 2)
+                    .clipped()
+                    if !seekFeedbackForward { Spacer(minLength: 0) }
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
             if controlsLocked {
                 // Build 55 lock: the unlock button is the only
@@ -5829,25 +5855,13 @@ struct LivePlayerView: View {
                 }
                 .padding(.horizontal, 10)
             } else if showControls
-                        && (playerShowSeekButtons || playerShowLock
-                            || playerShowRotate) {
+                        && (playerShowLock || playerShowRotate) {
                 // dd layout (Scott 2026-12-24): mid-edge pure
                 // icons, no circle background, no text -- lock
-                // on the left edge, rotate on the right edge
-                // (kept, Scott 2026-12-24; only the old top-bar
-                // rotate button is gone). Side seek buttons
-                // only when the 设置 switch is on (default
-                // off, double-tap seek instead); 快退 stacks
-                // under lock, 快进 under rotate. A balancing
-                // spacer keeps lock/rotate centred (same
-                // height) when the seek buttons are shown.
+                // on the left edge, rotate on the right edge.
+                // No side seek buttons: double-tap seeks.
                 HStack(alignment: .center) {
                     VStack(spacing: 18) {
-                        if playerShowLock && playerShowSeekButtons {
-                            Color.clear.frame(
-                                width: PlayerChrome.minTouchTarget,
-                                height: PlayerChrome.minTouchTarget)
-                        }
                         if playerShowLock {
                             Button {
                                 tapHaptic()
@@ -5865,25 +5879,9 @@ struct LivePlayerView: View {
                             }
                             .accessibilityLabel("锁定播放器控件")
                         }
-                        if playerShowSeekButtons {
-                            Button {
-                                jump(by: -Double(seekBackwardSeconds))
-                            } label: {
-                                seekSymbol(backward: true)
-                                .frame(width: PlayerChrome.minTouchTarget,
-                                       height: PlayerChrome.minTouchTarget)
-                                .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("快退\(seekBackwardSeconds)秒")
-                        }
                     }
                     Spacer()
                     VStack(spacing: 18) {
-                        if playerShowRotate && playerShowSeekButtons {
-                            Color.clear.frame(
-                                width: PlayerChrome.minTouchTarget,
-                                height: PlayerChrome.minTouchTarget)
-                        }
                         if playerShowRotate {
                             Button {
                                 rotate()
@@ -5895,17 +5893,6 @@ struct LivePlayerView: View {
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("横竖屏切换")
-                        }
-                        if playerShowSeekButtons {
-                            Button {
-                                jump(by: Double(seekForwardSeconds))
-                            } label: {
-                                seekSymbol(backward: false)
-                                .frame(width: PlayerChrome.minTouchTarget,
-                                       height: PlayerChrome.minTouchTarget)
-                                .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("快进\(seekForwardSeconds)秒")
                         }
                     }
                 }
@@ -7887,33 +7874,6 @@ struct LivePlayerView: View {
             }
         }
     }
-    /// Build 56: official-style seek symbol. SF Symbols has
-    /// gobackward/goforward with baked-in numbers for
-    /// 5/10/15/30/45/60; other steps (3/20) use the plain
-    /// arrow with the number centred inside it, like
-    /// AVPlayer. Direction differs left vs right, and the
-    /// rotate button no longer shares the circular-arrow
-    /// look (Scott: 按钮功能重复/分不清).
-    @ViewBuilder
-    private func seekSymbol(backward: Bool) -> some View {
-        let base = backward ? "gobackward" : "goforward"
-        let seconds = backward ? seekBackwardSeconds
-            : seekForwardSeconds
-        if [5, 10, 15, 30, 45, 60].contains(seconds) {
-            Image(systemName: "\(base).\(seconds)")
-                .font(.title2.weight(.semibold))
-                .foregroundColor(.white)
-        } else {
-            ZStack {
-                Image(systemName: base).font(.title2.weight(.semibold))
-                Text("\(seconds)")
-                    .font(.system(size: 9, weight: .bold)
-                        .monospacedDigit())
-                    .offset(y: 1)
-            }
-            .foregroundColor(.white)
-        }
-    }
     /// Build 56: custom scrub bar. The system Slider thumb
     /// rendered as a huge white capsule on iOS 27 (Scott
     /// screenshot); this is a 4pt track + 14pt knob with a
@@ -8185,7 +8145,17 @@ struct LivePlayerView: View {
     private func jump(by delta: Double) {
         guard !controlsLocked, !scrubbing else { return }
         tapHaptic()
-        var target = current + delta
+        // Rapid repeats in the same direction accumulate
+        // from the previous target (YouTube style), so
+        // +10 -> +20 -> +30 even before playback position
+        // catches up; switching direction starts over.
+        let now = Date()
+        let accumulating = seekFeedbackTotal != 0
+            && seekFeedbackForward == (delta > 0)
+            && (seekFeedbackLastAt.map {
+                now.timeIntervalSince($0) < 0.9 } ?? false)
+        var target = (accumulating ? seekFeedbackTarget
+                      : current) + delta
         if duration > 0 { target = min(target, duration) }
         target = max(target, 0)
         wasPlayingBeforeScrub = useVLC
@@ -8194,17 +8164,24 @@ struct LivePlayerView: View {
         scrubValue = target
         seekFeedbackSeq += 1
         let seq = seekFeedbackSeq
-        withAnimation(chromeAnimation) {
-            seekFeedback = delta < 0
-                ? "快退 \(Int(-delta)) 秒"
-                : "快进 \(Int(delta)) 秒"
+        seekFeedbackLastAt = now
+        withAnimation(.easeOut(duration: 0.15)) {
+            seekFeedbackForward = delta > 0
+            seekFeedbackTotal = accumulating
+                ? seekFeedbackTotal + Int(abs(delta))
+                : Int(abs(delta))
+            seekFeedbackTarget = target
         }
-        announce(seekFeedback)
+        announce(delta < 0
+                 ? "快退\(seekFeedbackTotal)秒"
+                 : "快进\(seekFeedbackTotal)秒")
         Task {
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
             await MainActor.run {
                 guard seekFeedbackSeq == seq else { return }
-                withAnimation(chromeAnimation) { seekFeedback = "" }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    seekFeedbackTotal = 0
+                }
             }
         }
         AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", current)) target=\(String(format: "%.1f", target))")
