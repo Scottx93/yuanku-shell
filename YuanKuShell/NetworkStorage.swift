@@ -3,9 +3,8 @@ import PhotosUI
 import Network
 import UniformTypeIdentifiers
 
-// 新增网络储存 (v1.01, user 2026-12-21): grouped like the reference
-// layout — 媒体服务器 (源库 first, then Emby/Jellyfin/Plex/飞牛
-// placeholders with official app icons) / 局域网存储 (SMB) / 本机.
+// 新增网络储存: grouped — 媒体服务器 (源库 only; unintegrated
+// placeholders removed 2026-12-24 per Scott) / 局域网存储 (SMB) / 本机.
 // 云端储存, FTP and 开启连结 entries are closed (removed from this
 // page; their views stay in the file for possible later use).
 struct AddStorageView: View {
@@ -26,12 +25,6 @@ struct AddStorageView: View {
                             }
                         }
                     }
-                    // Official app icons (v1.0.3), bundled in
-                    // Assets.xcassets from MediaIcons/*.png.b64.
-                    placeholderRow("Emby") { officialIcon("EmbyIcon") }
-                    placeholderRow("Jellyfin") { officialIcon("JellyfinIcon") }
-                    placeholderRow("Plex") { officialIcon("PlexIcon") }
-                    placeholderRow("飞牛") { officialIcon("FnOSIcon") }
                 }
                 Section("局域网存储") {
                     NavigationLink { SMBSettingsView(store: smbStore) } label: {
@@ -80,11 +73,6 @@ struct AddStorageView: View {
         content().frame(width: 44, height: 44)
             .background(bg, in: RoundedRectangle(cornerRadius: 10))
     }
-    private func officialIcon(_ name: String) -> some View {
-        Image(name).resizable().scaledToFill()
-            .frame(width: 44, height: 44)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
     private func mediaRow<B: View>(_ t: String, _ sub: String, @ViewBuilder _ icon: () -> B) -> some View {
         HStack(spacing: 14) {
             icon().accessibilityHidden(true)
@@ -98,28 +86,6 @@ struct AddStorageView: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(t)，\(sub)")
-    }
-    /// Not-yet-integrated servers: shown for roadmap clarity but
-    /// not tappable, so they never look like a working entry.
-    private func placeholderRow<B: View>(_ t: String, @ViewBuilder _ icon: () -> B) -> some View {
-        HStack(spacing: 14) {
-            icon().grayscale(1).opacity(0.55).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(t).foregroundStyle(.secondary)
-                Text("尚未接入").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Text("即将推出")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Color(.tertiarySystemFill), in: Capsule())
-        }
-        .padding(.vertical, 4)
-        .frame(minHeight: 44)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(t)，即将推出，尚未接入")
-        .accessibilityAddTraits(.isStaticText)
     }
 }
 
