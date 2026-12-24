@@ -901,17 +901,23 @@ struct PhotosBrowserView: View {
                                 Button {
                                     presentLimitedLibraryPicker()
                                 } label: {
-                                    VStack(spacing: 8) {
-                                        Image(systemName: "plus")
-                                            .font(.title2)
-                                        Text("添加更多\n可访问照片")
-                                            .font(.footnote)
-                                            .multilineTextAlignment(.center)
-                                    }
-                                    .foregroundStyle(.primary)
-                                    .frame(maxWidth: .infinity)
-                                    .aspectRatio(1, contentMode: .fit)
-                                    .background(Color(.tertiarySystemFill))
+                                    // Build 66: square defined by
+                                    // clear fill like PhotoAssetCell;
+                                    // VStack+aspectRatio(.fit)
+                                    // shrank to content height.
+                                    Color(.tertiarySystemFill)
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay {
+                                            VStack(spacing: 8) {
+                                                Image(systemName: "plus")
+                                                    .font(.title2)
+                                                Text("添加更多\n可访问照片")
+                                                    .font(.footnote)
+                                                    .multilineTextAlignment(.center)
+                                            }
+                                            .foregroundStyle(.primary)
+                                        }
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("添加更多可访问照片")

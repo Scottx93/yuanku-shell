@@ -5711,6 +5711,21 @@ struct LivePlayerView: View {
         /// (time row + slider + 52pt dd button row + padding)
         /// plus a gap.
         static let subtitleAboveControls: CGFloat = 150
+        /// Landscape (build 66, Scott 2026-12-24 22:40
+        /// 「是控件应该下移 字幕位于画面下方合理位置」):
+        /// do NOT raise the subtitle -- compact the bottom
+        /// chrome and anchor it to the screen bottom
+        /// (44pt row, 4pt spacing, 12pt scrim, 6pt bottom
+        /// padding; time row top ~122pt from the bottom),
+        /// and keep the subtitle low in the picture, just
+        /// clear of the time row. Absolute from the screen
+        /// bottom (no safe-area inset added: the compact
+        /// chrome already sits inside it, Home indicator
+        /// overlays the empty centre of the button row).
+        /// Hidden controls fall back to subtitleBottom.
+        static let subtitleAboveControlsLandscape: CGFloat = 128
+        static let controlsBottomPaddingLandscape: CGFloat = 6
+        static let bottomRowHeightLandscape: CGFloat = 44
         /// Pause hint sits this far above the subtitle box.
         static let hintAboveSubtitle: CGFloat = 76
         static let errorBottom: CGFloat = 140
@@ -5899,9 +5914,14 @@ struct LivePlayerView: View {
         GeometryReader { proxy in
         let topInset = proxy.safeAreaInsets.top
         let bottomInset = proxy.safeAreaInsets.bottom
-        let subtitleBottom = bottomInset + (showControls
-            ? PlayerChrome.subtitleAboveControls
-            : PlayerChrome.subtitleBottom)
+        let isLandscape = proxy.size.width > proxy.size.height
+        let subtitleBottom = showControls && isLandscape
+            ? PlayerChrome.subtitleAboveControlsLandscape
+            : bottomInset + (showControls
+                ? PlayerChrome.subtitleAboveControls
+                : PlayerChrome.subtitleBottom)
+        let bottomRowHeight = isLandscape
+            ? PlayerChrome.bottomRowHeightLandscape : 52
         ZStack {
             Color.black.ignoresSafeArea()
                 .contentShape(Rectangle())
@@ -6474,8 +6494,11 @@ struct LivePlayerView: View {
                     .background(LinearGradient(colors: [.black.opacity(0.7), .clear],
                                                startPoint: .top, endPoint: .bottom))
                     Spacer()
-                    // Bottom: time / progress / controls
-                    VStack(spacing: 8) {
+                    // Bottom: time / progress / controls.
+                    // Landscape compacts + anchors to the
+                    // bottom (Scott 22:40 控件下移) so the
+                    // subtitle stays low, unoccluded.
+                    VStack(spacing: isLandscape ? 4 : 8) {
                         HStack {
                             Text(fmt(current)).font(.subheadline.monospacedDigit())
                             Spacer()
@@ -6490,7 +6513,7 @@ struct LivePlayerView: View {
                             Button { tapHaptic(); togglePlay() } label: {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
-                                           height: 52)
+                                           height: bottomRowHeight)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel(isPlaying ? "暂停" : "播放")
@@ -6498,7 +6521,7 @@ struct LivePlayerView: View {
                             Button { tapHaptic(); step(1) } label: {
                                 Image(systemName: "forward.end.fill").font(.title2.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
-                                           height: 52)
+                                           height: bottomRowHeight)
                                     .contentShape(Rectangle())
                             }.disabled(index >= items.count - 1).opacity(index >= items.count - 1 ? 0.35 : 1)
                             .accessibilityLabel("下一集")
@@ -6521,7 +6544,7 @@ struct LivePlayerView: View {
                                     .font(.body.weight(.semibold))
                                     .foregroundColor(subtitlesOnUI ? .white : .white.opacity(0.75))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: 52)
+                                           minHeight: bottomRowHeight)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("AI字幕")
@@ -6542,7 +6565,7 @@ struct LivePlayerView: View {
                                 Text("选集")
                                     .font(.body.weight(.semibold))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: 52)
+                                           minHeight: bottomRowHeight)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("选集")
@@ -6562,7 +6585,7 @@ struct LivePlayerView: View {
                                 Text(String(format: "%g×", speed))
                                     .font(.body.weight(.semibold).monospacedDigit())
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: 52)
+                                           minHeight: bottomRowHeight)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("播放速度")
@@ -6576,10 +6599,14 @@ struct LivePlayerView: View {
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 20)
-                    .padding(.bottom, bottomInset + PlayerChrome.controlsBottomPadding)
+                    // Landscape:贴底 (6pt, inside the Home-
+                    // indicator inset) instead of inset+10.
+                    .padding(.bottom, isLandscape
+                        ? PlayerChrome.controlsBottomPaddingLandscape
+                        : bottomInset + PlayerChrome.controlsBottomPadding)
                     // Extra top padding is scrim fade room only;
                     // controls stay anchored to the bottom.
-                    .padding(.top, 28)
+                    .padding(.top, isLandscape ? 12 : 28)
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
                 }
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
