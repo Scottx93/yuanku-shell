@@ -17,14 +17,13 @@ import UIKit
 // 关闭，滚动中途不触发。内容少的面板（报告问题/模型选择，
 // 及倍速/适配/更多选单）保持浮动一档。
 //
-// 全局规则（Scott 2026-12-24 13:17「这类点击后有选项的
-// 都要这样 点击后选项就浮现在手指范围内 需要大面积显示的
-// 另外处理」）：点按出选项的面板一律缩窄、靠触发按钮浮现
-// （trailingAnchored + anchorFrame：右边缘靠屏边、面板底边
-// 在触发按钮上方 8pt、scale 锚点朝向手指）；原生 Menu/
-// contextMenu 本就锚定按钮，保持不动。需要大面积的
-// （影片详情/选集长列表）浮动大面板 + 两档滑动放大，
-// 放大时宽度/边距插值到全屏，不破坏两档。
+// 全局规则（Scott 2026-12-24 13:59「那都不用原生
+// 保持风格一致」，撤销 13:57 系统原生方案）：所有选项
+// 弹出统一本浮动毛玻璃面板——缩窄、锚触发按钮、手指
+// 范围、按内容自适应高度（倍速/画面适配/字幕/选集/
+// 更多选单/顶栏长按替换等），与大面积面板（影片详情/
+// AI 字幕/字幕设定/报告问题/模型选择）同风格。系统级
+// 表面保留系统：投屏路由选择器、取色器、分享。
 
 /// 字幕面板同款毛玻璃样式（单一来源，勿各处复制参数）。
 /// Build 57 底色统一（Scott 2026-12-24）：毛玻璃之上
@@ -81,6 +80,9 @@ struct FloatingPanel<Content: View>: View {
     /// 大面积面板。放大到全屏时右边距插值到 0。
     var trailingAnchored: Bool = false
     var trailingPadding: CGFloat = 12
+    /// 顶栏按钮（…/画面适配/长按替换）的面板从按钮下方
+    /// 浮出：顶部锚定、右对齐，scale 锚点朝向按钮。
+    var topAnchored: Bool = false
     /// 触发按钮的全局 frame：非零时面板底边浮在按钮
     /// 上方 8pt（选项就在手指上方），不用固定底距。
     var anchorFrame: CGRect = .zero
@@ -88,6 +90,13 @@ struct FloatingPanel<Content: View>: View {
     /// 附近）；仅 trailingAnchored 时用。
     var transitionAnchor: UnitPoint = .bottomTrailing
     var expandable: Bool = false
+    /// 内容自然高度（Scott 2026-12-24 13:55「根据列表
+    /// 大小自动调」）：ScrollView 是贪高视图，只给
+    /// maxHeight 时 1 集的选集也占大半屏。给了自然
+    /// 高度就按它矮下来（封顶仍是 maxHeightFraction，
+    /// 超出滚动），展开全屏时插值到全屏高。nil =
+    /// 内容本身长（详情/字幕设定），保持封顶高度。
+    var preferredContentHeight: CGFloat? = nil
     var contentAtTop: Bool = true
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
@@ -141,6 +150,25 @@ struct FloatingPanel<Content: View>: View {
         from + (to - from) * progress
     }
 
+    /// 内容区高度：浮动态按自然高度自适应（少则矮，
+    /// 锚在触发按钮上方），封顶 maxHeightFraction
+    /// 超出滚动；展开进度插值到全屏封顶。键盘/锚点
+    /// 约束始终生效。
+    private func contentHeight(geo: GeometryProxy,
+                               anchoredBottom: CGFloat,
+                               anchoredTop: CGFloat = 0) -> CGFloat {
+        let cap = max(80, min(geo.size.height
+                                * lerp(maxHeightFraction, 0.92),
+                              geo.size.height - keyboardHeight - 120,
+                              geo.size.height
+                                - lerp(anchoredBottom, 0)
+                                - anchoredTop - 72))
+        guard let preferred = preferredContentHeight else {
+            return max(140, cap)
+        }
+        return min(cap, lerp(min(preferred, cap), cap))
+    }
+
     var body: some View {
         GeometryReader { geo in
             // 锚定触发按钮时底距由按钮位置推导（按钮上方
@@ -152,8 +180,16 @@ struct FloatingPanel<Content: View>: View {
                               - anchorFrame.minY + 8,
                           bottomPadding),
                       geo.size.height * 0.35)
-            ZStack(alignment: trailingAnchored
-                    ? .bottomTrailing : .bottom) {
+            let anchoredTop = !topAnchored ? 0
+                : anchorFrame == .zero ? 64
+                : min(max(anchorFrame.maxY
+                              - geo.frame(in: .global).minY + 6,
+                          56),
+                      geo.size.height * 0.35)
+            ZStack(alignment: topAnchored
+                    ? (trailingAnchored ? .topTrailing : .top)
+                    : (trailingAnchored
+                       ? .bottomTrailing : .bottom)) {
                 Color.black.opacity(0.25).ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
@@ -199,13 +235,11 @@ struct FloatingPanel<Content: View>: View {
                             }
                             .onEnded { _ in settleDrag() })
                     content()
-                        .frame(maxHeight: max(
-                            140,
-                            min(geo.size.height
-                                    * lerp(maxHeightFraction, 0.92),
-                                geo.size.height - keyboardHeight - 120,
-                                geo.size.height
-                                    - lerp(anchoredBottom, 0) - 72)))
+                        .frame(height: contentHeight(
+                            geo: geo,
+                            anchoredBottom: topAnchored
+                                ? 0 : anchoredBottom,
+                            anchoredTop: anchoredTop))
                 }
                 .frame(width: lerp(min(maxWidth,
                                        geo.size.width * widthFraction),
@@ -213,15 +247,20 @@ struct FloatingPanel<Content: View>: View {
                 .floatingPanelStyle(expandedProgress: progress)
                 .padding(.trailing, trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
-                .padding(.bottom, keyboardHeight > 0
+                .padding(.top, topAnchored ? anchoredTop : 0)
+                .padding(.bottom, topAnchored ? 0
+                         : keyboardHeight > 0
                          ? max(lerp(anchoredBottom, 0),
                                keyboardHeight
                                    - geo.safeAreaInsets.bottom + 12)
                          : lerp(anchoredBottom, 0))
                 .offset(y: pullDownExcess)
-                .transition(trailingAnchored
-                    ? AnyTransition.scale(scale: 0.85,
-                                          anchor: transitionAnchor)
+                .transition(trailingAnchored || topAnchored
+                    ? AnyTransition.scale(
+                        scale: 0.85,
+                        anchor: topAnchored
+                            ? UnitPoint(x: transitionAnchor.x, y: 0)
+                            : transitionAnchor)
                         .combined(with: .opacity)
                     : AnyTransition.move(edge: .bottom)
                         .combined(with: .opacity))

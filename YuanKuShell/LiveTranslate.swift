@@ -5266,9 +5266,12 @@ private struct GoldShimmerText: View {
                          Color(red: 0.72, green: 0.48, blue: 0.08)],
                 startPoint: UnitPoint(x: -1 + phase * 2, y: 0.5),
                 endPoint: UnitPoint(x: phase * 2, y: 0.5)))
+            // Scott 2026-12-24 14:00「光让图标发糊」:
+            // glow 收紧（半径 6→2、透明度 .55→.22），
+            // 流光保留，字边保持锐利不糊。
             .shadow(color: Color(red: 1, green: 0.72, blue: 0.2)
-                        .opacity(0.55),
-                    radius: 6)
+                        .opacity(0.22),
+                    radius: 2)
             .onAppear {
                 guard !reduceMotion else { return }
                 withAnimation(.linear(duration: 2.8)
@@ -5285,7 +5288,6 @@ struct LivePlayerView: View {
     var bridge: WebBridge? = nil
     @State private var index = 0
     @State private var showReport = false
-    @State private var showEpisodes = false
     @State private var reportIssue = "无法播放"
     @State private var reportNote = ""
     @State private var reportStatus = ""
@@ -5536,7 +5538,8 @@ struct LivePlayerView: View {
     /// not SMB. Manual pick always wins over this.
     @State private var probeLockedLang: String? = nil
     @State private var showSubtitleMenu = false
-    /// dd subtitle panel page: 0 main / 1 AI 字幕 / 2 字幕设定.
+    /// Subtitle panel page: 0 选项主页 / 1 AI 字幕 /
+    /// 2 字幕设定，同浮动毛玻璃面板内切换。
     @State private var subtitlePanelPage = 0
     // 字幕设定 style (dd panel, Scott 2026-12-24), all
     // persisted, presentation-layer only.
@@ -5559,19 +5562,31 @@ struct LivePlayerView: View {
     @State private var delayedLiveTranslated = ""
     @State private var delayedLiveOriginal = ""
     @State private var subtitleDelaySeq = 0
-    @State private var showMoreMenu = false
-    /// Top-bar … button frame (global): the 更多选单 panel
-    /// floats from it -- right edges aligned, small gap
-    /// below the top bar (Scott 2026-12-24 「这个弹窗缩窄
-    /// 由...浮动 靠边」).
-    @State private var moreButtonFrame: CGRect = .zero
     /// Bottom-bar 字幕/选集 button frames (global): their
     /// panels float narrowed above the finger, right edge
     /// at the screen edge (Scott 2026-12-24 13:14/13:17
     /// 「缩窄靠右边 选项浮现在手指下/手指范围内」).
     @State private var subtitleButtonFrame: CGRect = .zero
-    @State private var episodesButtonFrame: CGRect = .zero
     @State private var showTargetOptions = false
+    /// 选项弹出统一浮动毛玻璃面板（Scott 2026-12-24
+    /// 13:59「那都不用原生 保持风格一致」，撤销系统
+    /// 原生 Menu）：…/画面适配/顶栏长按替换从顶栏按钮
+    /// 下方浮出，选集/倍速从底栏按钮上方浮出，缩窄、
+    /// 手指范围、按内容自适应高度。同一时间只开一个。
+    private enum PlayerOptionPanel {
+        case more, aspect, topSlot, episodes, speed
+    }
+    @State private var optionPanel: PlayerOptionPanel? = nil
+    @State private var moreButtonFrame: CGRect = .zero
+    @State private var topSlotFrame: CGRect = .zero
+    @State private var episodesButtonFrame: CGRect = .zero
+    @State private var speedButtonFrame: CGRect = .zero
+    @State private var showAspectRatioOptions = false
+    @State private var showFontOptions = false
+    @State private var showReportIssueOptions = false
+    /// 长按顶栏按钮开替换面板后，松手那一下不触发按钮
+    /// 本身的点按动作（长按先于松手触发，置抑制窗口）。
+    @State private var suppressTopSlotTapUntil = Date.distantPast
     @State private var translateGeneration = 0
     @Environment(\.dismiss) var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -6076,9 +6091,9 @@ struct LivePlayerView: View {
                     .shadow(color: infoToastIsGoldResolution
                                 || infoToastHighSubtitle
                             ? Color(red: 1, green: 0.72, blue: 0.2)
-                                .opacity(0.35)
+                                .opacity(0.2)
                             : .clear,
-                            radius: 8)
+                            radius: 4)
                     .fixedSize(horizontal: true, vertical: true)
                     .onGeometryChange(for: CGRect.self) {
                         $0.frame(in: .global)
@@ -6087,7 +6102,18 @@ struct LivePlayerView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.trailing, 16)
-                .padding(.top, topInset + 64)
+                // Scott 2026-12-24 13:54 「位置往上调」: this
+                // overlay did not ignore the top safe area
+                // (the chrome VStack does), so topInset was
+                // counted twice and the card sat ~59pt too
+                // low with a big gap under the top bar. Now
+                // same coordinate space as the bar: bar top
+                // = topInset + topPadding, bar height 44,
+                // card 10pt below it, right-aligned. The
+                // shrink badge in the bar is unchanged.
+                .padding(.top, topInset + PlayerChrome.topPadding
+                         + PlayerChrome.minTouchTarget + 10)
+                .ignoresSafeArea(.container, edges: .top)
                 .allowsHitTesting(false)
                 .transition(.asymmetric(
                     insertion: .opacity.combined(
@@ -6260,9 +6286,9 @@ struct LivePlayerView: View {
                                                 ? 1.2 : 1))
                                 .shadow(color: infoToastIsGoldResolution
                                         ? Color(red: 1, green: 0.72, blue: 0.2)
-                                            .opacity(0.45)
+                                            .opacity(0.25)
                                         : .clear,
-                                        radius: 7)
+                                        radius: 3)
                                 if infoToastHighSubtitle {
                                     GoldShimmerText(
                                         text: "高精字幕",
@@ -6274,8 +6300,8 @@ struct LivePlayerView: View {
                                             .stroke(AnyShapeStyle(infoGoldGradient),
                                                     lineWidth: 1.2))
                                         .shadow(color: Color(red: 1, green: 0.72, blue: 0.2)
-                                                    .opacity(0.45),
-                                                radius: 7)
+                                                    .opacity(0.25),
+                                                radius: 3)
                                 }
                             }
                             .fixedSize(horizontal: true, vertical: true)
@@ -6298,16 +6324,39 @@ struct LivePlayerView: View {
                             topSlotButton
                         }
                         if playerShowMore {
-                        Button { tapHaptic(); withAnimation(chromeAnimation) { showMoreMenu.toggle() } } label: {
+                        // Scott 2026-12-24 13:59「那都不用
+                        // 原生 保持风格一致」：… 选项是浮动
+                        // 毛玻璃面板（morePanel），从 … 下方
+                        // 浮出、缩窄靠边，不用系统原生 Menu。
+                        Button {
+                            tapHaptic()
+                            withAnimation(chromeAnimation) {
+                                showSubtitleMenu = false
+                                optionPanel = optionPanel == .more
+                                    ? nil : .more
+                            }
+                        } label: {
                             Image(systemName: "ellipsis").font(.title2.weight(.semibold))
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("更多选单")
+                        .background {
+                            // Hidden system route picker anchored
+                            // at the … so the panel 投屏 entry can
+                            // fire it (same trick as the top slot).
+                            // 路由选择器是系统级表面，保持系统。
+                            AirPlayButton { routePickerBox.view = $0 }
+                                .frame(width: 1, height: 1)
+                                .opacity(0.01)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                         .onGeometryChange(for: CGRect.self) {
                             $0.frame(in: .global)
                         } action: { moreButtonFrame = $0 }
+                        .onAppear { refreshAirPlayActive() }
                         }
                     }
                     .foregroundColor(.white)
@@ -6350,7 +6399,16 @@ struct LivePlayerView: View {
                             }
                             Spacer()
                             if playerShowSubtitleButton {
-                            Button { tapHaptic(); subtitlePanelPage = 0; withAnimation(chromeAnimation) { showSubtitleMenu = true } } label: {
+                            // 浮动面板主页（同上）：选项主页/
+                            // AI 字幕/字幕设定同面板内切换。
+                            Button {
+                                tapHaptic()
+                                subtitlePanelPage = 0
+                                withAnimation(chromeAnimation) {
+                                    optionPanel = nil
+                                    showSubtitleMenu.toggle()
+                                }
+                            } label: {
                                 // dd layout: pure text, no
                                 // glass circle (Scott screenshot).
                                 Text("字幕")
@@ -6367,7 +6425,14 @@ struct LivePlayerView: View {
                             } action: { subtitleButtonFrame = $0 }
                             }
                             if playerShowEpisodes {
-                            Button { tapHaptic(); withAnimation(chromeAnimation) { showSubtitleMenu = false; showMoreMenu = false; showEpisodes = true } } label: {
+                            Button {
+                                tapHaptic()
+                                withAnimation(chromeAnimation) {
+                                    showSubtitleMenu = false
+                                    optionPanel = optionPanel == .episodes
+                                        ? nil : .episodes
+                                }
+                            } label: {
                                 Text("选集")
                                     .font(.body.weight(.semibold))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
@@ -6380,9 +6445,12 @@ struct LivePlayerView: View {
                             } action: { episodesButtonFrame = $0 }
                             }
                             if playerShowSpeed {
-                            Menu {
-                                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { r in
-                                    Button(String(format: "%g×", r)) { tapHaptic(); speed = r; if useVLC { vlcEngine.setRate(r) } else { player?.rate = isPlaying ? r : 0 } }
+                            Button {
+                                tapHaptic()
+                                withAnimation(chromeAnimation) {
+                                    showSubtitleMenu = false
+                                    optionPanel = optionPanel == .speed
+                                        ? nil : .speed
                                 }
                             } label: {
                                 Text(String(format: "%g×", speed))
@@ -6393,6 +6461,9 @@ struct LivePlayerView: View {
                             }
                             .accessibilityLabel("播放速度")
                             .accessibilityValue(String(format: "%g×", speed))
+                            .onGeometryChange(for: CGRect.self) {
+                                $0.frame(in: .global)
+                            } action: { speedButtonFrame = $0 }
                             }
                         }
                         .foregroundColor(.white).font(.body)
@@ -6410,14 +6481,21 @@ struct LivePlayerView: View {
             if showSubtitleMenu {
                 subtitlePanelOverlay
             }
-            if showMoreMenu {
-                moreMenuOverlay(topInset: topInset)
-            }
-            // Build 57: 选集/报告问题/影片详情/模型选择统一浮动
-            // 毛玻璃面板（同字幕设定），不再全屏 sheet；同一时间
-            // 只开一个，不叠层。
-            if showEpisodes {
-                episodesPanel
+            // Build 58 (Scott 2026-12-24 13:59「那都不用
+            // 原生 保持风格一致」): 选项类弹出（…/字幕/
+            // 选集/倍速/画面适配/顶栏长按替换）与大面积
+            // 面板（报告问题/影片详情/模型选择/AI 字幕/
+            // 字幕设定）统一浮动毛玻璃，同一时间只开
+            // 一个，不叠层。系统级只保留投屏路由选择器/
+            // 取色器/分享。
+            if let optionPanel {
+                switch optionPanel {
+                case .more: morePanel
+                case .aspect: aspectPanel
+                case .topSlot: topSlotReplacePanel
+                case .episodes: episodesPanel
+                case .speed: speedPanel
+                }
             }
             if showReport {
                 reportPanel
@@ -6623,7 +6701,6 @@ struct LivePlayerView: View {
                             isPresented: $showDeleteSubtitleConfirm,
                             titleVisibility: .visible) {
             Button("删除字幕", role: .destructive) {
-                showMoreMenu = false
                 deletePregenTrack()
             }
             Button("取消", role: .cancel) {}
@@ -6637,7 +6714,6 @@ struct LivePlayerView: View {
         .onChange(of: pregenManager.modelChoiceHost) { _, host in
             if host == .player {
                 showSubtitleMenu = false
-                showMoreMenu = false
             }
         }
         #if canImport(Translation)
@@ -7159,74 +7235,370 @@ struct LivePlayerView: View {
     // 同字幕设定浮动毛玻璃，替代全屏 sheet；详情/选集两档
     // （上拉全屏、下拉缩回），报告/模型浮动一档。
 
-    @State private var episodesAtTop = true
     @State private var detailAtTop = true
 
+
+
+    // MARK: - 选项浮动面板（Scott 13:59 不用原生）
+    /// 统一选项行：图标 + 名称 + 灰副标 + 勾选/箭头，
+    /// 与大面积面板同毛玻璃风格，44pt+ 触控。
+    private func optionRow(icon: String? = nil,
+                           title: String,
+                           subtitle: String? = nil,
+                           checked: Bool = false,
+                           chevron: Bool = false,
+                           destructive: Bool = false,
+                           disabled: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            tapHaptic(); action()
+        } label: {
+            HStack(spacing: 12) {
+                if let icon {
+                    Image(systemName: icon).font(.title3)
+                        .frame(width: 26)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body)
+                        .foregroundColor(destructive ? .red
+                                         : .primary)
+                    if let subtitle {
+                        Text(subtitle).font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+                if checked {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                }
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 20)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+            .opacity(disabled ? 0.4 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+    }
+
+    private func closeOptionPanel() {
+        withAnimation(chromeAnimation) { optionPanel = nil }
+    }
+
+    /// … 更多选单：缩窄约屏宽 58%、右边缘与 … 对齐、
+    /// 从 … 下方浮出。顶部左投屏右小窗、五星居中、
+    /// 影片详情/报告问题行（dd 式，build 57 设计）。
+    private var morePanel: some View {
+        FloatingPanel(title: "更多选单",
+                      maxWidth: 320, widthFraction: 0.58,
+                      trailingAnchored: true, topAnchored: true,
+                      anchorFrame: moreButtonFrame,
+                      preferredContentHeight: 264,
+                      onClose: { optionPanel = nil }) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        if playerShowAirPlay {
+                            Button {
+                                tapHaptic()
+                                closeOptionPanel()
+                                presentRoutePicker()
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "airplayvideo")
+                                        .font(.title2)
+                                        .foregroundColor(
+                                            airPlayActive ? .blue
+                                                          : .primary)
+                                    Text("投屏").font(.subheadline)
+                                        .foregroundColor(.primary)
+                                    Text(airPlayActive ? "已连接"
+                                                       : "未连接")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 76)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("投屏")
+                            .accessibilityValue(airPlayActive
+                                                ? "已连接" : "未连接")
+                        }
+                        Button {
+                            tapHaptic()
+                            guard PiPManager.shared.isSupported
+                            else {
+                                announce("小窗不支持"); return
+                            }
+                            closeOptionPanel()
+                            if useVLC { vlcEngine.togglePiP() }
+                            else { PiPManager.shared.toggle() }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: "pip.enter")
+                                    .font(.title2)
+                                    .foregroundColor(.primary)
+                                Text("小窗").font(.subheadline)
+                                    .foregroundColor(.primary)
+                                Text(PiPManager.shared.isSupported
+                                     ? "画中画" : "不支持")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 76)
+                            .contentShape(Rectangle())
+                            .opacity(PiPManager.shared.isSupported
+                                     ? 1 : 0.4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("小窗播放")
+                        .accessibilityValue(
+                            PiPManager.shared.isSupported
+                            ? "画中画" : "不支持")
+                    }
+                    HStack(spacing: 4) {
+                        ForEach(1...5, id: \.self) { star in
+                            Button {
+                                tapHaptic(); setRating(star)
+                                announce(rating == 0
+                                         ? "已清除评分"
+                                         : "已评\(rating)星")
+                            } label: {
+                                Image(systemName: star <= rating
+                                      ? "star.fill" : "star")
+                                    .font(.title3)
+                                    .foregroundColor(star <= rating
+                                        ? Color(red: 0.96,
+                                                green: 0.71,
+                                                blue: 0.01)
+                                        : .secondary)
+                                    .frame(width: 40, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(star) 星")
+                            .accessibilityAddTraits(
+                                rating == star ? .isSelected : [])
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    Divider().padding(.horizontal, 20)
+                    optionRow(icon: "info.circle",
+                              title: "影片详情",
+                              chevron: true) {
+                        closeOptionPanel()
+                        withAnimation(chromeAnimation) {
+                            showVideoDetail = true
+                        }
+                    }
+                    optionRow(icon: "exclamationmark.bubble",
+                              title: "报告问题",
+                              chevron: true) {
+                        closeOptionPanel()
+                        withAnimation(chromeAnimation) {
+                            showReport = true
+                        }
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    /// 画面适配：模式勾选行 + 画面比例展开行，
+    /// 从顶栏适配按钮下方浮出、缩窄靠右。
+    private var aspectPanel: some View {
+        FloatingPanel(title: "画面适配",
+                      maxWidth: 300, widthFraction: 0.56,
+                      trailingAnchored: true, topAnchored: true,
+                      anchorFrame: topSlotFrame,
+                      preferredContentHeight:
+                        showAspectRatioOptions ? 640 : 272,
+                      onClose: { optionPanel = nil }) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(["适应画面", "填满画面",
+                                   "拉伸填满", "双指缩放"]
+                                    .enumerated()),
+                            id: \.offset) { mode, label in
+                        optionRow(title: label,
+                                  checked: aspectMode == mode) {
+                            aspectMode = mode
+                            closeOptionPanel()
+                        }
+                    }
+                    Divider().padding(.horizontal, 20)
+                    Button {
+                        tapHaptic()
+                        withAnimation(chromeAnimation) {
+                            showAspectRatioOptions.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text("画面比例").font(.body)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text(aspectRatio == "original"
+                                 ? "原始比例" : aspectRatio)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .rotationEffect(.degrees(
+                                    showAspectRatioOptions
+                                    ? 90 : 0))
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if showAspectRatioOptions {
+                        ForEach([("original", "原始比例"),
+                                 ("4:3", "4:3"), ("5:4", "5:4"),
+                                 ("16:9", "16:9"),
+                                 ("16:10", "16:10"),
+                                 ("18:9", "18:9"),
+                                 ("21:9", "21:9"),
+                                 ("2.35:1", "2.35:1")],
+                                id: \.0) { value, label in
+                            optionRow(title: label,
+                                      checked:
+                                        aspectRatio == value) {
+                                aspectRatio = value
+                                closeOptionPanel()
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    /// 顶栏按钮长按替换：同浮动面板，勾选当前占用。
+    private var topSlotReplacePanel: some View {
+        FloatingPanel(title: "替换为",
+                      maxWidth: 280, widthFraction: 0.52,
+                      trailingAnchored: true, topAnchored: true,
+                      anchorFrame: topSlotFrame,
+                      preferredContentHeight: 164,
+                      onClose: { optionPanel = nil }) {
+            VStack(spacing: 0) {
+                optionRow(
+                    icon: "arrow.down.right.and.arrow.up.left.circle",
+                    title: "画面适配",
+                    checked: topSlotAction == "aspect") {
+                    topSlotAction = "aspect"
+                    closeOptionPanel()
+                }
+                optionRow(icon: "airplayvideo", title: "投屏",
+                          checked: topSlotAction == "airplay") {
+                    topSlotAction = "airplay"
+                    closeOptionPanel()
+                }
+                optionRow(icon: "pip.enter", title: "小窗",
+                          checked: topSlotAction == "pip") {
+                    topSlotAction = "pip"
+                    closeOptionPanel()
+                }
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    /// 选集：锚选集按钮上方、按集数自适应高度，
+    /// 集数多封顶滚动、>6 可滑动放大。
     private var episodesPanel: some View {
         FloatingPanel(title: "选集（\(items.count)）",
                       maxWidth: 360, widthFraction: 0.72,
                       trailingAnchored: true,
                       anchorFrame: episodesButtonFrame,
-                      expandable: true,
-                      contentAtTop: episodesAtTop,
-                      onClose: { showEpisodes = false }) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()),
-                                id: \.offset) { i, it in
-                            Button {
-                                tapHaptic()
-                                withAnimation(chromeAnimation) {
-                                    showEpisodes = false
-                                }
-                                if i != index {
-                                    rememberCurrent()
-                                    index = i; load(it)
-                                }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Text("\(i + 1)")
-                                        .foregroundColor(.secondary)
-                                        .monospacedDigit()
-                                        .frame(width: 36,
-                                               alignment: .leading)
-                                    Text(it.title).lineLimit(2)
-                                        .multilineTextAlignment(.leading)
+                      expandable: items.count > 6,
+                      preferredContentHeight:
+                        CGFloat(items.count) * 52 + 8,
+                      onClose: { optionPanel = nil }) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()),
+                            id: \.offset) { i, it in
+                        Button {
+                            tapHaptic()
+                            closeOptionPanel()
+                            if i != index {
+                                rememberCurrent()
+                                index = i; load(it)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(i + 1)")
+                                    .font(.body.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 28)
+                                Text(it.title).font(.body)
+                                    .foregroundColor(i == index
+                                        ? .accentColor : .primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if i == index {
+                                    Image(systemName: "play.fill")
                                         .foregroundColor(
-                                            i == index ? .accentColor
-                                                       : .primary)
-                                    Spacer()
-                                    if i == index {
-                                        Image(systemName: "play.fill")
-                                            .foregroundColor(.accentColor)
-                                    }
+                                            .accentColor)
                                 }
-                                .padding(.horizontal, 20)
-                                .frame(minHeight: 52)
-                                .background(i == index
-                                    ? Color.accentColor.opacity(0.14)
-                                    : Color.clear)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .id(i)
-                            .accessibilityAddTraits(
-                                i == index ? .isSelected : [])
-                            if i < items.count - 1 {
-                                Divider().padding(.leading, 68)
-                            }
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 52)
+                            .background(i == index
+                                ? Color.accentColor.opacity(0.14)
+                                : .clear)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(
+                            i == index ? .isSelected : [])
                     }
-                    .padding(.vertical, 6)
                 }
-                .onScrollGeometryChange(for: Bool.self) {
-                    $0.contentOffset.y <= 1
-                } action: { _, atTop in
-                    episodesAtTop = atTop
-                }
-                .onAppear { proxy.scrollTo(index, anchor: .center) }
+                .padding(.bottom, 8)
             }
+        }
+    }
+
+    /// 倍速：锚 1× 按钮上方、缩窄靠右、勾选当前。
+    private var speedPanel: some View {
+        FloatingPanel(title: "播放速度",
+                      maxWidth: 220, widthFraction: 0.46,
+                      trailingAnchored: true,
+                      anchorFrame: speedButtonFrame,
+                      preferredContentHeight: 320,
+                      onClose: { optionPanel = nil }) {
+            VStack(spacing: 0) {
+                ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2],
+                        id: \.self) { r in
+                    optionRow(
+                        title: String(format: "%g×", r),
+                        checked: speed == r) {
+                        speed = r
+                        if useVLC { vlcEngine.setRate(r) }
+                        else {
+                            player?.rate = isPlaying ? r : 0
+                        }
+                        closeOptionPanel()
+                    }
+                }
+            }
+            .padding(.bottom, 8)
         }
     }
 
@@ -7234,6 +7606,7 @@ struct LivePlayerView: View {
         FloatingPanel(title: "报告播放问题", closeLabel: "取消",
                       maxWidth: 400, widthFraction: 0.82,
                       trailingAnchored: true,
+                      preferredContentHeight: 300,
                       onClose: { showReport = false }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -7244,17 +7617,59 @@ struct LivePlayerView: View {
                              ?? item.url.lastPathComponent)
                             .font(.footnote)
                     }
-                    HStack {
-                        Text("类型")
-                        Spacer()
-                        Picker("", selection: $reportIssue) {
-                            ForEach(["无法播放", "卡顿", "无声音",
-                                     "画面损坏", "无法拖动",
-                                     "字幕/翻译问题", "其他"],
-                                    id: \.self) { Text($0) }
+                    Button {
+                        tapHaptic()
+                        withAnimation(chromeAnimation) {
+                            showReportIssueOptions.toggle()
                         }
-                        .pickerStyle(.menu)
-                        .accessibilityLabel("类型")
+                    } label: {
+                        HStack {
+                            Text("类型").foregroundColor(.primary)
+                            Spacer()
+                            Text(reportIssue)
+                                .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .rotationEffect(.degrees(
+                                    showReportIssueOptions
+                                    ? 90 : 0))
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("类型")
+                    .accessibilityValue(reportIssue)
+                    if showReportIssueOptions {
+                        ForEach(["无法播放", "卡顿", "无声音",
+                                 "画面损坏", "无法拖动",
+                                 "字幕/翻译问题", "其他"],
+                                id: \.self) { issue in
+                            Button {
+                                tapHaptic()
+                                reportIssue = issue
+                                showReportIssueOptions = false
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "checkmark")
+                                        .frame(width: 24)
+                                        .opacity(reportIssue == issue
+                                                 ? 1 : 0)
+                                        .foregroundColor(
+                                            .accentColor)
+                                    Text(issue)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(
+                                reportIssue == issue
+                                ? .isSelected : [])
+                        }
                     }
                     TextField("补充说明（可选）", text: $reportNote)
                         .padding(12)
@@ -7896,6 +8311,9 @@ struct LivePlayerView: View {
             // 上方（bottomTrailing 附近朝向手指）。AI
             // 字幕/字幕设定内容多，略宽（72%/78%，封顶
             // 380/400）仍靠右锚字幕按钮，内部滚动。
+            // Build 58 (Scott 13:59 不用原生): 选项主页
+            // （60%）/AI 字幕（72%）/字幕设定（78%）
+            // 同一浮动毛玻璃面板内切换，风格一致。
             let panelWidth: CGFloat = subtitlePanelPage == 0
                 ? min(340, geo.size.width * 0.60)
                 : subtitlePanelPage == 1
@@ -7924,29 +8342,40 @@ struct LivePlayerView: View {
                     .accessibilityLabel("关闭字幕菜单")
                     .accessibilityAddTraits(.isButton)
                 VStack(spacing: 0) {
-                    if subtitlePanelPage == 0 {
-                        subtitleMainPage
-                    } else {
-                        HStack {
-                            Text(subtitlePanelPage == 1
+                    HStack {
+                            Text(subtitlePanelPage == 0
+                                 ? "字幕"
+                                 : subtitlePanelPage == 1
                                  ? "AI 字幕" : "字幕设定")
                                 .font(.headline)
                             Spacer()
                             Button {
                                 withAnimation(chromeAnimation) {
-                                    subtitlePanelPage = 0
+                                    if subtitlePanelPage == 0 {
+                                        showSubtitleMenu = false
+                                    } else {
+                                        subtitlePanelPage = 0
+                                    }
                                 }
                             } label: {
-                                Image(systemName: "chevron.down")
+                                Image(systemName:
+                                    subtitlePanelPage == 0
+                                    ? "chevron.down"
+                                    : "chevron.left")
                                     .font(.body.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
                                            height: PlayerChrome.minTouchTarget)
                                     .contentShape(Rectangle())
                             }
-                            .accessibilityLabel("返回字幕菜单")
+                            .accessibilityLabel(
+                                subtitlePanelPage == 0
+                                ? "关闭" : "返回字幕菜单")
                         }
                         .padding(.horizontal, 20).padding(.top, 14)
-                        if subtitlePanelPage == 1 {
+                        if subtitlePanelPage == 0 {
+                            subtitleHomePage
+                                .frame(height: 196)
+                        } else if subtitlePanelPage == 1 {
                             subtitleMenu
                                 .frame(maxHeight: max(
                                     180,
@@ -7961,7 +8390,6 @@ struct LivePlayerView: View {
                                         geo.size.height
                                             - panelBottom - 90)))
                         }
-                    }
                 }
                 .frame(width: panelWidth)
                 .floatingPanelStyle()
@@ -7973,33 +8401,36 @@ struct LivePlayerView: View {
             }
         }
     }
-    private func subtitlePanelRow(icon: String, title: String,
-                                  subtitle: String,
-                                  chevron: Bool = true,
-                                  action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.body.weight(.semibold)).frame(width: 24)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body).lineLimit(1)
-                    Text(subtitle).font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                Spacer()
-                if chevron {
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.secondary)
+
+    /// 字幕选项主页（浮动面板内）：AI 字幕/副字幕/
+    /// 字幕设定行，状态副标 + 箭头，同 dd 式。
+    private var subtitleHomePage: some View {
+        VStack(spacing: 0) {
+            optionRow(icon: "sparkles", title: "AI 字幕",
+                      subtitle: subtitlesOnUI ? "已开启"
+                                               : "未开启",
+                      chevron: true) {
+                withAnimation(chromeAnimation) {
+                    subtitlePanelPage = 1
                 }
             }
-            .foregroundColor(.primary)
-            .padding(.horizontal, 20).frame(minHeight: 56)
-            .contentShape(Rectangle())
+            optionRow(icon: "text.bubble",
+                      title: "副字幕",
+                      subtitle: "原文对照",
+                      checked: showOriginalSubtitle) {
+                showOriginalSubtitle.toggle()
+            }
+            optionRow(icon: "textformat.size",
+                      title: "字幕设定",
+                      subtitle: subtitleSizeModeLabel,
+                      chevron: true) {
+                withAnimation(chromeAnimation) {
+                    subtitlePanelPage = 2
+                }
+            }
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
+        .padding(.bottom, 8)
     }
     private var subtitleSizeModeLabel: String {
         let labels = ["小", "中等", "大", "超大", "自定义"]
@@ -8012,37 +8443,6 @@ struct LivePlayerView: View {
         case "serif": return "衬线"
         default: return "系统预设"
         }
-    }
-    private var subtitleMainPage: some View {
-        VStack(spacing: 0) {
-            subtitlePanelRow(
-                icon: "captions.bubble", title: "字幕",
-                subtitle: subtitlesOnUI
-                    ? (pregenCues.isEmpty ? "已开启 · 实时翻译"
-                       : "已开启 · 高精字幕")
-                    : "关闭字幕") {
-                withAnimation(chromeAnimation) { subtitlePanelPage = 1 }
-            }
-            subtitlePanelRow(
-                icon: "text.bubble", title: "副字幕",
-                subtitle: showOriginalSubtitle ? "原文对照 · 开" : "无",
-                chevron: false) {
-                tapHaptic(); showOriginalSubtitle.toggle()
-            }
-            Divider().padding(.horizontal, 20)
-            subtitlePanelRow(
-                icon: "sparkles", title: "AI 字幕",
-                subtitle: subtitlesOnUI ? "已开启" : "未开启") {
-                withAnimation(chromeAnimation) { subtitlePanelPage = 1 }
-            }
-            Divider().padding(.horizontal, 20)
-            subtitlePanelRow(
-                icon: "textformat.size", title: "字幕设定",
-                subtitle: subtitleSizeModeLabel) {
-                withAnimation(chromeAnimation) { subtitlePanelPage = 2 }
-            }
-        }
-        .padding(.vertical, 10)
     }
     // MARK: 字幕设定 style page
     private func styleColor(_ name: String) -> Color {
@@ -8168,12 +8568,10 @@ struct LivePlayerView: View {
                            minus: { subtitleVerticalOffset = max(-60, subtitleVerticalOffset - 2) },
                            plus: { subtitleVerticalOffset = min(60, subtitleVerticalOffset + 2) })
                 Divider().padding(.horizontal, 20).padding(.vertical, 6)
-                Menu {
-                    Picker("字体", selection: $subtitleFontDesign) {
-                        Text("系统预设").tag("default")
-                        Text("圆体").tag("rounded")
-                        Text("等宽").tag("monospaced")
-                        Text("衬线").tag("serif")
+                Button {
+                    tapHaptic()
+                    withAnimation(chromeAnimation) {
+                        showFontOptions.toggle()
                     }
                 } label: {
                     HStack {
@@ -8182,11 +8580,47 @@ struct LivePlayerView: View {
                         Text(subtitleFontLabel)
                             .foregroundColor(.secondary)
                         Image(systemName: "chevron.right")
+                            .rotationEffect(.degrees(
+                                showFontOptions ? 90 : 0))
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(.secondary)
                     }
                     .padding(.horizontal, 20).frame(minHeight: 48)
                     .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("字体")
+                .accessibilityValue(subtitleFontLabel)
+                if showFontOptions {
+                    ForEach([("default", "系统预设"),
+                             ("rounded", "圆体"),
+                             ("monospaced", "等宽"),
+                             ("serif", "衬线")],
+                            id: \.0) { value, label in
+                        Button {
+                            tapHaptic()
+                            subtitleFontDesign = value
+                            showFontOptions = false
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "checkmark")
+                                    .frame(width: 24)
+                                    .opacity(subtitleFontDesign
+                                             == value ? 1 : 0)
+                                    .foregroundColor(.accentColor)
+                                Text(label)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(
+                            subtitleFontDesign == value
+                            ? .isSelected : [])
+                    }
                 }
                 Toggle("粗体", isOn: $subtitleBold)
                     .padding(.horizontal, 20).frame(minHeight: 48)
@@ -9198,9 +9632,10 @@ struct LivePlayerView: View {
     /// outside closes; row actions are the original logic.
     /// Top-bar slot (Scott 2026-12-24 13:26): one spot,
     /// three possible occupants. Tap performs the current
-    /// occupant (画面适配 menu / system route picker /
-    /// manual PiP); long-press opens the native context
-    /// menu anchored at the button to swap the occupant,
+    /// occupant (画面适配 floating panel / system route
+    /// picker / manual PiP); long-press opens the floating
+    /// 替换为 panel anchored at the button to swap the
+    /// occupant (Scott 13:59 不用原生 contextMenu),
     /// persisted in playerTopSlotAction. Manual PiP here is
     /// the same toggle as the … panel entry, so 设置
     /// 「退后台启动小窗」never blocks it.
@@ -9210,6 +9645,8 @@ struct LivePlayerView: View {
             switch topSlotAction {
             case "airplay":
                 Button {
+                    guard Date() > suppressTopSlotTapUntil
+                    else { return }
                     tapHaptic()
                     presentRoutePicker()
                 } label: {
@@ -9235,6 +9672,8 @@ struct LivePlayerView: View {
                 }
             case "pip":
                 Button {
+                    guard Date() > suppressTopSlotTapUntil
+                    else { return }
                     tapHaptic()
                     guard PiPManager.shared.isSupported else {
                         announce("小窗不支持")
@@ -9255,29 +9694,18 @@ struct LivePlayerView: View {
                 .accessibilityValue(PiPManager.shared.isSupported
                                     ? "画中画" : "不支持")
             default:
-                // dd 画面适配 menu (Scott 2026-12-24):
-                // native Menu with checkmarked mode +
-                // 画面比例 submenu, persisted choices.
-                Menu {
-                    Picker("画面适配", selection: $aspectMode) {
-                        Text("适应画面").tag(0)
-                        Text("填满画面").tag(1)
-                        Text("拉伸填满").tag(2)
-                        Text("双指缩放").tag(3)
-                    }
-                    Divider()
-                    Menu("画面比例") {
-                        Picker("画面比例",
-                               selection: $aspectRatio) {
-                            Text("原始比例").tag("original")
-                            Text("4:3").tag("4:3")
-                            Text("5:4").tag("5:4")
-                            Text("16:9").tag("16:9")
-                            Text("16:10").tag("16:10")
-                            Text("18:9").tag("18:9")
-                            Text("21:9").tag("21:9")
-                            Text("2.35:1").tag("2.35:1")
-                        }
+                // dd 画面适配 (Scott 2026-12-24): floating
+                // panel with checkmarked mode + 画面比例
+                // expansion, persisted choices (13:59
+                // 不用原生 Menu).
+                Button {
+                    guard Date() > suppressTopSlotTapUntil
+                    else { return }
+                    tapHaptic()
+                    withAnimation(chromeAnimation) {
+                        showSubtitleMenu = false
+                        optionPanel = optionPanel == .aspect
+                            ? nil : .aspect
                     }
                 } label: {
                     Image(systemName: aspectMode == 1
@@ -9296,15 +9724,23 @@ struct LivePlayerView: View {
                 .accessibilityValue(aspectModeLabel)
             }
         }
-        .contextMenu {
-            Picker("替换为", selection: $topSlotAction) {
-                Label("画面适配",
-                      systemImage: "arrow.down.right.and.arrow.up.left.circle")
-                    .tag("aspect")
-                Label("投屏", systemImage: "airplayvideo")
-                    .tag("airplay")
-                Label("小窗", systemImage: "pip.enter")
-                    .tag("pip")
+        .onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .global)
+        } action: { topSlotFrame = $0 }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            tapHaptic()
+            suppressTopSlotTapUntil =
+                Date().addingTimeInterval(1)
+            withAnimation(chromeAnimation) {
+                showSubtitleMenu = false
+                optionPanel = .topSlot
+            }
+        }
+        .accessibilityActions {
+            Button("替换顶栏按钮") {
+                withAnimation(chromeAnimation) {
+                    optionPanel = .topSlot
+                }
             }
         }
         .onChange(of: topSlotAction) { _, new in
@@ -9354,202 +9790,6 @@ struct LivePlayerView: View {
             .contains { $0.portType == .airPlay }
     }
     @ViewBuilder
-    private func moreMenuOverlay(topInset: CGFloat) -> some View {
-        GeometryReader { geo in
-            // Anchor to the … button's measured frame so the
-            // panel hugs the right edge under it in both
-            // orientations; fallback = top bar's known layout
-            // (12pt side padding, 8 + 44pt bar, 6pt gap) if
-            // the frame was never captured.
-            let geoFrame = geo.frame(in: .global)
-            let anchorTrailing = moreButtonFrame == .zero
-                ? 12
-                : max(0, geoFrame.maxX - moreButtonFrame.maxX)
-            let anchorTop = moreButtonFrame == .zero
-                ? topInset + PlayerChrome.topPadding
-                    + PlayerChrome.minTouchTarget + 6
-                : max(0, moreButtonFrame.maxY - geoFrame.minY + 6)
-            ZStack(alignment: .topTrailing) {
-                Color.black.opacity(0.25)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(chromeAnimation) {
-                            showMoreMenu = false
-                        }
-                    }
-                    .accessibilityLabel("关闭更多选单")
-                    .accessibilityAddTraits(.isButton)
-                    .transition(.opacity)
-                VStack(alignment: .leading, spacing: 0) {
-                    // dd top row (Scott 2026-12-24): two big
-                    // entries, icon over label -- 投屏 left,
-                    // 评分 right (centred alone when the
-                    // 投屏 switch is off). The route picker
-                    // itself overlays the 投屏 entry at near-
-                    // zero opacity so the system picker opens
-                    // reliably from inside the panel; active
-                    // state turns our icon/label blue.
-                    HStack(alignment: .top, spacing: 0) {
-                        if playerShowAirPlay {
-                            ZStack {
-                                VStack(spacing: 6) {
-                                    Image(systemName: "airplayvideo")
-                                        .font(.title3.weight(.semibold))
-                                    Text("投屏")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(airPlayActive ? "已连接" : "未连接")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                .foregroundColor(airPlayActive
-                                                 ? .blue : .primary)
-                                AirPlayButton()
-                                    .opacity(0.01)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 84)
-                            .contentShape(Rectangle())
-                            .accessibilityLabel("投屏")
-                            .accessibilityValue(airPlayActive
-                                                ? "已连接" : "未连接")
-                        }
-                        // 小窗 entry always shows top-right
-                        // (Scott 2026-12-24 「小窗呢」+「设置
-                        // 里是退后台启动小窗的开关，这里是
-                        // 如果关了手动启动」): the settings
-                        // switch only governs auto-start on
-                        // backgrounding, so this entry never
-                        // hides, never shows 已关闭, and a
-                        // tap manually starts PiP directly
-                        // without touching the switch.
-                        // Unsupported devices show 不支持.
-                        Button {
-                            tapHaptic()
-                            guard PiPManager.shared.isSupported else { return }
-                            withAnimation(chromeAnimation) {
-                                showMoreMenu = false
-                            }
-                            if useVLC { vlcEngine.togglePiP() }
-                            else { PiPManager.shared.toggle() }
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: "pip.enter")
-                                    .font(.title3.weight(.semibold))
-                                Text("小窗")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(PiPManager.shared.isSupported
-                                     ? "画中画" : "不支持")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .foregroundColor(PiPManager.shared.isSupported
-                                             ? .primary : .secondary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 84)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("小窗播放")
-                        .accessibilityValue(PiPManager.shared.isSupported
-                                            ? "画中画" : "不支持")
-                    }
-                    .padding(.top, 14).padding(.bottom, 6)
-                    .onAppear { refreshAirPlayActive() }
-                    .onReceive(NotificationCenter.default.publisher(
-                        for: AVAudioSession.routeChangeNotification)) { _ in
-                        refreshAirPlayActive()
-                    }
-                    // Five stars centred at fixed size:
-                    // 5x40 + 4x4 spacing = 216pt, inside the
-                    // narrowed panel (~218pt even on a 375pt
-                    // phone) with no compression.
-                    HStack(spacing: 4) {
-                        ForEach(1...5, id: \.self) { star in
-                            Button {
-                                tapHaptic()
-                                let newValue = (rating == star) ? 0 : star
-                                setRating(star)
-                                announce(newValue == 0
-                                         ? "已清除评分"
-                                         : "已评\(newValue)星")
-                            } label: {
-                                Image(systemName: star <= rating ? "star.fill" : "star")
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundColor(star <= rating ? .primary : .secondary)
-                                    .frame(width: 40,
-                                           height: PlayerChrome.minTouchTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(star) 星")
-                            .accessibilityAddTraits(rating == star ? .isSelected : [])
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.bottom, 8)
-                    Divider().padding(.horizontal, 20)
-                    Button {
-                        tapHaptic()
-                        withAnimation(chromeAnimation) {
-                            showMoreMenu = false
-                            showVideoDetail = true
-                        }
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "info.circle")
-                                .font(.body.weight(.semibold)).frame(width: 24)
-                            Text("影片详情").font(.body)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundColor(.secondary)
-                        }
-                        .foregroundColor(.primary)
-                        .padding(.horizontal, 20)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        tapHaptic()
-                        withAnimation(chromeAnimation) {
-                            showMoreMenu = false
-                            showReport = true
-                        }
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "exclamationmark.bubble")
-                                .font(.body.weight(.semibold)).frame(width: 24)
-                            Text("报告问题").font(.body)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundColor(.secondary)
-                        }
-                        .foregroundColor(.primary)
-                        .padding(.horizontal, 20)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 10)
-                // Narrowed (Scott 2026-12-24): ~58% of the
-                // screen width, capped at 320pt so landscape
-                // stays a corner menu, not a slab. 投屏+小窗
-                // still sit side by side (~109pt each on a
-                // 375pt phone).
-                .frame(width: min(320, geo.size.width * 0.58))
-                .floatingPanelStyle()
-                .padding(.trailing, anchorTrailing)
-                .padding(.top, anchorTop)
-                .transition(.scale(scale: 0.85,
-                                   anchor: .topTrailing)
-                    .combined(with: .opacity))
-            }
-        }
-    }
     /// Build 56: custom scrub bar. The system Slider thumb
     /// rendered as a huge white capsule on iOS 27 (Scott
     /// screenshot); this is a 4pt track + 14pt knob with a

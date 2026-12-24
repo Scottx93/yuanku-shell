@@ -318,6 +318,8 @@ final class WebBridge: ObservableObject {
 struct ContentView: View {
     @AppStorage("serverURL") private var serverURL: String = ""  // first run: user enters own server (no personal default)
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+    @AppStorage("showFilesTab") private var showFilesTab: Bool = true
+    @AppStorage("showTasksTab") private var showTasksTab: Bool = true
     @Environment(\.colorScheme) private var systemScheme
     private var preferredScheme: ColorScheme? {
         switch appearanceMode {
@@ -483,14 +485,18 @@ struct ContentView: View {
             // Build 49 (Scott): bottom SMB renamed 文件;
             // added SMB / 本机文件夹 / 本机文档 / 下载 /
             // 相册 all live inside it, no per-source tabs.
+            if showFilesTab {
             Tab("文件", systemImage: "folder.fill", value: ShellTab.files) {
                 FilesTabView { url, list in playlist = list; playerURL = url }
             }
+            }
+            if showTasksTab {
             Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
                 GenerationTasksView(onBrowseLibrary: { selectedTab = .library })
             }
             .badge(pregenManager.taskBadgeText.map { Text($0) })
             .accessibilityLabel(Text(pregenManager.taskBadgeText.map { "任务，任务进度 \($0)" } ?? "任务"))
+            }
             Tab("设置", systemImage: "gearshape.fill", value: ShellTab.settings) {
             SettingsTabView(serverURL: $serverURL, bridge: bridge) {
                 AppLog.write("server", "reload from settings url=\(serverURL)")
@@ -505,6 +511,12 @@ struct ContentView: View {
                 Color.clear
             }
             .accessibilityLabel(Text("新增储存位置"))
+        }
+        .onChange(of: showFilesTab) { _, on in
+            if !on && selectedTab == .files { selectedTab = .library }
+        }
+        .onChange(of: showTasksTab) { _, on in
+            if !on && selectedTab == .tasks { selectedTab = .library }
         }
         .onChange(of: selectedTab) { tab in
             if tab == .add {
@@ -1039,21 +1051,17 @@ struct SettingsTabView: View {
     // precache logic keeps running with its stored defaults;
     // it is simply no longer managed from Settings.
     @ObservedObject private var persistentImages = PersistentImageCache.shared
-    // Scott 2026-12-24 13:13 「该折叠的要折叠」: only the
-    // common groups (外观/界面方向 always visible, 字幕/播放)
-    // start expanded; every low-frequency group below
-    // (播放器按钮, 其他=缓存管理+App 日志, 媒体服务器/源库
-    // and its 媒体来源/数据备份/Muse subgroups) starts
-    // folded, tap title to expand (chevron + animation).
-    @State private var showSubtitleSettings = true
-    @State private var showPlaybackSettings = true
-    @State private var showOtherSettings = false
+    // Build 58 dd 式设置: groups are subpages; only the
+    // in-page sub-folds below （媒体来源/数据备份/Muse
+    // 说明/播放器按钮） still fold in place, default shut.
     @State private var showMediaSources = false
     @State private var showDataBackup = false
     @State private var showMuseGuide = false
     // 播放组内「播放器按钮」11 个显隐开关的子折叠，默认收起。
     @State private var showPlayerButtonSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+    @AppStorage("showFilesTab") private var showFilesTab: Bool = true
+    @AppStorage("showTasksTab") private var showTasksTab: Bool = true
     @AppStorage("interfaceOrientationMode") private var interfaceOrientationMode: String = "portrait"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
@@ -1102,7 +1110,6 @@ struct SettingsTabView: View {
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
-    @State private var showYuanKuSettings = false
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1169,486 +1176,80 @@ struct SettingsTabView: View {
         // 字幕 one card, 播放 one card (expanded content
         // stays inside it), App 日志 its own card; expanded
         // rows indent to their group title.
+        // Build 58 dd 式设置 (Scott 2026-12-24 预览第 10 区
+        // 确认方向, 本地待确认未编译): 顶部「偏好设定」白色
+        // 大圆角卡四宫格 (播放设定/AI字幕/外观/缓存管理),
+        // 下方「更多」列表 (一般/媒体服务器/隐私保护/
+        // 日志与反馈/关于源库)。下载不在设置 (在文件页),
+        // 不放下载行; 问题反馈改名日志与反馈 (导出日志/
+        // 查看日志)。全部原有功能保留一次: 字幕开关与
+        // 服务端音频抽取在一般, 字幕管理/端侧模型在
+        // AI字幕, 账号/用户管理与 Muse 说明在隐私保护,
+        // 服务器/来源/备份在媒体服务器, 版本/许可在关于。
+        // 资源库排版不变; 底色仍与资源库一致。
         List {
             Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        SettingsGlyph(systemName: "circle.lefthalf.filled")
-                        Text("外观").font(.headline)
+                HStack(spacing: 0) {
+                    settingsGridItem(title: "播放设定",
+                                     systemName: "play.rectangle") {
+                        settingsSubpage("播放设定") {
+                            Section { playbackSettingsContent }
+                        }
                     }
-                    SettingsSegmentedControl(
-                        options: [("system", "跟随系统"),
-                                  ("light", "浅色"),
-                                  ("dark", "夜间")],
-                        selection: $appearanceMode,
-                        accessibilityLabel: "外观模式")
-                }
-                .padding(.vertical, 6)
-
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        SettingsGlyph(systemName: "rotate.right")
-                        Text("界面方向").font(.headline)
+                    settingsGridItem(title: "AI字幕",
+                                     systemName: "captions.bubble") {
+                        settingsSubpage("AI字幕") {
+                            Section { aiSubtitleSettingsContent }
+                        }
                     }
-                    SettingsSegmentedControl(
-                        options: [("gravity", "自动旋转"),
-                                  ("portrait", "竖屏"),
-                                  ("landscape", "横屏")],
-                        selection: $interfaceOrientationMode,
-                        accessibilityLabel: "界面方向")
-                    .onChange(of: interfaceOrientationMode) { _, _ in
-                        OrientationManager.settingChanged()
+                    settingsGridItem(title: "外观",
+                                     systemName: "circle.lefthalf.filled") {
+                        settingsSubpage("外观") {
+                            Section { appearanceSettingsContent }
+                        }
+                    }
+                    settingsGridItem(title: "缓存管理",
+                                     systemName: "internaldrive") {
+                        settingsSubpage("缓存管理") {
+                            Section { cacheSettingsContent }
+                        }
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 10)
             } header: {
-                Text("客户端")
+                Text("偏好设定")
             }
 
             Section {
-                collapsibleHeader(title: "字幕",
-                                  subtitle: "",
-                                  expanded: showSubtitleSettings,
-                                  systemName: "captions.bubble.fill") {
-                    withAnimation(reduceMotion ? nil : .default) {
-                        showSubtitleSettings.toggle()
+                settingsNavRow(title: "一般", systemName: "slider.horizontal.3") {
+                    settingsSubpage("一般") {
+                        Section { generalSettingsContent }
                     }
                 }
-
-                if showSubtitleSettings {
-                    Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                        .font(.body).settingsExpandedRow()
-                        .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
-                    Toggle("原文对照", isOn: $showOriginalSubtitle)
-                        .font(.body).settingsExpandedRow()
-                        .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
-                    Button { showPregenManage = true } label: {
-                        HStack(spacing: 12) {
-                            Text("字幕管理").font(.body).foregroundColor(.primary)
-                            Spacer()
-                            SettingsChevron()
-                        }
-                        .settingsExpandedRow()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("管理本机已生成的字幕")
-                    Button { showAISubtitles = true } label: {
-                        HStack(spacing: 12) {
-                            Text("端侧翻译模型").font(.body).foregroundColor(.primary)
-                            Spacer()
-                            SettingsChevron()
-                        }
-                        .settingsExpandedRow()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("管理识别与翻译模型")
-                }
-            }
-
-            Section {
-                collapsibleHeader(title: "播放",
-                                  subtitle: "",
-                                  expanded: showPlaybackSettings,
-                                  systemName: "play.fill") {
-                    withAnimation(reduceMotion ? nil : .default) {
-                        showPlaybackSettings.toggle()
+                settingsNavRow(title: "媒体服务器", systemName: "server.rack",
+                               subtitle: serverURL.isEmpty ? "未添加" : serverURL) {
+                    settingsSubpage("媒体服务器") {
+                        Section { mediaServerSettingsContent }
                     }
                 }
-
-                if showPlaybackSettings {
-                    // Order inside the 播放 card: the two 小窗
-                    // switches first, then the 播放器按钮 fold
-                    // (the name appears once -- no grey group
-                    // title above it, no count label), then
-                    // 快退时长 above 快进时长. 缓存管理 moved
-                    // to the folded 其他 card below.
-                    VStack(alignment: .leading, spacing: 3) {
-                        // Scott 2026-12-24: this switch is
-                        // ONLY 退后台自动启动. Off never
-                        // hides the 更多选单 小窗 entry and
-                        // never blocks/stops a manual start
-                        // from there; it only stops the
-                        // video floating by itself when the
-                        // app backgrounds. Task PiP separate.
-                        Toggle("退后台启动小窗", isOn: $videoPiPEnabled)
-                            .font(.body)
-                            .sensoryFeedback(.selection, trigger: videoPiPEnabled)
-                            .onChange(of: videoPiPEnabled) { _, _ in
-                                // Refresh the AVPlayer auto-
-                                // from-inline flag live; VLC
-                                // reads the default in its
-                                // auto-start guard. A window
-                                // already floating (manual)
-                                // is left alone.
-                                PiPManager.shared.refreshAutoStartSetting()
-                            }
-                        Text("关闭后不自动开小窗；更多选单（或顶栏替换为小窗时）仍可手动启动。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    .settingsExpandedRow()
-                    .padding(.vertical, 6)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Toggle("任务小窗", isOn: $pregenPiPEnabled)
-                            .font(.body)
-                            .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
-                            .onChange(of: pregenPiPEnabled) { _, on in
-                                PregenManager.shared.autoPiPToggleChanged(enabled: on)
-                            }
-                        Text("关闭后切后台会中断生成与下载。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    .settingsExpandedRow()
-                    .padding(.vertical, 6)
-                    // 按钮显隐开关折叠进「播放器按钮」子组，
-                    // 默认收起，无数量标签。
-                    Button {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showPlayerButtonSettings.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text("播放器按钮")
-                                .font(.body)
-                                .foregroundColor(.primary)
-                            Spacer()
-                            SettingsChevron(expanded: showPlayerButtonSettings)
-                        }
-                        .settingsExpandedRow()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("播放器按钮")
-                    .accessibilityValue(showPlayerButtonSettings ? "已展开" : "已收起")
-                    .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
-                    if showPlayerButtonSettings {
-                    Toggle("投屏入口", isOn: $playerShowAirPlay)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowAirPlay)
-                    Toggle("画面适配按钮（顶栏位置）", isOn: $playerShowAspect)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowAspect)
-                    Text("长按顶栏该按钮可替换为投屏或小窗，再长按换回；此开关控制该位置显隐，「投屏入口」只控制更多选单里的投屏。")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .padding(.leading, 58).settingsRow()
-                    Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
-                    Toggle("选集按钮", isOn: $playerShowEpisodes)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowEpisodes)
-                    Toggle("倍速按钮", isOn: $playerShowSpeed)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowSpeed)
-                    Toggle("下一集按钮", isOn: $playerShowNext)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowNext)
-                    Toggle("锁定按钮", isOn: $playerShowLock)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowLock)
-                    Toggle("旋转按钮", isOn: $playerShowRotate)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowRotate)
-                    Toggle("更多选单", isOn: $playerShowMore)
-                        .font(.body).padding(.leading, 58).settingsRow()
-                        .sensoryFeedback(.selection, trigger: playerShowMore)
-                    }
-                    SeekDurationRow(title: "快退时长",
-                                    selection: seekBackwardBinding)
-                        .settingsExpandedRow()
-                        .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
-                    SeekDurationRow(title: "快进时长",
-                                    selection: seekForwardBinding)
-                        .settingsExpandedRow()
-                        .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
-                }
-            }
-
-            // Low-frequency card, folded by default:
-            // 缓存管理 + App 日志 behind one 其他 title
-            // (subtitle names both so they stay findable).
-            Section {
-                collapsibleHeader(title: "其他",
-                                  subtitle: "缓存管理、App 日志",
-                                  expanded: showOtherSettings,
-                                  systemName: "ellipsis.circle.fill") {
-                    withAnimation(reduceMotion ? nil : .default) {
-                        showOtherSettings.toggle()
+                settingsNavRow(title: "隐私保护", systemName: "lock.shield") {
+                    settingsSubpage("隐私保护") {
+                        Section { privacySettingsContent }
                     }
                 }
-
-                if showOtherSettings {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("缓存管理")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundColor(.secondary)
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("持久图片").font(.body).foregroundColor(.primary)
-                                if !persistentImages.detailText.isEmpty {
-                                    Text(persistentImages.detailText)
-                                        .font(.footnote).foregroundColor(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Text(persistentImages.usageText)
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                    }
-                    .settingsExpandedRow()
-                    .padding(.vertical, 6)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
-                    .onAppear {
-                        persistentImages.start(serverURL: serverURL)
-                        persistentImages.refreshUsage()
-                    }
-                    Button("清理持久图片", role: .destructive) {
-                        confirmClearPersistentImages = true
-                    }
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .settingsExpandedRow()
-                    Button { showAppLog = true } label: {
-                        HStack(spacing: 12) {
-                            Text("App 日志").font(.body).foregroundColor(.primary)
-                            Spacer()
-                            SettingsChevron()
-                        }
-                        .settingsExpandedRow()
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Section {
-                collapsibleHeader(title: "源库",
-                                  subtitle: serverURL.isEmpty ? "未添加 · 点开设置服务器地址" : serverURL,
-                                  expanded: showYuanKuSettings,
-                                  logoImage: true) {
-                    withAnimation(reduceMotion ? nil : .default) {
-                        showYuanKuSettings.toggle()
+                settingsNavRow(title: "日志与反馈", systemName: "doc.text") {
+                    settingsSubpage("日志与反馈") {
+                        Section { logFeedbackContent }
                     }
                 }
-
-                if showYuanKuSettings {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("源库服务器地址").font(.body.weight(.semibold))
-                        TextField("如 192.168.1.10:8765", text: $draft)
-                            .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
-                            .textContentType(.URL)
-                            .accessibilityLabel("源库服务器地址")
-                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
-                        HStack {
-                            Button("清除") { draft = "" }
-                                .higTextTapTarget()
-                                .accessibilityLabel("清除服务器地址输入")
-                            Spacer()
-                            Button("保存") { serverURL = ServerSettingsView.normalize(draft); onSave() }
-                                .font(.body.weight(.semibold))
-                                .higTextTapTarget()
-                        }
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
-
-                    // Build 44: protocol 0.3 server-side audio
-                    // extraction for pregeneration; off falls
-                    // back to local extraction.
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
-                            .font(.body)
-                            .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
-                        Text("关闭后改在本机抽取。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
-                        if meName.isEmpty {
-                            Text("登录资源库后显示。").font(.footnote).foregroundColor(.secondary)
-                        } else {
-                            Text("当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
-                                .font(.footnote).foregroundColor(.secondary)
-                            Button(meRole == "admin" ? "用户管理 ›" : "账号设置 ›") { showUserMgmt = true }
-                                .font(.body.weight(.semibold))
-                                .higTextTapTarget()
-                        }
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
-
-
-                    // 服务端媒体来源 (user 2026-12-21 设置分大类):
-                    // 来源文件夹与重新扫描在服务端。
-                    settingsSubFoldHeader(title: "媒体来源",
-                                          expanded: showMediaSources) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showMediaSources.toggle()
-                        }
-                    }
-                    .padding(.leading, 42)
-                    if showMediaSources {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if meRole != "user" {
-                        Text("来源文件夹").font(.subheadline.weight(.semibold))
-                        if sources.isEmpty {
-                            Text("暂无来源文件夹。").font(.footnote).foregroundColor(.secondary)
-                        }
-                        ForEach(sources, id: \.self) { src in
-                            HStack {
-                                Text(src).font(.footnote).lineLimit(2)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    sourceToRemove = src
-                                    confirmRemoveSource = true
-                                } label: {
-                                    Image(systemName: "minus.circle.fill")
-                                        .foregroundColor(.red)
-                                        .frame(width: 44, height: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("删除来源文件夹，\(src)")
-                            }
-                        }
-                        HStack {
-                            TextField("如 <视频目录>", text: $newSource)
-                                .autocapitalization(.none).disableAutocorrection(true)
-                                .accessibilityLabel("新增来源文件夹路径")
-                                .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
-                            Button("添加") {
-                                let v = newSource.trimmingCharacters(in: .whitespaces)
-                                guard !v.isEmpty else { return }
-                                Task { if await addSource(v) { newSource = "" } }
-                            }
-                            .higTextTapTarget()
-                        }
-                        Button(rescanning ? "扫描中…" : "重新扫描") { Task { await rescan() } }
-                            .disabled(rescanning)
-                            .buttonStyle(.borderless)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                        if !rescanMsg.isEmpty { Text(rescanMsg).font(.footnote).foregroundColor(.secondary) }
-                        }
-                        if meRole == "user" {
-                            Text("由管理员管理。").font(.footnote).foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
-                    }
-
-                    if meRole != "user" {
-                    settingsSubFoldHeader(title: "数据备份",
-                                          expanded: showDataBackup) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showDataBackup.toggle()
-                        }
-                    }
-                    .padding(.leading, 42)
-                    if showDataBackup {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !backupInfo.isEmpty {
-                            Text(backupInfo).font(.footnote).foregroundColor(.secondary)
-                        }
-                        HStack {
-                            Button("备份到本地") { Task { await backup() } }
-                                .disabled(backupProgress != nil)
-                                .higTextTapTarget()
-                            Spacer()
-                            Button("下载备份") { Task { await downloadBackup() } }
-                                .disabled(backupName.isEmpty || backupProgress != nil)
-                                .higTextTapTarget()
-                            if let backupDownloadURL {
-                                ShareLink(item: backupDownloadURL) { Text("分享备份") }
-                                    .higTextTapTarget()
-                                    .accessibilityLabel("分享备份文件")
-                            }
-                        }
-                        if let backupProgress {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ProgressView(value: backupProgress, total: 1.0)
-                                    .tint(.accentColor)
-                                Text("\(backupStage) \(Int(backupProgress * 100))%")
-                                    .font(.footnote).foregroundColor(.secondary)
-                            }
-                        }
-                        Text("含图片、评价、标签、封面。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
-                    }
-                    }
-
-                    settingsSubFoldHeader(title: "如何用 Muse 操作",
-                                          expanded: showMuseGuide) {
-                        withAnimation(reduceMotion ? nil : .default) {
-                            showMuseGuide.toggle()
-                        }
-                    }
-                    .padding(.leading, 42)
-                    if showMuseGuide {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("尖括号换成你自己的。")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Button(guideCopied ? "已复制" : "复制说明") {
-                            UIPasteboard.general.string = museGuideText
-                            guideCopied = true
-                        }
-                        .font(.body.weight(.semibold))
-                        .higTextTapTarget()
-                        .sensoryFeedback(.success, trigger: guideCopied)
-                        DisclosureGroup("查看说明全文") {
-                            Text(museGuideText)
-                                .font(.footnote)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .font(.body).frame(minHeight: 44)
-                    }
-                    .padding(.leading, 42)
-                    .padding(.vertical, 6)
+                settingsNavRow(title: "关于源库", systemName: "info.circle",
+                               subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")") {
+                    settingsSubpage("关于源库") {
+                        Section { aboutSettingsContent }
                     }
                 }
             } header: {
-                Text("媒体服务器")
-            }
-
-            Section {
-                HStack(spacing: 6) {
-                    Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
-                        .higTextTapTarget()
-                        .onTapGesture {
-                            let now = Date()
-                            if let last = lastVersionTap, now.timeIntervalSince(last) <= 2 {
-                                versionTapCount += 1
-                            } else {
-                                versionTapCount = 1
-                            }
-                            lastVersionTap = now
-                            if versionTapCount >= 4 {
-                                versionTapCount = 0
-                                lastVersionTap = nil
-                                if reduceMotion {
-                                    showDavidAnthony = true
-                                } else {
-                                    withAnimation(.easeInOut(duration: 0.25)) {
-                                        showDavidAnthony = true
-                                    }
-                                }
-                            }
-                        }
-                    Text("·")
-                    Button("开源许可") { showLicenses = true }
-                        .buttonStyle(.plain)
-                        .higTextTapTarget()
-                }
-                .font(.footnote).foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
+                Text("更多")
             }
         }
         .listStyle(.insetGrouped)
@@ -1737,6 +1338,578 @@ struct SettingsTabView: View {
                 .transition(.opacity)
             }
         }
+    }
+
+
+    // MARK: - dd 式设置子页 (build 58 本地, 待 Scott 确认)
+
+    private func settingsGridItem<Destination: View>(
+        title: String, systemName: String,
+        @ViewBuilder destination: @escaping () -> Destination
+    ) -> some View {
+        NavigationLink(destination: destination) {
+            VStack(spacing: 8) {
+                Image(systemName: systemName)
+                    .font(.system(size: 24, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(height: 30)
+                Text(title).font(.subheadline)
+                    .foregroundStyle(.primary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 64)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .navigationLinkIndicatorVisibility(.hidden)
+        .accessibilityLabel(title)
+    }
+
+    private func settingsNavRow<Destination: View>(
+        title: String, systemName: String, subtitle: String = "",
+        @ViewBuilder destination: @escaping () -> Destination
+    ) -> some View {
+        NavigationLink(destination: destination) {
+            HStack(spacing: 12) {
+                SettingsGlyph(systemName: systemName)
+                Text(title).font(.body).foregroundStyle(.primary)
+                Spacer()
+                if !subtitle.isEmpty {
+                    Text(subtitle).font(.footnote)
+                        .foregroundStyle(.secondary).lineLimit(1)
+                }
+                SettingsChevron()
+            }
+            .settingsRow()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .navigationLinkIndicatorVisibility(.hidden)
+        .accessibilityLabel(subtitle.isEmpty ? title : "\(title)，\(subtitle)")
+    }
+
+    private func settingsSubpage<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        List { content() }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(18)
+            .contentMargins(.bottom, 104, for: .scrollContent)
+            .navigationTitle(title)
+            .yuankuPageBackground()
+            .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder private var appearanceSettingsContent: some View {
+// dd 外观子页 (Scott 2026-12-24 预览第 10 区):
+// 浅色/夜间/跟随系统大胶囊 (图标+字), 软件语言
+// 胶囊行 (跟随系统, 无假选择), 界面方向, 菜单栏
+// 开关 (文件/任务真开关; 资源库/设置常显防锁死)。
+// App 图标保持现状, 不做选择。
+VStack(alignment: .leading, spacing: 12) {
+    HStack(spacing: 2) {
+        ForEach(Array([("light", "浅色", "sun.max"),
+                       ("dark", "夜间", "moon"),
+                       ("system", "跟随系统", "circle.lefthalf.filled")]
+                      .enumerated()), id: \.offset) { _, opt in
+            let selected = appearanceMode == opt.0
+            Button {
+                withAnimation(reduceMotion ? nil
+                              : .easeInOut(duration: 0.18)) {
+                    appearanceMode = opt.0
+                }
+            } label: {
+                VStack(spacing: 5) {
+                    Image(systemName: opt.2)
+                        .font(.system(size: 20, weight: .regular))
+                    Text(opt.1)
+                        .font(.subheadline.weight(selected ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(selected ? .primary : .secondary)
+                .frame(maxWidth: .infinity, minHeight: 58)
+                .background {
+                    if selected {
+                        Capsule(style: .continuous)
+                            .fill(Color(.tertiarySystemFill))
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(opt.1)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+    .padding(4)
+    .overlay(Capsule(style: .continuous)
+        .stroke(Color(.separator), lineWidth: 1))
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("外观模式")
+}
+.padding(.vertical, 6)
+
+VStack(alignment: .leading, spacing: 10) {
+    Text("软件语言").font(.footnote.weight(.semibold))
+        .foregroundColor(.secondary)
+    HStack(spacing: 12) {
+        Image(systemName: "globe")
+            .font(.system(size: 18, weight: .regular))
+            .foregroundStyle(.primary)
+            .accessibilityHidden(true)
+        Text("跟随系统").font(.body)
+        Spacer()
+    }
+    .padding(.horizontal, 16)
+    .frame(minHeight: 52)
+    .overlay(Capsule(style: .continuous)
+        .stroke(Color(.separator), lineWidth: 1))
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("软件语言，跟随系统")
+}
+.padding(.vertical, 6)
+
+VStack(alignment: .leading, spacing: 12) {
+    HStack(spacing: 12) {
+        SettingsGlyph(systemName: "rotate.right")
+        Text("界面方向").font(.headline)
+    }
+    SettingsSegmentedControl(
+        options: [("gravity", "自动旋转"),
+                  ("portrait", "竖屏"),
+                  ("landscape", "横屏")],
+        selection: $interfaceOrientationMode,
+        accessibilityLabel: "界面方向")
+    .onChange(of: interfaceOrientationMode) { _, _ in
+        OrientationManager.settingChanged()
+    }
+}
+.padding(.vertical, 6)
+
+VStack(alignment: .leading, spacing: 0) {
+    Text("菜单栏").font(.footnote.weight(.semibold))
+        .foregroundColor(.secondary)
+        .padding(.bottom, 6)
+    Toggle("资源库", isOn: .constant(true))
+        .font(.body).settingsRow().disabled(true)
+    Toggle("文件", isOn: $showFilesTab)
+        .font(.body).settingsRow()
+        .sensoryFeedback(.selection, trigger: showFilesTab)
+    Toggle("任务", isOn: $showTasksTab)
+        .font(.body).settingsRow()
+        .sensoryFeedback(.selection, trigger: showTasksTab)
+    Toggle("设置", isOn: .constant(true))
+        .font(.body).settingsRow().disabled(true)
+    Text("资源库与设置常显，避免找不到入口。")
+        .font(.footnote).foregroundColor(.secondary)
+}
+.padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var generalSettingsContent: some View {
+    Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
+        .font(.body).settingsExpandedRow()
+        .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
+    Toggle("原文对照", isOn: $showOriginalSubtitle)
+        .font(.body).settingsExpandedRow()
+        .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
+    // Build 44: protocol 0.3 server-side audio
+    // extraction for pregeneration; off falls
+    // back to local extraction.
+    VStack(alignment: .leading, spacing: 4) {
+        Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
+            .font(.body)
+            .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
+        Text("关闭后改在本机抽取。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var aiSubtitleSettingsContent: some View {
+    Button { showPregenManage = true } label: {
+        HStack(spacing: 12) {
+            Text("字幕管理").font(.body).foregroundColor(.primary)
+            Spacer()
+            SettingsChevron()
+        }
+        .settingsExpandedRow()
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("管理本机已生成的字幕")
+    Button { showAISubtitles = true } label: {
+        HStack(spacing: 12) {
+            Text("端侧翻译模型").font(.body).foregroundColor(.primary)
+            Spacer()
+            SettingsChevron()
+        }
+        .settingsExpandedRow()
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("管理识别与翻译模型")
+    }
+
+    @ViewBuilder private var playbackSettingsContent: some View {
+    // Order inside the 播放 card: the two 小窗
+    // switches first, then the 播放器按钮 fold
+    // (the name appears once -- no grey group
+    // title above it, no count label), then
+    // 快退时长 above 快进时长. 缓存管理 moved
+    // to the folded 其他 card below.
+    VStack(alignment: .leading, spacing: 3) {
+        // Scott 2026-12-24: this switch is
+        // ONLY 退后台自动启动. Off never
+        // hides the 更多选单 小窗 entry and
+        // never blocks/stops a manual start
+        // from there; it only stops the
+        // video floating by itself when the
+        // app backgrounds. Task PiP separate.
+        Toggle("退后台启动小窗", isOn: $videoPiPEnabled)
+            .font(.body)
+            .sensoryFeedback(.selection, trigger: videoPiPEnabled)
+            .onChange(of: videoPiPEnabled) { _, _ in
+                // Refresh the AVPlayer auto-
+                // from-inline flag live; VLC
+                // reads the default in its
+                // auto-start guard. A window
+                // already floating (manual)
+                // is left alone.
+                PiPManager.shared.refreshAutoStartSetting()
+            }
+        Text("关闭后不自动开小窗；更多选单（或顶栏替换为小窗时）仍可手动启动。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .settingsExpandedRow()
+    .padding(.vertical, 6)
+    VStack(alignment: .leading, spacing: 3) {
+        Toggle("任务小窗", isOn: $pregenPiPEnabled)
+            .font(.body)
+            .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
+            .onChange(of: pregenPiPEnabled) { _, on in
+                PregenManager.shared.autoPiPToggleChanged(enabled: on)
+            }
+        Text("关闭后切后台会中断生成与下载。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .settingsExpandedRow()
+    .padding(.vertical, 6)
+    // 按钮显隐开关折叠进「播放器按钮」子组，
+    // 默认收起，无数量标签。
+    Button {
+        withAnimation(reduceMotion ? nil : .default) {
+            showPlayerButtonSettings.toggle()
+        }
+    } label: {
+        HStack(spacing: 12) {
+            Text("播放器按钮")
+                .font(.body)
+                .foregroundColor(.primary)
+            Spacer()
+            SettingsChevron(expanded: showPlayerButtonSettings)
+        }
+        .settingsExpandedRow()
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("播放器按钮")
+    .accessibilityValue(showPlayerButtonSettings ? "已展开" : "已收起")
+    .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
+    if showPlayerButtonSettings {
+    Toggle("投屏入口", isOn: $playerShowAirPlay)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowAirPlay)
+    Toggle("画面适配按钮（顶栏位置）", isOn: $playerShowAspect)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowAspect)
+    Text("长按顶栏该按钮可替换为投屏或小窗，再长按换回；此开关控制该位置显隐，「投屏入口」只控制更多选单里的投屏。")
+        .font(.footnote).foregroundColor(.secondary)
+        .padding(.leading, 58).settingsRow()
+    Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
+    Toggle("选集按钮", isOn: $playerShowEpisodes)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowEpisodes)
+    Toggle("倍速按钮", isOn: $playerShowSpeed)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowSpeed)
+    Toggle("下一集按钮", isOn: $playerShowNext)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowNext)
+    Toggle("锁定按钮", isOn: $playerShowLock)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowLock)
+    Toggle("旋转按钮", isOn: $playerShowRotate)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowRotate)
+    Toggle("更多选单", isOn: $playerShowMore)
+        .font(.body).padding(.leading, 58).settingsRow()
+        .sensoryFeedback(.selection, trigger: playerShowMore)
+    }
+    SeekDurationRow(title: "快退时长",
+                    selection: seekBackwardBinding)
+        .settingsExpandedRow()
+        .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
+    SeekDurationRow(title: "快进时长",
+                    selection: seekForwardBinding)
+        .settingsExpandedRow()
+        .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
+    }
+
+    @ViewBuilder private var cacheSettingsContent: some View {
+    VStack(alignment: .leading, spacing: 3) {
+        Text("缓存管理")
+            .font(.footnote.weight(.semibold))
+            .foregroundColor(.secondary)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("持久图片").font(.body).foregroundColor(.primary)
+                if !persistentImages.detailText.isEmpty {
+                    Text(persistentImages.detailText)
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Text(persistentImages.usageText)
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+    .settingsExpandedRow()
+    .padding(.vertical, 6)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
+    .onAppear {
+        persistentImages.start(serverURL: serverURL)
+        persistentImages.refreshUsage()
+    }
+    Button("清理持久图片", role: .destructive) {
+        confirmClearPersistentImages = true
+    }
+    .font(.body)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .settingsExpandedRow()
+    }
+
+    @ViewBuilder private var mediaServerSettingsContent: some View {
+    VStack(alignment: .leading, spacing: 10) {
+        Text("源库服务器地址").font(.body.weight(.semibold))
+        TextField("如 192.168.1.10:8765", text: $draft)
+            .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
+            .textContentType(.URL)
+            .accessibilityLabel("源库服务器地址")
+            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+        HStack {
+            Button("清除") { draft = "" }
+                .higTextTapTarget()
+                .accessibilityLabel("清除服务器地址输入")
+            Spacer()
+            Button("保存") { serverURL = ServerSettingsView.normalize(draft); onSave() }
+                .font(.body.weight(.semibold))
+                .higTextTapTarget()
+        }
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+
+    // 服务端媒体来源 (user 2026-12-21 设置分大类):
+    // 来源文件夹与重新扫描在服务端。
+    settingsSubFoldHeader(title: "媒体来源",
+                          expanded: showMediaSources) {
+        withAnimation(reduceMotion ? nil : .default) {
+            showMediaSources.toggle()
+        }
+    }
+    .padding(.leading, 42)
+    if showMediaSources {
+    VStack(alignment: .leading, spacing: 10) {
+        if meRole != "user" {
+        Text("来源文件夹").font(.subheadline.weight(.semibold))
+        if sources.isEmpty {
+            Text("暂无来源文件夹。").font(.footnote).foregroundColor(.secondary)
+        }
+        ForEach(sources, id: \.self) { src in
+            HStack {
+                Text(src).font(.footnote).lineLimit(2)
+                Spacer()
+                Button(role: .destructive) {
+                    sourceToRemove = src
+                    confirmRemoveSource = true
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .foregroundColor(.red)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("删除来源文件夹，\(src)")
+            }
+        }
+        HStack {
+            TextField("如 <视频目录>", text: $newSource)
+                .autocapitalization(.none).disableAutocorrection(true)
+                .accessibilityLabel("新增来源文件夹路径")
+                .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+            Button("添加") {
+                let v = newSource.trimmingCharacters(in: .whitespaces)
+                guard !v.isEmpty else { return }
+                Task { if await addSource(v) { newSource = "" } }
+            }
+            .higTextTapTarget()
+        }
+        Button(rescanning ? "扫描中…" : "重新扫描") { Task { await rescan() } }
+            .disabled(rescanning)
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        if !rescanMsg.isEmpty { Text(rescanMsg).font(.footnote).foregroundColor(.secondary) }
+        }
+        if meRole == "user" {
+            Text("由管理员管理。").font(.footnote).foregroundColor(.secondary)
+        }
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+    }
+
+    if meRole != "user" {
+    settingsSubFoldHeader(title: "数据备份",
+                          expanded: showDataBackup) {
+        withAnimation(reduceMotion ? nil : .default) {
+            showDataBackup.toggle()
+        }
+    }
+    .padding(.leading, 42)
+    if showDataBackup {
+    VStack(alignment: .leading, spacing: 10) {
+        if !backupInfo.isEmpty {
+            Text(backupInfo).font(.footnote).foregroundColor(.secondary)
+        }
+        HStack {
+            Button("备份到本地") { Task { await backup() } }
+                .disabled(backupProgress != nil)
+                .higTextTapTarget()
+            Spacer()
+            Button("下载备份") { Task { await downloadBackup() } }
+                .disabled(backupName.isEmpty || backupProgress != nil)
+                .higTextTapTarget()
+            if let backupDownloadURL {
+                ShareLink(item: backupDownloadURL) { Text("分享备份") }
+                    .higTextTapTarget()
+                    .accessibilityLabel("分享备份文件")
+            }
+        }
+        if let backupProgress {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: backupProgress, total: 1.0)
+                    .tint(.accentColor)
+                Text("\(backupStage) \(Int(backupProgress * 100))%")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+        Text("含图片、评价、标签、封面。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+    }
+    }
+    }
+
+    @ViewBuilder private var privacySettingsContent: some View {
+    VStack(alignment: .leading, spacing: 10) {
+        Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
+        if meName.isEmpty {
+            Text("登录资源库后显示。").font(.footnote).foregroundColor(.secondary)
+        } else {
+            Text("当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
+                .font(.footnote).foregroundColor(.secondary)
+            Button(meRole == "admin" ? "用户管理 ›" : "账号设置 ›") { showUserMgmt = true }
+                .font(.body.weight(.semibold))
+                .higTextTapTarget()
+        }
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+
+
+    settingsSubFoldHeader(title: "如何用 Muse 操作",
+                          expanded: showMuseGuide) {
+        withAnimation(reduceMotion ? nil : .default) {
+            showMuseGuide.toggle()
+        }
+    }
+    .padding(.leading, 42)
+    if showMuseGuide {
+    VStack(alignment: .leading, spacing: 10) {
+        Text("尖括号换成你自己的。")
+            .font(.footnote).foregroundColor(.secondary)
+        Button(guideCopied ? "已复制" : "复制说明") {
+            UIPasteboard.general.string = museGuideText
+            guideCopied = true
+        }
+        .font(.body.weight(.semibold))
+        .higTextTapTarget()
+        .sensoryFeedback(.success, trigger: guideCopied)
+        DisclosureGroup("查看说明全文") {
+            Text(museGuideText)
+                .font(.footnote)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.body).frame(minHeight: 44)
+    }
+    .padding(.leading, 42)
+    .padding(.vertical, 6)
+    }
+    }
+
+    @ViewBuilder private var logFeedbackContent: some View {
+        Button { showAppLog = true } label: {
+            HStack(spacing: 12) {
+                Text("导出日志").font(.body).foregroundColor(.primary)
+                Spacer()
+                SettingsChevron()
+            }
+            .settingsRow()
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("查看、复制或分享导出 App 日志")
+        Text("播放或字幕出问题时，先导出日志再反馈。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+
+    @ViewBuilder private var aboutSettingsContent: some View {
+HStack(spacing: 6) {
+    Text("源库 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+        .higTextTapTarget()
+        .onTapGesture {
+            let now = Date()
+            if let last = lastVersionTap, now.timeIntervalSince(last) <= 2 {
+                versionTapCount += 1
+            } else {
+                versionTapCount = 1
+            }
+            lastVersionTap = now
+            if versionTapCount >= 4 {
+                versionTapCount = 0
+                lastVersionTap = nil
+                if reduceMotion {
+                    showDavidAnthony = true
+                } else {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        showDavidAnthony = true
+                    }
+                }
+            }
+        }
+    Text("·")
+    Button("开源许可") { showLicenses = true }
+        .buttonStyle(.plain)
+        .higTextTapTarget()
+}
+.font(.footnote).foregroundColor(.secondary)
+.frame(maxWidth: .infinity, alignment: .center)
+.listRowBackground(Color.clear)
+.listRowSeparator(.hidden)
     }
 
     private func dismissDavidAnthony() {
@@ -2062,44 +2235,6 @@ struct SettingsTabView: View {
             }
         }
         }
-    }
-
-    /// Build 43 folded group row （字幕 / 播放 / 其他 / 源库）:
-    /// plain SF glyph + title + optional subtitle + chevron
-    /// as one native List row; tapping expands the group's
-    /// rows below it in the same section, tapping again
-    /// collapses. Callers animate with reduceMotion
-    /// respected; an empty subtitle shows no second line.
-    private func collapsibleHeader(
-        title: String, subtitle: String, expanded: Bool,
-        systemName: String = "",
-        logoImage: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                if logoImage {
-                    YuankuLogoGlyph()
-                } else {
-                    SettingsGlyph(systemName: systemName)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline).foregroundColor(.primary)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.footnote).foregroundColor(.secondary).lineLimit(1)
-                    }
-                }
-                Spacer()
-                SettingsChevron(expanded: expanded)
-            }
-            .frame(minHeight: 56)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(expanded ? "已展开" : "已收起")
-        .accessibilityHint(expanded ? "点按收起" : "点按展开")
     }
 
     /// Build 57 sub-fold row inside an expanded group
@@ -2962,7 +3097,7 @@ struct WebView: UIViewRepresentable {
               + '#f6c453 45%,#fff2b0 55%,#f6c453 65%,#d48806 85%,#b7791f);'
               + 'background-size:200% 100%;'
               + 'box-shadow:0 0 0 1px rgba(212,136,6,.65),'
-              + '0 0 8px rgba(246,196,83,.55);'
+              + '0 0 3px rgba(246,196,83,.28);'
               + 'animation:yuanku-gold-flow 2.8s linear infinite;}'
               + '.yuanku-gold-text{font-weight:700;color:#b7791f;'
               + 'background:linear-gradient(110deg,#b7791f,#d48806 30%,'
