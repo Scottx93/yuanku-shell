@@ -5314,6 +5314,8 @@ struct LivePlayerView: View {
     /// "+N秒"/"-N秒" + target time, fades in ~0.7s.
     /// Rapid repeats in one direction accumulate from
     /// the previous target; switching direction resets.
+    @State private var showRatingStars = false
+    @State private var airPlayActive = false
     @State private var seekFeedbackForward = true
     @State private var seekFeedbackTotal = 0
     @State private var seekFeedbackTarget: Double = 0
@@ -5971,7 +5973,7 @@ struct LivePlayerView: View {
             if showControls && !controlsLocked {
                 VStack(spacing: 0) {
                     // Top bar (dd proportions, Scott 2026-12-24):
-                    // X  title  resolution  aspect  PiP  AirPlay  ...
+                    // X  title  resolution  aspect  PiP  ... (投屏 in panel)
                     // No 弹幕 (源库 has none); PiP kept between
                     // aspect and AirPlay. 44pt targets with 2pt
                     // gaps give dd-like ~46pt icon centres.
@@ -6083,12 +6085,6 @@ struct LivePlayerView: View {
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("小窗播放")
-                        }
-                        if playerShowAirPlay {
-                            AirPlayButton()
-                                .frame(width: PlayerChrome.minTouchTarget,
-                                       height: PlayerChrome.minTouchTarget)
-                                .accessibilityLabel("隔空播放")
                         }
                         if playerShowMore {
                         Button { tapHaptic(); withAnimation(chromeAnimation) { showMoreMenu.toggle() } } label: {
@@ -7864,6 +7860,11 @@ struct LivePlayerView: View {
     /// show (Scott 2026-12-24: 设置里的「更多选单」开关
     /// 只控制右上角 … 按钮本身显隐，不控制面板内容). Tapping
     /// outside closes; row actions are the original logic.
+    private func refreshAirPlayActive() {
+        airPlayActive = AVAudioSession.sharedInstance()
+            .currentRoute.outputs
+            .contains { $0.portType == .airPlay }
+    }
     @ViewBuilder
     private func moreMenuOverlay(topInset: CGFloat) -> some View {
         GeometryReader { geo in
@@ -7879,16 +7880,72 @@ struct LivePlayerView: View {
                     .accessibilityLabel("关闭更多选单")
                     .accessibilityAddTraits(.isButton)
                 VStack(alignment: .leading, spacing: 0) {
-                    VStack(spacing: 6) {
-                        Image(systemName: rating > 0 ? "star.fill" : "star")
-                            .font(.title3.weight(.semibold))
-                            .foregroundColor(.primary)
-                        Text("评分").font(.subheadline.weight(.semibold))
-                        Text(rating > 0 ? "\(rating) 星" : "未评分")
-                            .font(.caption).foregroundColor(.secondary)
+                    // dd top row (Scott 2026-12-24): two big
+                    // entries, icon over label -- 投屏 left,
+                    // 评分 right (centred alone when the
+                    // 投屏 switch is off). The route picker
+                    // itself overlays the 投屏 entry at near-
+                    // zero opacity so the system picker opens
+                    // reliably from inside the panel; active
+                    // state turns our icon/label blue.
+                    HStack(alignment: .top, spacing: 0) {
+                        if playerShowAirPlay {
+                            ZStack {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "airplayvideo")
+                                        .font(.title3.weight(.semibold))
+                                    Text("投屏")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(airPlayActive ? "已连接" : "未连接")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .foregroundColor(airPlayActive
+                                                 ? .blue : .primary)
+                                AirPlayButton()
+                                    .opacity(0.01)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 84)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel("投屏")
+                            .accessibilityValue(airPlayActive
+                                                ? "已连接" : "未连接")
+                        }
+                        Button {
+                            tapHaptic()
+                            withAnimation(chromeAnimation) {
+                                showRatingStars.toggle()
+                            }
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: rating > 0
+                                      ? "star.fill" : "star")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text("评分")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(rating > 0 ? "\(rating) 星" : "未评分")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 84)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("评分")
+                        .accessibilityValue(rating > 0
+                                            ? "\(rating) 星" : "未评分")
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 18).padding(.bottom, 12)
+                    .padding(.top, 14).padding(.bottom, 6)
+                    .onAppear { refreshAirPlayActive() }
+                    .onReceive(NotificationCenter.default.publisher(
+                        for: AVAudioSession.routeChangeNotification)) { _ in
+                        refreshAirPlayActive()
+                    }
+                    if showRatingStars {
                     HStack(spacing: 6) {
                         ForEach(1...5, id: \.self) { star in
                             Button {
@@ -7913,6 +7970,8 @@ struct LivePlayerView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, 8)
+                    .transition(.opacity)
+                    }
                     Divider().padding(.horizontal, 20)
                     if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
                         || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {

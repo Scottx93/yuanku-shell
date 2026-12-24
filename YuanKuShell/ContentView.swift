@@ -1078,7 +1078,7 @@ struct SettingsTabView: View {
                     .accessibilityValue(showPlayerButtonSettings ? "已展开" : "已收起")
                     .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
                     if showPlayerButtonSettings {
-                    Toggle("投屏按钮", isOn: $playerShowAirPlay)
+                    Toggle("投屏入口", isOn: $playerShowAirPlay)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowAirPlay)
                     Toggle("画面适配按钮", isOn: $playerShowAspect)
