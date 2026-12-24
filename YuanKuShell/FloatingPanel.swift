@@ -106,6 +106,13 @@ struct FloatingPanel<Content: View>: View {
     /// 附近）；仅 trailingAnchored 时用。
     var transitionAnchor: UnitPoint = .bottomTrailing
     var expandable: Bool = false
+    /// Build 61 (Scott 2026-12-24 15:42「影片详情全屏页，
+    /// 顶部下拉关闭」): true full-screen page from the
+    /// start (solid library background, full width), not
+    /// a floating detent. Return is pull-down from the
+    /// top: header drag always, content drag only once
+    /// scrolled to the top, so mid-scroll never closes.
+    var fullScreen: Bool = false
     /// 内容自然高度（Scott 2026-12-24 13:55「根据列表
     /// 大小自动调」）：ScrollView 是贪高视图，只给
     /// maxHeight 时 1 集的选集也占大半屏。给了自然
@@ -132,6 +139,7 @@ struct FloatingPanel<Content: View>: View {
 
     /// 0 = 浮动态，1 = 全屏态；拖动中连续变化（跟手放大）。
     private var progress: CGFloat {
+        if fullScreen { return 1 }
         guard expandable else { return 0 }
         let base: CGFloat = expanded ? 1 : 0
         return min(1, max(0, base - dragTranslation / expandTravel))
@@ -140,6 +148,7 @@ struct FloatingPanel<Content: View>: View {
     /// 已缩回浮动态后继续下拉的超出量：面板整体跟手下移，
     /// 松手超过阈值关闭。
     private var pullDownExcess: CGFloat {
+        if fullScreen { return max(0, dragTranslation) }
         let shrinkTravel = expandable && expanded ? expandTravel : 0
         return max(0, dragTranslation - shrinkTravel)
     }
@@ -156,7 +165,7 @@ struct FloatingPanel<Content: View>: View {
             dragTranslation = 0
             if shouldClose {
                 onClose()
-            } else if expandable {
+            } else if expandable && !fullScreen {
                 expanded = targetExpanded
             }
         }
@@ -173,6 +182,14 @@ struct FloatingPanel<Content: View>: View {
     private func contentHeight(geo: GeometryProxy,
                                anchoredBottom: CGFloat,
                                anchoredTop: CGFloat = 0) -> CGFloat {
+        if fullScreen {
+            // Header (grabber + title) plus safe areas;
+            // keyboard shortens the scroll area instead
+            // of lifting the whole page off the bottom.
+            return max(140, geo.size.height
+                       - geo.safeAreaInsets.top
+                       - 59 - keyboardHeight)
+        }
         let cap = max(80, min(geo.size.height
                                 * lerp(maxHeightFraction, 0.92),
                               geo.size.height - keyboardHeight - 120,
@@ -206,31 +223,42 @@ struct FloatingPanel<Content: View>: View {
                     ? (trailingAnchored ? .topTrailing : .top)
                     : (trailingAnchored
                        ? .bottomTrailing : .bottom)) {
-                Color.black.opacity(0.25).ignoresSafeArea()
+                Color.black.opacity(fullScreen ? 0 : 0.25)
+                    .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
                     .accessibilityLabel(closeLabel)
                     .accessibilityAddTraits(.isButton)
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        if expandable {
+                        if expandable || fullScreen {
                             Capsule()
                                 .fill(.secondary.opacity(0.55))
                                 .frame(width: 40, height: 5)
                                 .padding(.top, 8)
                                 .accessibilityLabel(
-                                    expanded ? "缩回浮动面板"
+                                    fullScreen ? "下拉关闭"
+                                    : expanded ? "缩回浮动面板"
                                              : "展开全屏浏览")
                                 .accessibilityAddTraits(.isButton)
                                 .onTapGesture {
-                                    withAnimation(panelAnimation) {
-                                        expanded.toggle()
+                                    if fullScreen {
+                                        close()
+                                    } else {
+                                        withAnimation(panelAnimation) {
+                                            expanded.toggle()
+                                        }
                                     }
                                 }
                         }
                         HStack {
                             Text(title).font(.headline)
                             Spacer()
+                            // Full-screen detail returns by
+                            // pull-down (grabber tap is the
+                            // accessible equivalent); no
+                            // chevron competing with it.
+                            if !fullScreen {
                             Button { close() } label: {
                                 Image(systemName: "chevron.down")
                                     .font(.body.weight(.semibold))
@@ -238,9 +266,12 @@ struct FloatingPanel<Content: View>: View {
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel(closeLabel)
+                            }
                         }
+                        .frame(minHeight: 44)
                         .padding(.horizontal, 20)
-                        .padding(.top, expandable ? 2 : 8)
+                        .padding(.top, expandable || fullScreen
+                                 ? 2 : 8)
                     }
                     .contentShape(Rectangle())
                     .gesture(
@@ -269,11 +300,17 @@ struct FloatingPanel<Content: View>: View {
                 .frame(width: lerp(min(maxWidth,
                                        geo.size.width * widthFraction),
                                    geo.size.width))
+                // Safe-area top padding inside the style
+                // so the full-screen solid background
+                // reaches the top edge, not just below it.
+                .padding(.top, fullScreen
+                         ? geo.safeAreaInsets.top : 0)
                 .floatingPanelStyle(expandedProgress: progress)
                 .padding(.trailing, trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
                 .padding(.top, topAnchored ? anchoredTop : 0)
-                .padding(.bottom, topAnchored ? 0
+                .padding(.bottom, fullScreen ? 0
+                         : topAnchored ? 0
                          : keyboardHeight > 0
                          ? max(lerp(anchoredBottom, 0),
                                keyboardHeight
@@ -294,14 +331,16 @@ struct FloatingPanel<Content: View>: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
                         .onChanged { value in
-                            guard expandable, contentAtTop,
+                            guard expandable || fullScreen,
+                                  contentAtTop,
                                   value.translation.height > 0
                             else { return }
                             dragTranslation =
                                 value.translation.height * 0.7
                         }
                         .onEnded { _ in
-                            guard expandable, contentAtTop,
+                            guard expandable || fullScreen,
+                                  contentAtTop,
                                   dragTranslation > 0 else { return }
                             settleDrag()
                         })
@@ -309,6 +348,7 @@ struct FloatingPanel<Content: View>: View {
             .animation(panelAnimation, value: keyboardHeight)
             .animation(panelAnimation, value: expanded)
         }
+        .ignoresSafeArea(edges: fullScreen ? .all : [])
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             if let frame = note.userInfo?[
