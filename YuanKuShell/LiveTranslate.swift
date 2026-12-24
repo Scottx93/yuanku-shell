@@ -5297,8 +5297,17 @@ struct LivePlayerView: View {
     /// Build 55: controls locked (only the unlock button shows;
     /// taps / double-tap seek / swipe episode are inert).
     @State private var controlsLocked = false
-    /// Build 55 画面适配: 0 适应 / 1 填充 / 2 拉伸 (session only).
-    @State private var aspectMode = 0
+    /// 画面适配 (dd menu, Scott 2026-12-24): 0 适应画面 /
+    /// 1 填满画面 / 2 拉伸填满 / 3 双指缩放, persisted.
+    /// Old session values 0/1/2 map onto the same modes.
+    @AppStorage("playerAspectMode") private var aspectMode = 0
+    /// 画面比例 submenu: original / 4:3 / 5:4 / 16:9 /
+    /// 16:10 / 18:9 / 21:9 / 2.35:1, persisted.
+    @AppStorage("playerAspectRatio") private var aspectRatio = "original"
+    @State private var pinchScale: CGFloat = 1
+    @State private var pinchLastScale: CGFloat = 1
+    @State private var pinchOffset: CGSize = .zero
+    @State private var pinchLastOffset: CGSize = .zero
     @State private var videoPixelSize: CGSize = .zero
     /// YouTube-style double-tap seek feedback (Scott
     /// 2026-12-24): half-screen ripple + accumulated
@@ -5311,7 +5320,20 @@ struct LivePlayerView: View {
     @State private var seekFeedbackSeq = 0
     @State private var seekFeedbackLastAt: Date? = nil
     private var aspectModeLabel: String {
-        ["适应", "填充", "拉伸"][min(max(aspectMode, 0), 2)]
+        ["适应画面", "填满画面", "拉伸填满", "双指缩放"]
+            [min(max(aspectMode, 0), 3)]
+    }
+    private var forcedAspectRatio: CGFloat? {
+        switch aspectRatio {
+        case "4:3": return 4.0 / 3.0
+        case "5:4": return 5.0 / 4.0
+        case "16:9": return 16.0 / 9.0
+        case "16:10": return 16.0 / 10.0
+        case "18:9": return 2.0
+        case "21:9": return 21.0 / 9.0
+        case "2.35:1": return 2.35
+        default: return nil
+        }
     }
     /// 预生成字幕 is manual only: generated solely when the user
     /// taps 生成字幕. Normal playback always uses Apple streaming
@@ -5577,8 +5599,51 @@ struct LivePlayerView: View {
                         withAnimation(chromeAnimation) { showControls.toggle() }
                     })
                 )
+                // 双指缩放 mode: pinch zooms the picture,
+                // one-finger drag pans while zoomed. Double-
+                // tap seek is untouched (arbitration: reset
+                // zoom by re-picking 适应画面/双指缩放 in the
+                // 画面适配 menu, never by double-tap).
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { v in
+                            guard aspectMode == 3, !controlsLocked
+                            else { return }
+                            pinchScale = min(max(
+                                pinchLastScale * v.magnification,
+                                1), 4)
+                        }
+                        .onEnded { _ in
+                            pinchLastScale = pinchScale
+                            if pinchScale <= 1.01 {
+                                pinchScale = 1; pinchLastScale = 1
+                                pinchOffset = .zero
+                                pinchLastOffset = .zero
+                            }
+                        })
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { v in
+                            guard aspectMode == 3, pinchScale > 1.01,
+                                  !controlsLocked else { return }
+                            let maxX = proxy.size.width
+                                * (pinchScale - 1) / 2
+                            let maxY = proxy.size.height
+                                * (pinchScale - 1) / 2
+                            pinchOffset = CGSize(
+                                width: min(max(pinchLastOffset.width
+                                    + v.translation.width, -maxX), maxX),
+                                height: min(max(pinchLastOffset.height
+                                    + v.translation.height, -maxY), maxY))
+                        }
+                        .onEnded { _ in
+                            pinchLastOffset = pinchOffset
+                        })
                 .gesture(DragGesture(minimumDistance: 60).onEnded { v in
                     guard !controlsLocked else { return }
+                    // Zoomed pinch mode: drag pans, no episode swipe.
+                    guard !(aspectMode == 3 && pinchScale > 1.01)
+                    else { return }
                     if abs(v.translation.height) > abs(v.translation.width) {
                         if v.translation.height < 0 { step(1) } else { step(-1) }
                     }
@@ -5588,14 +5653,19 @@ struct LivePlayerView: View {
             // picture until the screen is covered, 拉伸 stretches
             // it to the screen. Unknown video size = no-op.
             let aspectScale = pictureAspectScale(in: proxy.size)
+            let pinchZoom = aspectMode == 3 ? pinchScale : 1
             if useVLC {
                 // VLC single engine: picture + sound + subtitle PCM.
                 VLCDrawableView(engine: vlcEngine).ignoresSafeArea()
-                    .scaleEffect(x: aspectScale.width, y: aspectScale.height)
+                    .scaleEffect(x: aspectScale.width * pinchZoom,
+                                 y: aspectScale.height * pinchZoom)
+                    .offset(pinchOffset)
                     .allowsHitTesting(false)
             } else if let player {
                 PlayerLayerView(player: player).ignoresSafeArea()
-                    .scaleEffect(x: aspectScale.width, y: aspectScale.height)
+                    .scaleEffect(x: aspectScale.width * pinchZoom,
+                                 y: aspectScale.height * pinchZoom)
+                    .offset(pinchOffset)
                     .allowsHitTesting(false)
             }
             // 字幕启动等待: small pill in the subtitle area from the
@@ -5944,17 +6014,37 @@ struct LivePlayerView: View {
                         }
                         Spacer()
                         if playerShowAspect {
-                        Button {
-                            tapHaptic()
-                            aspectMode = (aspectMode + 1) % 3
-                            announce("画面适配：\(aspectModeLabel)")
+                        // dd 画面适配 menu (Scott 2026-12-24):
+                        // native Menu with checkmarked mode +
+                        // 画面比例 submenu, persisted choices.
+                        Menu {
+                            Picker("画面适配", selection: $aspectMode) {
+                                Text("适应画面").tag(0)
+                                Text("填满画面").tag(1)
+                                Text("拉伸填满").tag(2)
+                                Text("双指缩放").tag(3)
+                            }
+                            Divider()
+                            Menu("画面比例") {
+                                Picker("画面比例",
+                                       selection: $aspectRatio) {
+                                    Text("原始比例").tag("original")
+                                    Text("4:3").tag("4:3")
+                                    Text("5:4").tag("5:4")
+                                    Text("16:9").tag("16:9")
+                                    Text("16:10").tag("16:10")
+                                    Text("18:9").tag("18:9")
+                                    Text("21:9").tag("21:9")
+                                    Text("2.35:1").tag("2.35:1")
+                                }
+                            }
                         } label: {
-                            // dd-style circled double-arrow,
-                            // direction follows the mode.
                             Image(systemName: aspectMode == 1
                                   ? "arrow.up.left.and.arrow.down.right.circle"
                                   : aspectMode == 2
                                   ? "arrow.left.and.right.circle"
+                                  : aspectMode == 3
+                                  ? "arrow.up.left.and.arrow.down.right.magnifyingglass"
                                   : "arrow.down.right.and.arrow.up.left.circle")
                                 .font(.title2.weight(.semibold))
                                 .frame(width: PlayerChrome.minTouchTarget,
@@ -5963,6 +6053,14 @@ struct LivePlayerView: View {
                         }
                         .accessibilityLabel("画面适配")
                         .accessibilityValue(aspectModeLabel)
+                        .onChange(of: aspectMode) { _, _ in
+                            tapHaptic()
+                            // Entering/leaving pinch resets zoom.
+                            pinchScale = 1; pinchLastScale = 1
+                            pinchOffset = .zero
+                            pinchLastOffset = .zero
+                            announce("画面适配：\(aspectModeLabel)")
+                        }
                         }
                         if PiPManager.shared.isSupported && videoPiPEnabled {
                             // VLC mode: the AVPlayerLayer is not on
@@ -8187,29 +8285,43 @@ struct LivePlayerView: View {
         AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", current)) target=\(String(format: "%.1f", target))")
         endScrub()
     }
-    /// Build 55 画面适配 picture scale (see body): 适应 = 1,
-    /// 填充 = uniform zoom covering the screen, 拉伸 = per-axis
-    /// stretch to the screen. Unknown video size = 1 (适应).
+    /// 画面适配 picture scale, view-layer only (no VLC
+    /// aspect API, playback pipeline untouched): the
+    /// native fitted rect is scaled per-axis to the rect
+    /// the mode + forced ratio want. Original ratio
+    /// reproduces the old 适应/填充/拉伸 behaviour exactly;
+    /// a forced ratio reshapes the rect to that ratio
+    /// (fit inside / fill-cover / stretch to screen;
+    /// pinch starts from fit and zooms uniformly).
+    /// Subtitles/chrome are separate layers, unscaled,
+    /// so they stay in the safe area at any zoom/ratio.
     private func pictureAspectScale(in screen: CGSize) -> CGSize {
-        guard aspectMode != 0,
-              videoPixelSize.width > 0, videoPixelSize.height > 0,
+        guard videoPixelSize.width > 0, videoPixelSize.height > 0,
               screen.width > 0, screen.height > 0 else {
             return CGSize(width: 1, height: 1)
         }
-        let videoAspect = videoPixelSize.width / videoPixelSize.height
-        let screenAspect = screen.width / screen.height
-        if aspectMode == 1 {
-            let s = max(screenAspect / videoAspect,
-                        videoAspect / screenAspect)
-            return CGSize(width: s, height: s)
-        }
-        let fitWidth = min(screen.width, screen.height * videoAspect)
-        let fitHeight = min(screen.height, screen.width / videoAspect)
-        guard fitWidth > 0, fitHeight > 0 else {
+        let native = videoPixelSize.width / videoPixelSize.height
+        let ratio = forcedAspectRatio ?? native
+        let fitW = min(screen.width, screen.height * native)
+        let fitH = min(screen.height, screen.width / native)
+        guard fitW > 0, fitH > 0 else {
             return CGSize(width: 1, height: 1)
         }
-        return CGSize(width: screen.width / fitWidth,
-                      height: screen.height / fitHeight)
+        let want: CGSize
+        switch aspectMode {
+        case 1: // 填满: smallest ratio rect covering screen
+            want = CGSize(
+                width: max(screen.width, screen.height * ratio),
+                height: max(screen.height, screen.width / ratio))
+        case 2: // 拉伸: full screen regardless of ratio
+            want = screen
+        default: // 适应 / 双指缩放 base: largest ratio rect inside
+            want = CGSize(
+                width: min(screen.width, screen.height * ratio),
+                height: min(screen.height, screen.width / ratio))
+        }
+        return CGSize(width: want.width / fitW,
+                      height: want.height / fitH)
     }
     private func step(_ delta: Int) {
         let next = index + delta
