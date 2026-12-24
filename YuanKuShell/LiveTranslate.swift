@@ -5113,7 +5113,7 @@ struct AirPlayButton: UIViewRepresentable {
     /// this nil and overlays the picker directly.
     var onMake: ((AVRoutePickerView) -> Void)? = nil
     func makeUIView(context: Context) -> AVRoutePickerView {
-        let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = .systemBlue
+        let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = UIColor(red: 0.96, green: 0.71, blue: 0.01, alpha: 1)
         onMake?(v)
         return v
     }
@@ -5479,8 +5479,9 @@ struct LivePlayerView: View {
     /// Top-bar slot occupant (Scott 2026-12-24 13:26):
     /// long-press the 画面适配 button to replace that spot
     /// with 投屏 / 小窗, or back to 画面适配. Persisted;
-    /// default 画面适配. The … panel keeps its own 投屏/小窗
-    /// entries either way. 设置「画面适配按钮」switch shows/
+    /// default 画面适配. The … panel top row rotates
+    /// with the slot (Scott 2026-12-24 16:13): it shows
+    /// the other two of 适配/投屏/小窗, never a repeat. 设置「画面适配按钮」switch shows/
     /// hides the slot itself, whatever occupies it; 设置
     /// 「投屏入口」only governs the … panel entry, so an
     /// explicitly chosen 投屏 slot stays even if that is off.
@@ -5567,6 +5568,17 @@ struct LivePlayerView: View {
     private var aspectModeLabel: String {
         let labels = ["适应画面", "填满画面", "拉伸填满", "双指缩放"]
         return labels[min(max(aspectMode, 0), 3)]
+    }
+    /// 画面适配图标随模式变（顶栏槽位与更多选单轮换
+    /// 入口共用同一份，Scott 2026-12-24 16:13 轮换）。
+    private var aspectSymbol: String {
+        aspectMode == 1
+            ? "arrow.up.left.and.arrow.down.right.circle"
+            : aspectMode == 2
+            ? "arrow.left.and.right.circle"
+            : aspectMode == 3
+            ? "arrow.up.left.and.arrow.down.right.magnifyingglass"
+            : "arrow.down.right.and.arrow.up.left.circle"
     }
     private var forcedAspectRatio: CGFloat? {
         switch aspectRatio {
@@ -5707,7 +5719,7 @@ struct LivePlayerView: View {
     }
     /// Chrome show/hide + sheet-internal expansion animation,
     /// suppressed under Reduce Motion.
-    private var chromeAnimation: Animation? { reduceMotion ? nil : .default }
+    private var chromeAnimation: Animation? { reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.9) } // build 62: panel pop at system-menu speed (Scott 15:49)
     /// Info-card shrink-into-badge animation (Scott
     /// 2026-12-24), suppressed under Reduce Motion.
     private var infoToastShrinkAnimation: Animation? {
@@ -7396,8 +7408,71 @@ struct LivePlayerView: View {
         withAnimation(chromeAnimation) { optionPanel = nil }
     }
 
+    /// 更多选单顶部轮换入口：与顶栏槽位同动作同图标，
+    /// 只是位置在选单里（适配开适配面板、投屏开系统
+    /// 路由选择器、小窗手动启动不受退后台开关限制）。
+    @ViewBuilder
+    private func moreTopEntry(_ action: String) -> some View {
+        Button {
+            tapHaptic()
+            switch action {
+            case "airplay":
+                closeOptionPanel()
+                presentRoutePicker()
+            case "pip":
+                guard PiPManager.shared.isSupported else {
+                    announce("小窗不支持"); return
+                }
+                closeOptionPanel()
+                if useVLC { vlcEngine.togglePiP() }
+                else { PiPManager.shared.toggle() }
+            default:
+                withAnimation(chromeAnimation) {
+                    optionPanel = .aspect
+                }
+            }
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: action == "airplay"
+                      ? "airplayvideo"
+                      : action == "pip" ? "pip.enter"
+                      : aspectSymbol)
+                    .font(.title2)
+                    .foregroundColor(.primary)
+                Text(action == "airplay" ? "投屏"
+                     : action == "pip" ? "小窗" : "画面适配")
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                Text(action == "airplay"
+                     ? (airPlayActive ? "已连接" : "未连接")
+                     : action == "pip"
+                     ? (PiPManager.shared.isSupported
+                        ? "画中画" : "不支持")
+                     : aspectModeLabel)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 76)
+            .contentShape(Rectangle())
+            .opacity(action == "pip"
+                     && !PiPManager.shared.isSupported
+                     ? 0.4 : 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(action == "airplay" ? "投屏"
+                            : action == "pip" ? "小窗播放"
+                            : "画面适配")
+        .accessibilityValue(action == "airplay"
+                            ? (airPlayActive ? "已连接" : "未连接")
+                            : action == "pip"
+                            ? (PiPManager.shared.isSupported
+                               ? "画中画" : "不支持")
+                            : aspectModeLabel)
+    }
+
     /// … 更多选单：缩窄约屏宽 58%、右边缘与 … 对齐、
-    /// 从 … 下方浮出。顶部左投屏右小窗、五星居中、
+    /// 从 … 下方浮出。顶部两项与顶栏槽位轮换（剩下
+    /// 两个）、五星居中、
     /// 影片详情/报告问题行（dd 式，build 57 设计）。
     private var morePanel: some View {
         FloatingPanel(title: "更多选单",
@@ -7408,67 +7483,22 @@ struct LivePlayerView: View {
                       onClose: { optionPanel = nil }) {
             ScrollView {
                 VStack(spacing: 0) {
+                    // 轮换（Scott 2026-12-24 16:13「这里
+                    // 长按选择后...里面要跟着轮换」）：
+                    // 顶栏槽位选谁，选单顶部就显示剩下
+                    // 两个，适配/投屏/小窗三者不重复。
+                    // 「投屏入口」开关仍只管选单里的投屏。
                     HStack(spacing: 0) {
-                        if playerShowAirPlay {
-                            Button {
-                                tapHaptic()
-                                closeOptionPanel()
-                                presentRoutePicker()
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Image(systemName: "airplayvideo")
-                                        .font(.title2)
-                                        .foregroundColor(
-                                            airPlayActive ? .white
-                                                          : .primary)
-                                    Text("投屏").font(.subheadline)
-                                        .foregroundColor(.primary)
-                                    Text(airPlayActive ? "已连接"
-                                                       : "未连接")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                .frame(maxWidth: .infinity,
-                                       minHeight: 76)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("投屏")
-                            .accessibilityValue(airPlayActive
-                                                ? "已连接" : "未连接")
+                        // 槽位被设置隐藏时按适配占用算，
+                        // 选单恢复投屏+小窗，不丢入口。
+                        ForEach(["aspect", "airplay", "pip"]
+                                    .filter { $0 != (playerShowAspect
+                                        ? topSlotAction : "aspect")
+                                        && ($0 != "airplay"
+                                            || playerShowAirPlay) },
+                                id: \.self) { action in
+                            moreTopEntry(action)
                         }
-                        Button {
-                            tapHaptic()
-                            guard PiPManager.shared.isSupported
-                            else {
-                                announce("小窗不支持"); return
-                            }
-                            closeOptionPanel()
-                            if useVLC { vlcEngine.togglePiP() }
-                            else { PiPManager.shared.toggle() }
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: "pip.enter")
-                                    .font(.title2)
-                                    .foregroundColor(.primary)
-                                Text("小窗").font(.subheadline)
-                                    .foregroundColor(.primary)
-                                Text(PiPManager.shared.isSupported
-                                     ? "画中画" : "不支持")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .frame(maxWidth: .infinity,
-                                   minHeight: 76)
-                            .contentShape(Rectangle())
-                            .opacity(PiPManager.shared.isSupported
-                                     ? 1 : 0.4)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("小窗播放")
-                        .accessibilityValue(
-                            PiPManager.shared.isSupported
-                            ? "画中画" : "不支持")
                     }
                     HStack(spacing: 4) {
                         ForEach(1...5, id: \.self) { star in
@@ -7525,7 +7555,11 @@ struct LivePlayerView: View {
         FloatingPanel(title: "画面适配",
                       maxWidth: 300, widthFraction: 0.56,
                       trailingAnchored: true, topAnchored: true,
-                      anchorFrame: topSlotFrame,
+                      // 顶栏是适配时锚顶栏按钮；适配在
+                      // 更多选单里时锚 … 按钮（轮换）。
+                      anchorFrame: playerShowAspect
+                          && topSlotAction == "aspect"
+                          ? topSlotFrame : moreButtonFrame,
                       preferredContentHeight:
                         showAspectRatioOptions ? 640 : 272,
                       onClose: { optionPanel = nil }) {
@@ -9639,7 +9673,7 @@ struct LivePlayerView: View {
                 .floatingPanelStyle()
                 .padding(.trailing, 12)
                 .padding(.bottom, panelBottom)
-                .transition(.scale(scale: 0.85,
+                .transition(.scale(scale: 0.92,
                                    anchor: UnitPoint(x: fingerX, y: 1))
                     .combined(with: .opacity))
             }
@@ -10980,13 +11014,7 @@ struct LivePlayerView: View {
                             ? nil : .aspect
                     }
                 } label: {
-                    Image(systemName: aspectMode == 1
-                          ? "arrow.up.left.and.arrow.down.right.circle"
-                          : aspectMode == 2
-                          ? "arrow.left.and.right.circle"
-                          : aspectMode == 3
-                          ? "arrow.up.left.and.arrow.down.right.magnifyingglass"
-                          : "arrow.down.right.and.arrow.up.left.circle")
+                    Image(systemName: aspectSymbol)
                         .font(.title2.weight(.semibold))
                         .frame(width: PlayerChrome.minTouchTarget,
                                height: PlayerChrome.minTouchTarget)

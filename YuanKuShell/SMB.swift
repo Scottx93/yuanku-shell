@@ -1197,7 +1197,7 @@ struct SMBBrowseView: View {
                                              ? "captions.bubble.fill" : "circle"))
                                         .font(.title3)
                                         .foregroundStyle(selectedNames.contains(entry.name)
-                                                         ? Color.accentColor : Color.secondary)
+                                                         ? AppTheme.accent : Color.secondary)
                                         .frame(width: 28)
                                         .accessibilityHidden(true)
                                 }

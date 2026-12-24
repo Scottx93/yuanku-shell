@@ -79,13 +79,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Build 50: migrate the saved pre-generation engine to
         // WhisperKit and delete downloaded Whisper.cpp models.
         LegacyWhisperCppCleanup.run()
-        // 资源库 --bg both ways (#111318 / #f4f5f7, AppTheme).
+        // 资源库 --bg both ways (#101014 / #f4f5f7, AppTheme).
         UIWindow.appearance().backgroundColor =
             AppTheme.uiPageBackground(dark ? .dark : .light)
     }
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .tint(AppTheme.accent)
                 // Build 51: receive shared subtitle archives
                 // (.yksub / .srt) from Files/WeChat/AirDrop.
                 .modifier(SubtitleArchiveImportModifier())
