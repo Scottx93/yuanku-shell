@@ -5316,6 +5316,14 @@ struct LivePlayerView: View {
     /// the previous target; switching direction resets.
     @State private var airPlayActive = false
     @State private var showVideoDetail = false
+    @State private var detailEditing = false
+    @State private var detailStudio = ""
+    @State private var detailActors = ""
+    @State private var detailRegion = "asia"
+    @State private var detailSaving = false
+    @State private var detailError = ""
+    @State private var detailSavedStudio: String? = nil
+    @State private var detailSavedActors: [String]? = nil
     @State private var seekFeedbackForward = true
     @State private var seekFeedbackTotal = 0
     @State private var seekFeedbackTarget: Double = 0
@@ -6419,40 +6427,102 @@ struct LivePlayerView: View {
         .sheet(isPresented: $showVideoDetail) {
             NavigationStack {
                 List {
-                    LabeledContent("标题", value: item.title)
-                    if let studio = item.studio, !studio.isEmpty {
-                        LabeledContent("厂牌", value: studio)
+                    Section("影片信息") {
+                        LabeledContent("标题", value: item.title)
+                        if detailEditing {
+                            TextField("厂牌", text: $detailStudio)
+                            Picker("地区", selection: $detailRegion) {
+                                Text("亚洲").tag("asia")
+                                Text("欧美").tag("west")
+                            }
+                            TextField("演员（逗号分隔）",
+                                      text: $detailActors)
+                        } else {
+                            if let studio = detailSavedStudio ?? item.studio,
+                               !studio.isEmpty {
+                                LabeledContent("厂牌", value: studio)
+                            }
+                            if let actors = detailSavedActors
+                                ?? (item.actors.isEmpty ? nil : item.actors) {
+                                LabeledContent("演员", value:
+                                    actors.joined(separator: "、"))
+                            }
+                            if let region = item.region, !region.isEmpty {
+                                LabeledContent("地区", value: region)
+                            }
+                        }
+                        HStack {
+                            Text("评分")
+                            Spacer()
+                            ForEach(1...5, id: \.self) { star in
+                                Button {
+                                    tapHaptic(); setRating(star)
+                                } label: {
+                                    Image(systemName: star <= rating
+                                          ? "star.fill" : "star")
+                                        .foregroundColor(star <= rating
+                                                         ? .primary : .secondary)
+                                        .frame(width: 36, height: 36)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(star) 星")
+                            }
+                        }
+                        if !detailError.isEmpty {
+                            Text(detailError).font(.footnote)
+                                .foregroundColor(.red)
+                        }
+                        if item.rel == nil {
+                            Text("相册/文件来源没有服务端详情，厂牌与演员不可编辑。")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
                     }
-                    if !item.actors.isEmpty {
-                        LabeledContent("演员",
-                                       value: item.actors.joined(separator: "、"))
-                    }
-                    if let region = item.region, !region.isEmpty {
-                        LabeledContent("地区", value: region)
-                    }
-                    if duration > 0 {
-                        LabeledContent("时长", value: fmt(duration))
-                    }
-                    if videoPixelSize.width > 0 {
-                        LabeledContent("分辨率", value:
-                            "\(Int(videoPixelSize.width))×\(Int(videoPixelSize.height))")
-                    }
-                    if rating > 0 {
-                        LabeledContent("评分", value: "\(rating) 星")
-                    }
-                    if let rel = item.rel, !rel.isEmpty {
-                        LabeledContent("路径", value: rel)
-                    } else if let path = item.smbPath, !path.isEmpty {
-                        LabeledContent("路径", value: path)
-                    } else {
-                        LabeledContent("文件", value: item.url.lastPathComponent)
+                    Section("文件属性（只读）") {
+                        if duration > 0 {
+                            LabeledContent("时长", value: fmt(duration))
+                        }
+                        if videoPixelSize.width > 0 {
+                            LabeledContent("分辨率", value:
+                                "\(Int(videoPixelSize.width))×\(Int(videoPixelSize.height))")
+                        }
+                        if let rel = item.rel, !rel.isEmpty {
+                            LabeledContent("路径", value: rel)
+                        } else if let path = item.smbPath, !path.isEmpty {
+                            LabeledContent("路径", value: path)
+                        } else {
+                            LabeledContent("文件",
+                                           value: item.url.lastPathComponent)
+                        }
                     }
                 }
                 .navigationTitle("影片详情")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showVideoDetail = false }
+                        Button(detailEditing ? "取消" : "关闭") {
+                            if detailEditing {
+                                detailEditing = false; detailError = ""
+                            } else { showVideoDetail = false }
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if detailEditing {
+                            Button(detailSaving ? "保存中…" : "保存") {
+                                saveVideoDetail()
+                            }
+                            .disabled(detailSaving)
+                        } else if item.rel != nil {
+                            Button("编辑") {
+                                detailStudio = item.studio ?? ""
+                                detailActors = item.actors
+                                    .joined(separator: ", ")
+                                detailRegion = item.region == "west"
+                                    ? "west" : "asia"
+                                detailError = ""
+                                detailEditing = true
+                            }
+                        }
                     }
                 }
             }
@@ -9131,6 +9201,55 @@ struct LivePlayerView: View {
             return 'ok';
             """
             _ = try? await bridge.eval(js, arguments: ["rel": rel, "val": value])
+        }
+    }
+    /// 影片详情编辑保存: existing POST /api/video/edit
+    /// {rel, studio:{name,region}, actors:[...]} via the
+    /// web bridge (admin session). Title/code/date/tags
+    /// have no server field/API, so they stay read-only
+    /// here rather than fake-saving. Filename untouched;
+    /// server syncs MP4 artist/album tags in background.
+    private func saveVideoDetail() {
+        guard let rel = item.rel, let bridge else {
+            detailError = "网页未登录，无法保存"; return
+        }
+        detailSaving = true; detailError = ""
+        let actors = detailActors
+            .split(whereSeparator: { ",，、".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let studio = detailStudio
+            .trimmingCharacters(in: .whitespaces)
+        let region = detailRegion
+        Task {
+            let js = """
+            const r = await fetch('/api/video/edit', {method:'POST',
+              cache: 'no-store',
+              headers:{'Content-Type':'application/json'},
+              body: JSON.stringify({rel: rel,
+                studio: {name: studio, region: region},
+                actors: actors})});
+            const d = await r.json().catch(() => null);
+            return (r.ok && d && d.ok) ? 'ok'
+                : 'error ' + r.status + ' ' + ((d && d.error) || '');
+            """
+            do {
+                let out = try await bridge.eval(js, arguments: [
+                    "rel": rel, "studio": studio,
+                    "region": region, "actors": actors])
+                detailSaving = false
+                if out == "ok" {
+                    detailSavedStudio = studio
+                    detailSavedActors = actors
+                    detailEditing = false
+                    announce("影片详情已保存")
+                } else {
+                    detailError = "保存失败（\(out)），输入已保留"
+                }
+            } catch {
+                detailSaving = false
+                detailError = "保存失败：\(error.localizedDescription)，输入已保留"
+            }
         }
     }
     func submitReport() {
