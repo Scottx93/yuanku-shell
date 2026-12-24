@@ -866,6 +866,14 @@ struct PhotosBrowserView: View {
                                                loading: loadingID == asset.localIdentifier) {
                                     play(asset)
                                 }
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        delete(asset)
+                                    } label: {
+                                        Label("删除原视频",
+                                              systemImage: "trash")
+                                    }
+                                }
                             }
                         }
                         .padding(3)
@@ -938,6 +946,36 @@ struct PhotosBrowserView: View {
                 assets = out
                 AppLog.write("photos",
                              "videos=\(out.count) fetchMs=\(ms)")
+            }
+        }
+    }
+
+    /// Build 64 (Scott 2026-12-24: 「相册里长按删除」):
+    /// long-press deletes the system Photos original.
+    /// PHPhotoLibrary shows its own system confirmation;
+    /// on success the grid reloads.
+    private func delete(_ asset: PHAsset) {
+        errorText = ""
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+        } completionHandler: { success, error in
+            Task { @MainActor in
+                if success {
+                    PhotoAssetCell.evictThumbnail(
+                        id: asset.localIdentifier)
+                    AppLog.write("photos", "deleted original")
+                    reload()
+                } else if let error {
+                    // User cancelling the system dialog also
+                    // lands here; only surface real errors.
+                    let ns = error as NSError
+                    if !(ns.domain == PHPhotosErrorDomain
+                         && ns.code == PHPhotosError.userCancelled.rawValue) {
+                        errorText = "删除失败：\(error.localizedDescription)"
+                    }
+                    AppLog.write("photos",
+                                 "delete failed code=\(ns.code)")
+                }
             }
         }
     }
