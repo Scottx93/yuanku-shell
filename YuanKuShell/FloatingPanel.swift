@@ -35,21 +35,37 @@ private struct FloatingPanelStyle: ViewModifier {
     var expandedProgress: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
-        content
+        // Swipe-expand to full screen (Scott 2026-12-24
+        // 滑动全屏效果）: corner radius interpolates to
+        // 0 and the tint to solid (below), so the top
+        // detent is a true full-screen page, not a
+        // rounded card; shrinking reverses smoothly.
+        let radius = 28 * (1 - expandedProgress)
+        return content
             .background {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 28)
+                    RoundedRectangle(cornerRadius: radius)
                         .fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 28)
+                    RoundedRectangle(cornerRadius: radius)
                         .fill(AppTheme.pageBackground(colorScheme)
                             .opacity(0.82
                                      + 0.18 * expandedProgress))
                 }
             }
-            .overlay(RoundedRectangle(cornerRadius: 28)
+            // 内容按面板圆角裁切，选中行底色不溢出圆角外
+            // （Scott 2026-12-24「色彩超范围了」）。
+            .clipShape(RoundedRectangle(cornerRadius: radius))
+            .overlay(RoundedRectangle(cornerRadius: radius)
                 .stroke(.white.opacity(0.18)))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
     }
+}
+
+extension Color {
+    /// 选中/高亮行（Scott 2026-12-24 14:21「蓝色配色
+    /// 不好看 改成更深的灰色凸显」）：深灰底 + 白字，
+    /// 不用蓝色；深浅模式一致凸显。
+    static let panelSelection = Color(white: 0.30)
 }
 
 extension View {
@@ -235,6 +251,15 @@ struct FloatingPanel<Content: View>: View {
                             }
                             .onEnded { _ in settleDrag() })
                     content()
+                        // Explicit width = current panel
+                        // width: during swipe-expand the
+                        // content reflows with the panel
+                        // instead of keeping an intrinsic
+                        // wider width (overflow/jump).
+                        .frame(width: lerp(min(maxWidth,
+                                               geo.size.width
+                                                   * widthFraction),
+                                           geo.size.width))
                         .frame(height: contentHeight(
                             geo: geo,
                             anchoredBottom: topAnchored
