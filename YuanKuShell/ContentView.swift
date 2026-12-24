@@ -2540,6 +2540,19 @@ struct PlaylistItem: Identifiable, Equatable {
     var smbSize: Int64 = 0
     /// Web video rel path, key for server userdata videoRatings.
     var rel: String? = nil
+    /// Build 57 影片详情 (web DATA.videos, read-only display):
+    /// meta.code 番号 (only when the server matched metadata;
+    /// never parsed out of the filename), file size / mtime
+    /// (file date -- the server has no release-date field),
+    /// pixel size, and userdata videoTags. All optional: a
+    /// missing field is omitted in the detail panel, never
+    /// invented. Non-server sources leave them empty.
+    var code: String? = nil
+    var fileSize: Int64 = 0
+    var fileMtime: Int64 = 0
+    var pixelWidth: Int = 0
+    var pixelHeight: Int = 0
+    var tags: [String] = []
     var id: String { url.absoluteString }
 }
 
@@ -3424,11 +3437,19 @@ struct WebView: UIViewRepresentable {
                         var v=rel?videoByRel[rel]:null;
                         var studio='';
                         try{ studio=v?(videoStudioOf(v).name||''):''; }catch(e){}
+                        var vtags=[];
+                        try{ vtags=(rel&&typeof videoTagsOf==='function')?videoTagsOf(rel):[]; }catch(e){}
                         return {url:a.href, rel:rel||'',
                                 title:((v&&v.name)||(a.textContent||'').trim()).slice(0,120),
                                 region:v?regionFor(v):'',
                                 studio:studio,
-                                actors:(v&&v.actors)||[]};
+                                actors:(v&&v.actors)||[],
+                                code:(v&&v.meta&&v.meta.code)||'',
+                                size:(v&&v.size)||0,
+                                mtime:(v&&v.mtime)||0,
+                                width:(v&&v.width)||0,
+                                height:(v&&v.height)||0,
+                                tags:vtags};
                       });
                     })())
                     """
@@ -3447,10 +3468,16 @@ struct WebView: UIViewRepresentable {
                                 let studio = (dict["studio"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                                 let actors = (dict["actors"] as? [String]) ?? []
                                 let rel = (dict["rel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                                let code = (dict["code"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                                 items.append(PlaylistItem(url: parsed,
                                                           title: t.isEmpty ? parsed.lastPathComponent : t,
                                                           region: region, studio: studio, actors: actors,
-                                                          rel: rel))
+                                                          rel: rel, code: code,
+                                                          fileSize: (dict["size"] as? NSNumber)?.int64Value ?? 0,
+                                                          fileMtime: (dict["mtime"] as? NSNumber)?.int64Value ?? 0,
+                                                          pixelWidth: (dict["width"] as? NSNumber)?.intValue ?? 0,
+                                                          pixelHeight: (dict["height"] as? NSNumber)?.intValue ?? 0,
+                                                          tags: (dict["tags"] as? [String]) ?? []))
                             }
                         }
                         if !items.contains(where: { $0.url == url }) {
