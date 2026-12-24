@@ -5105,10 +5105,22 @@ final class PlayerUIView: UIView {
     }
 }
 struct AirPlayButton: UIViewRepresentable {
+    /// Set when the picker is hidden behind another control
+    /// (top-bar slot): the owner keeps a weak ref and fires
+    /// the picker's own button on tap, so the system route
+    /// picker still anchors at that spot. Panel use leaves
+    /// this nil and overlays the picker directly.
+    var onMake: ((AVRoutePickerView) -> Void)? = nil
     func makeUIView(context: Context) -> AVRoutePickerView {
-        let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = .systemBlue; return v
+        let v = AVRoutePickerView(); v.tintColor = .white; v.activeTintColor = .systemBlue
+        onMake?(v)
+        return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+/// Weak holder for the hidden top-bar route picker.
+final class RoutePickerBox {
+    weak var view: AVRoutePickerView?
 }
 
 /// Build 43: guard-corrected playback clock, shared by
@@ -5198,9 +5210,46 @@ private struct DetailChipFlow: Layout {
     }
 }
 
+/// Resolution label + gold rule (Scott 2026-12-24
+/// 「4k 以上不管什么 都给4k金标」): 4K-and-above is gold
+/// no matter the dynamic range (HDR or SDR), codec, or
+/// source; below 4K stays plain white/grey. Judged on
+/// both dimensions, not height alone, so a cropped 4K
+/// (3840x1600), DCI 4K (4096x2160) and vertical 4K
+/// (2160x3840) all count -- the old height-only ladder
+/// labelled cropped 4K as 2K/1600P and missed the gold.
+/// 8K likewise (long side >= 7680 or short side >= 4320).
+/// Below 4K the ladder is long/short-side aware too, so
+/// cropped 2560x1080 reads 2K and vertical 1080x1920
+/// reads 1080, matching the web badge injection in
+/// ContentView (same thresholds, keep them in sync).
+private enum ResolutionLabel {
+    static func label(width: Int, height: Int,
+                      uppercaseP: Bool) -> String? {
+        let dims = [width, height].filter { $0 > 0 }
+        guard let long = dims.max(), let short = dims.min()
+        else { return nil }
+        let p = uppercaseP ? "P" : "p"
+        if long >= 7680 || short >= 4320 { return "8K" }
+        if long >= 3840 || short >= 2160 { return "4K" }
+        if long >= 2560 || short >= 1440 { return "2K" }
+        if long >= 1920 || short >= 1080 { return "1080" + p }
+        if long >= 1280 || short >= 720 { return "720" + p }
+        if long >= 854 || short >= 480 { return "480" + p }
+        return "\(short)" + p
+    }
+    /// Gold applies to the 4K/8K labels only; HDR/SDR and
+    /// codec never enter this check, so 4K SDR is gold
+    /// and a lone sub-4K HDR stays plain.
+    static func isGold(_ label: String) -> Bool {
+        label == "4K" || label == "8K"
+    }
+}
+
 /// Gold label with a slowly flowing highlight （金标溢彩，
-/// Scott 2026-12-24): used for 4K/8K and 高精字幕 only.
-/// Reduce Motion keeps a static gold gradient.
+/// Scott 2026-12-24): used for 4K-and-above (any HDR/SDR,
+/// codec or source) and 高精字幕 only. Reduce Motion
+/// keeps a static gold gradient.
 private struct GoldShimmerText: View {
     let text: String
     let font: Font
@@ -5366,6 +5415,16 @@ struct LivePlayerView: View {
     /// 1 填满画面 / 2 拉伸填满 / 3 双指缩放, persisted.
     /// Old session values 0/1/2 map onto the same modes.
     @AppStorage("playerAspectMode") private var aspectMode = 0
+    /// Top-bar slot occupant (Scott 2026-12-24 13:26):
+    /// long-press the 画面适配 button to replace that spot
+    /// with 投屏 / 小窗, or back to 画面适配. Persisted;
+    /// default 画面适配. The … panel keeps its own 投屏/小窗
+    /// entries either way. 设置「画面适配按钮」switch shows/
+    /// hides the slot itself, whatever occupies it; 设置
+    /// 「投屏入口」only governs the … panel entry, so an
+    /// explicitly chosen 投屏 slot stays even if that is off.
+    @AppStorage("playerTopSlotAction") private var topSlotAction = "aspect"
+    @State private var routePickerBox = RoutePickerBox()
     /// 画面比例 submenu: original / 4:3 / 5:4 / 16:9 /
     /// 16:10 / 18:9 / 21:9 / 2.35:1, persisted.
     @AppStorage("playerAspectRatio") private var aspectRatio = "original"
@@ -5553,10 +5612,15 @@ struct LivePlayerView: View {
         return CGSize(width: infoBadgeFrame.midX - infoToastFrame.midX,
                       height: infoBadgeFrame.midY - infoToastFrame.midY)
     }
-    /// Gold label （金标） applies to 4K/8K only; 720P/1080P
-    /// and a lone HDR (non-4K) stay plain white.
+    /// Gold label （金标）: every 4K-and-above video, HDR
+    /// or SDR, any codec/source (Scott 2026-12-24
+    /// 「4k 以上不管什么 都给4k金标」); below 4K --
+    /// including a lone sub-4K HDR -- stays plain white.
+    /// The label already encodes the both-dimensions
+    /// 4K test (ResolutionLabel), so dynamic range is
+    /// deliberately not consulted here.
     private var infoToastIsGoldResolution: Bool {
-        infoToastLabel == "4K" || infoToastLabel == "8K"
+        ResolutionLabel.isGold(infoToastLabel)
     }
     private var infoGoldGradient: LinearGradient {
         LinearGradient(
@@ -5960,7 +6024,8 @@ struct LivePlayerView: View {
                     HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             if infoToastIsGoldResolution {
-                                // 4K/8K (incl. "4K HDR") gold.
+                                // 4K+ gold: "4K HDR" and
+                                // "4K SDR" alike.
                                 GoldShimmerText(
                                     text: infoToastDynamicRange.isEmpty
                                         ? infoToastLabel
@@ -6230,53 +6295,7 @@ struct LivePlayerView: View {
                                 : "分辨率 \(infoToastLabel)")
                         }
                         if playerShowAspect {
-                        // dd 画面适配 menu (Scott 2026-12-24):
-                        // native Menu with checkmarked mode +
-                        // 画面比例 submenu, persisted choices.
-                        Menu {
-                            Picker("画面适配", selection: $aspectMode) {
-                                Text("适应画面").tag(0)
-                                Text("填满画面").tag(1)
-                                Text("拉伸填满").tag(2)
-                                Text("双指缩放").tag(3)
-                            }
-                            Divider()
-                            Menu("画面比例") {
-                                Picker("画面比例",
-                                       selection: $aspectRatio) {
-                                    Text("原始比例").tag("original")
-                                    Text("4:3").tag("4:3")
-                                    Text("5:4").tag("5:4")
-                                    Text("16:9").tag("16:9")
-                                    Text("16:10").tag("16:10")
-                                    Text("18:9").tag("18:9")
-                                    Text("21:9").tag("21:9")
-                                    Text("2.35:1").tag("2.35:1")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: aspectMode == 1
-                                  ? "arrow.up.left.and.arrow.down.right.circle"
-                                  : aspectMode == 2
-                                  ? "arrow.left.and.right.circle"
-                                  : aspectMode == 3
-                                  ? "arrow.up.left.and.arrow.down.right.magnifyingglass"
-                                  : "arrow.down.right.and.arrow.up.left.circle")
-                                .font(.title2.weight(.semibold))
-                                .frame(width: PlayerChrome.minTouchTarget,
-                                       height: PlayerChrome.minTouchTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("画面适配")
-                        .accessibilityValue(aspectModeLabel)
-                        .onChange(of: aspectMode) { _, _ in
-                            tapHaptic()
-                            // Entering/leaving pinch resets zoom.
-                            pinchScale = 1; pinchLastScale = 1
-                            pinchOffset = .zero
-                            pinchLastOffset = .zero
-                            announce("画面适配：\(aspectModeLabel)")
-                        }
+                            topSlotButton
                         }
                         if playerShowMore {
                         Button { tapHaptic(); withAnimation(chromeAnimation) { showMoreMenu.toggle() } } label: {
@@ -7315,20 +7334,16 @@ struct LivePlayerView: View {
         }
         return (item.pixelWidth, item.pixelHeight)
     }
-    /// Resolution badge, mirroring the web resTag ladder;
-    /// 4K/8K get the gold shimmer (Scott 金标 rule).
+    /// Resolution badge on the detail cover: same
+    /// both-dimensions ladder as the player badges and
+    /// the web list (ResolutionLabel), so cropped /
+    /// vertical 4K is labelled 4K here too, not 2K.
+    /// 4K-and-above gets the gold shimmer whatever the
+    /// HDR/SDR or codec; below 4K plain white.
     private var detailResBadge: String? {
-        let h = detailPixelSize.1
-        guard h > 0 else { return nil }
-        switch h {
-        case 4320...: return "8K"
-        case 2160...: return "4K"
-        case 1440...: return "2K"
-        case 1080...: return "1080p"
-        case 720...: return "720p"
-        case 480...: return "480p"
-        default: return "\(h)p"
-        }
+        ResolutionLabel.label(width: detailPixelSize.0,
+                              height: detailPixelSize.1,
+                              uppercaseP: false)
     }
     private var detailFileSizeText: String? {
         let bytes = item.fileSize > 0 ? item.fileSize
@@ -7361,7 +7376,7 @@ struct LivePlayerView: View {
             }
             if let badge = detailResBadge {
                 Group {
-                    if badge == "4K" || badge == "8K" {
+                    if ResolutionLabel.isGold(badge) {
                         GoldShimmerText(
                             text: badge,
                             font: .footnote.weight(.heavy))
@@ -7374,6 +7389,16 @@ struct LivePlayerView: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Color.black.opacity(0.55),
                             in: Capsule())
+                .overlay(Capsule()
+                    .stroke(ResolutionLabel.isGold(badge)
+                                ? AnyShapeStyle(infoGoldGradient)
+                                : AnyShapeStyle(.clear),
+                            lineWidth: 1.2))
+                .shadow(color: ResolutionLabel.isGold(badge)
+                            ? Color(red: 1, green: 0.72,
+                                    blue: 0.2).opacity(0.45)
+                            : .clear,
+                        radius: 7)
             }
         }
     }
@@ -7686,8 +7711,28 @@ struct LivePlayerView: View {
                         Text("文件属性（只读）").font(.caption)
                             .foregroundColor(.secondary)
                         if detailPixelSize.0 > 0 {
-                            LabeledContent("分辨率", value:
-                                "\(detailPixelSize.0)×\(detailPixelSize.1)")
+                            // Pixel size + the same 4K gold
+                            // rule as the cover badge:
+                            // 4K-and-above gold (HDR/SDR
+                            // alike), below plain.
+                            LabeledContent("分辨率") {
+                                HStack(spacing: 6) {
+                                    Text("\(detailPixelSize.0)×\(detailPixelSize.1)")
+                                    if let badge = detailResBadge {
+                                        if ResolutionLabel
+                                            .isGold(badge) {
+                                            GoldShimmerText(
+                                                text: badge,
+                                                font: .body
+                                                    .weight(.semibold))
+                                        } else {
+                                            Text(badge)
+                                                .foregroundColor(
+                                                    .secondary)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.rel != nil
@@ -9151,6 +9196,158 @@ struct LivePlayerView: View {
     /// show (Scott 2026-12-24: 设置里的「更多选单」开关
     /// 只控制右上角 … 按钮本身显隐，不控制面板内容). Tapping
     /// outside closes; row actions are the original logic.
+    /// Top-bar slot (Scott 2026-12-24 13:26): one spot,
+    /// three possible occupants. Tap performs the current
+    /// occupant (画面适配 menu / system route picker /
+    /// manual PiP); long-press opens the native context
+    /// menu anchored at the button to swap the occupant,
+    /// persisted in playerTopSlotAction. Manual PiP here is
+    /// the same toggle as the … panel entry, so 设置
+    /// 「退后台启动小窗」never blocks it.
+    @ViewBuilder
+    private var topSlotButton: some View {
+        Group {
+            switch topSlotAction {
+            case "airplay":
+                Button {
+                    tapHaptic()
+                    presentRoutePicker()
+                } label: {
+                    Image(systemName: "airplayvideo")
+                        .font(.title2.weight(.semibold))
+                        .foregroundColor(airPlayActive ? .blue : .white)
+                        .frame(width: PlayerChrome.minTouchTarget,
+                               height: PlayerChrome.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("投屏")
+                .accessibilityValue(airPlayActive ? "已连接" : "未连接")
+                .background {
+                    // Hidden system picker anchored at the
+                    // slot; presentRoutePicker fires its
+                    // button. Kept in the hierarchy (not
+                    // hit-testable) so the picker presents.
+                    AirPlayButton { routePickerBox.view = $0 }
+                        .frame(width: 1, height: 1)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            case "pip":
+                Button {
+                    tapHaptic()
+                    guard PiPManager.shared.isSupported else {
+                        announce("小窗不支持")
+                        return
+                    }
+                    if useVLC { vlcEngine.togglePiP() }
+                    else { PiPManager.shared.toggle() }
+                } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.title2.weight(.semibold))
+                        .foregroundColor(.white)
+                        .opacity(PiPManager.shared.isSupported ? 1 : 0.35)
+                        .frame(width: PlayerChrome.minTouchTarget,
+                               height: PlayerChrome.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("小窗播放")
+                .accessibilityValue(PiPManager.shared.isSupported
+                                    ? "画中画" : "不支持")
+            default:
+                // dd 画面适配 menu (Scott 2026-12-24):
+                // native Menu with checkmarked mode +
+                // 画面比例 submenu, persisted choices.
+                Menu {
+                    Picker("画面适配", selection: $aspectMode) {
+                        Text("适应画面").tag(0)
+                        Text("填满画面").tag(1)
+                        Text("拉伸填满").tag(2)
+                        Text("双指缩放").tag(3)
+                    }
+                    Divider()
+                    Menu("画面比例") {
+                        Picker("画面比例",
+                               selection: $aspectRatio) {
+                            Text("原始比例").tag("original")
+                            Text("4:3").tag("4:3")
+                            Text("5:4").tag("5:4")
+                            Text("16:9").tag("16:9")
+                            Text("16:10").tag("16:10")
+                            Text("18:9").tag("18:9")
+                            Text("21:9").tag("21:9")
+                            Text("2.35:1").tag("2.35:1")
+                        }
+                    }
+                } label: {
+                    Image(systemName: aspectMode == 1
+                          ? "arrow.up.left.and.arrow.down.right.circle"
+                          : aspectMode == 2
+                          ? "arrow.left.and.right.circle"
+                          : aspectMode == 3
+                          ? "arrow.up.left.and.arrow.down.right.magnifyingglass"
+                          : "arrow.down.right.and.arrow.up.left.circle")
+                        .font(.title2.weight(.semibold))
+                        .frame(width: PlayerChrome.minTouchTarget,
+                               height: PlayerChrome.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("画面适配")
+                .accessibilityValue(aspectModeLabel)
+            }
+        }
+        .contextMenu {
+            Picker("替换为", selection: $topSlotAction) {
+                Label("画面适配",
+                      systemImage: "arrow.down.right.and.arrow.up.left.circle")
+                    .tag("aspect")
+                Label("投屏", systemImage: "airplayvideo")
+                    .tag("airplay")
+                Label("小窗", systemImage: "pip.enter")
+                    .tag("pip")
+            }
+        }
+        .onChange(of: topSlotAction) { _, new in
+            tapHaptic()
+            let name = new == "airplay" ? "投屏"
+                : new == "pip" ? "小窗" : "画面适配"
+            announce("顶栏按钮已替换为\(name)，长按可再换")
+            AppLog.write("player", "top slot -> \(new)")
+        }
+        .onChange(of: aspectMode) { _, _ in
+            tapHaptic()
+            // Entering/leaving pinch resets zoom.
+            pinchScale = 1; pinchLastScale = 1
+            pinchOffset = .zero
+            pinchLastOffset = .zero
+            announce("画面适配：\(aspectModeLabel)")
+        }
+        .onAppear { refreshAirPlayActive() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: AVAudioSession.routeChangeNotification)) { _ in
+            refreshAirPlayActive()
+        }
+    }
+    /// Fire the hidden AVRoutePickerView's own button so
+    /// the system route picker opens anchored at the slot.
+    private func presentRoutePicker() {
+        guard let picker = routePickerBox.view else {
+            AppLog.write("player", "route picker tap ignored: no picker view")
+            return
+        }
+        func findButton(_ view: UIView) -> UIButton? {
+            if let button = view as? UIButton { return button }
+            for sub in view.subviews {
+                if let button = findButton(sub) { return button }
+            }
+            return nil
+        }
+        if let button = findButton(picker) {
+            button.sendActions(for: .touchUpInside)
+        } else {
+            AppLog.write("player", "route picker tap ignored: no button in picker")
+        }
+    }
     private func refreshAirPlayActive() {
         airPlayActive = AVAudioSession.sharedInstance()
             .currentRoute.outputs
@@ -9806,8 +10003,12 @@ struct LivePlayerView: View {
                 if infoToastAudioChannels == 0 { infoToastAudioChannels = channels }
                 if let size {
                     videoPixelSize = size
-                    let h = Int(min(size.width, size.height))
-                    if h > 0 { resolution = "\(h)P" }
+                    if let label = ResolutionLabel.label(
+                        width: Int(size.width.rounded()),
+                        height: Int(size.height.rounded()),
+                        uppercaseP: true) {
+                        resolution = label
+                    }
                     showInfoToast(pixelSize: size)
                 }
             }
@@ -9930,14 +10131,18 @@ struct LivePlayerView: View {
         guard infoToastPending, size.width > 0, size.height > 0 else { return }
         infoToastPending = false
         let w = Int(size.width.rounded()), h = Int(size.height.rounded())
-        infoToastLabel = min(w, h) >= 4320 ? "8K"\n            : min(w, h) >= 2160 ? "4K" : "\(min(w, h))P"
+        // Both-dimensions ladder: cropped 3840x1600 and
+        // vertical 2160x3840 are 4K (gold, SDR included),
+        // not 1600P/2K as the old short-side test gave.
+        infoToastLabel = ResolutionLabel.label(
+            width: w, height: h, uppercaseP: true) ?? ""
         // 高精 = a Medium track exists for this video, loaded
         // or not (same check as the gold list badge).
         infoToastHighSubtitle = pregenTrackModel == "medium"
             || PregenSubtitleCache.hasHighPrecisionTrack(
                 videoID: pregenVideoID,
                 index: PregenSubtitleCache.localIndex())
-        if resolution.isEmpty { resolution = "\(min(w, h))P" }
+        if resolution.isEmpty { resolution = infoToastLabel }
         infoToastSeq += 1
         let seq = infoToastSeq
         infoToastShrinking = false

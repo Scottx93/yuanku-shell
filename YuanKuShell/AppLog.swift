@@ -85,6 +85,7 @@ struct AppLogView: View {
                 }
             }
             .navigationTitle("App 日志")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .sensoryFeedback(.success, trigger: copied) { _, new in new }
             .bottomConfirmationDialog("清空 App 日志？",

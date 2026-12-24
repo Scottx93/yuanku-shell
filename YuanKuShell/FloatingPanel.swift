@@ -26,15 +26,38 @@ import UIKit
 // （影片详情/选集长列表）浮动大面板 + 两档滑动放大，
 // 放大时宽度/边距插值到全屏，不破坏两档。
 
-extension View {
-    /// 字幕面板同款毛玻璃样式（单一来源，勿各处复制参数）。
-    func floatingPanelStyle() -> some View {
-        self
-            .background(.ultraThinMaterial,
-                        in: RoundedRectangle(cornerRadius: 28))
+/// 字幕面板同款毛玻璃样式（单一来源，勿各处复制参数）。
+/// Build 57 底色统一（Scott 2026-12-24）：毛玻璃之上
+/// 染资源库页面底色（--bg #111318 夜间 / #f4f5f7
+/// 浅色），浮动态保留一点透光层次，展开全屏
+/// （expandedProgress=1）时实色，与资源库主页底色
+/// 完全一致，不再是系统 material 的灰。
+private struct FloatingPanelStyle: ViewModifier {
+    var expandedProgress: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 28)
+                        .fill(AppTheme.pageBackground(colorScheme)
+                            .opacity(0.82
+                                     + 0.18 * expandedProgress))
+                }
+            }
             .overlay(RoundedRectangle(cornerRadius: 28)
                 .stroke(.white.opacity(0.18)))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+    }
+}
+
+extension View {
+    func floatingPanelStyle(
+        expandedProgress: CGFloat = 0) -> some View {
+        modifier(FloatingPanelStyle(
+            expandedProgress: expandedProgress))
     }
 }
 
@@ -187,7 +210,7 @@ struct FloatingPanel<Content: View>: View {
                 .frame(width: lerp(min(maxWidth,
                                        geo.size.width * widthFraction),
                                    geo.size.width))
-                .floatingPanelStyle()
+                .floatingPanelStyle(expandedProgress: progress)
                 .padding(.trailing, trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
                 .padding(.bottom, keyboardHeight > 0

@@ -66,6 +66,7 @@ struct AddStorageView: View {
                 }
             }
             .navigationTitle("新增网络储存")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -160,6 +161,7 @@ struct YuanKuAddView: View {
             }
         }
         .navigationTitle("源库")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .bottomConfirmationDialog("清除已保存的源库地址？",
                             isPresented: $showClearConfirm,
@@ -202,7 +204,7 @@ struct OpenLinkView: View {
                 .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             Section { Text("支持直链视频（MP4/MOV/MKV/WMV 等），播放与 AI 字幕走现有播放器。").font(.footnote).foregroundStyle(.secondary) }
-        }.navigationTitle("开启连结").navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle("开启连结").navigationBarTitleDisplayMode(.inline).yuankuPageBackground()
     }
 }
 
@@ -336,6 +338,7 @@ struct LocalFilesView: View {
             }
         }
         .navigationTitle("本机档案").navigationBarTitleDisplayMode(.inline)
+        .yuankuPageBackground()
         .fileImporter(isPresented: $importing, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .data],
                       allowsMultipleSelection: false) { r in
             guard case .success(let urls) = r, let u = urls.first else { return }
@@ -729,7 +732,7 @@ struct FTPView: View {
                     }
                 }
             }
-        }.navigationTitle("FTP").navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle("FTP").navigationBarTitleDisplayMode(.inline).yuankuPageBackground()
     }
     private func connect() {
         busy = true; busyLabel = "连接中…"; status = ""
@@ -907,6 +910,7 @@ struct WiFiTransferView: View {
             }
         }
         .navigationTitle("Wi-Fi 传输").navigationBarTitleDisplayMode(.inline)
+        .yuankuPageBackground()
         .onAppear { server.start(); files = LocalFilesView.listDocs(); filesLoaded = true }
         .onDisappear { server.stop() }
         .onChange(of: server.received) { _ in files = LocalFilesView.listDocs() }

@@ -675,6 +675,7 @@ struct FilesTabView: View {
                 }
             }
             .navigationTitle("文件")
+            .yuankuPageBackground()
             .bottomConfirmationDialog(
                 "移除「\(pendingFolderRemove?.name ?? "")」？",
                 isPresented: Binding(
@@ -784,6 +785,7 @@ struct DownloadedVideosView: View {
             }
         }
         .navigationTitle("下载到本机")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .bottomConfirmationDialog("删除本机文件？",
             isPresented: Binding(
@@ -933,6 +935,7 @@ struct PhotosBrowserView: View {
             }
         }
         .navigationTitle("相册")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if hiddenCount > 0 {
@@ -969,7 +972,8 @@ struct PhotosBrowserView: View {
                 Text(errorText)
                     .font(.footnote)
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .yuankuCardBackground(in: Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
                     .padding(.bottom, 16)
             }
         }

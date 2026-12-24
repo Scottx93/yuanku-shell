@@ -7,6 +7,100 @@ import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
 
+/// App-wide page colours (build 57, Scott 2026-12-24
+/// 「夜间背景色和资源库夜间底色一致」+「浅色也做颜色
+/// 一致」): every native page sits on the 资源库 web
+/// page's own --bg -- #111318 dark / #f4f5f7 light --
+/// instead of each surface's system shade (grouped
+/// black, sheet grey, material tint all differed).
+/// Cards keep a discernible step using the web --card
+/// (#1c1f26 / #ffffff) and --card2 (#242833 / #eceef2),
+/// so hierarchy survives the unification. Single source:
+/// change a colour here, never per page. The web page
+/// itself is untouched (its CSS already carries these).
+enum AppTheme {
+    static func pageBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.067, green: 0.075, blue: 0.094)  // #111318
+            : Color(red: 0.957, green: 0.961, blue: 0.969)  // #f4f5f7
+    }
+    static func cardBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.110, green: 0.122, blue: 0.149)  // #1c1f26
+            : Color.white                                   // #ffffff
+    }
+    static func cardSecondaryBackground(
+        _ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.141, green: 0.157, blue: 0.200)  // #242833
+            : Color(red: 0.925, green: 0.933, blue: 0.949)  // #eceef2
+    }
+    static func uiPageBackground(_ scheme: ColorScheme) -> UIColor {
+        scheme == .dark
+            ? UIColor(red: 0.067, green: 0.075, blue: 0.094,
+                      alpha: 1)
+            : UIColor(red: 0.957, green: 0.961, blue: 0.969,
+                      alpha: 1)
+    }
+}
+
+/// Page background = 资源库 --bg in both appearances.
+/// Apply to each page's root List / Form / ScrollView /
+/// Group (inside its NavigationStack, and on pushed
+/// destinations too): hides the scroll view's own system
+/// background, fills behind it (incl. safe areas), and
+/// paints the navigation bar + sheet presentation the
+/// same colour so no band of a different shade shows at
+/// the top or around a sheet. The floating tab bar is
+/// deliberately left to the system glass (build 57 tab
+/// design); row/card fills stay a step above the page.
+private struct YuankuPageBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        let page = AppTheme.pageBackground(colorScheme)
+        content
+            .scrollContentBackground(.hidden)
+            .background(page.ignoresSafeArea())
+            .toolbarBackground(page, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .presentationBackground(page)
+    }
+}
+
+/// Card fill = web --card, one step above the page.
+private struct YuankuCardBackground<S: Shape>: ViewModifier {
+    var shape: S
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        content.background(
+            AppTheme.cardBackground(colorScheme), in: shape)
+    }
+}
+
+/// Bottom action bar on the page colour (was system
+/// .bar material, a different shade from --bg), with
+/// the hairline .bar used to draw.
+private struct YuankuBarBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        content
+            .background(AppTheme.pageBackground(colorScheme))
+            .overlay(alignment: .top) { Divider() }
+    }
+}
+
+extension View {
+    func yuankuPageBackground() -> some View {
+        modifier(YuankuPageBackground())
+    }
+    func yuankuCardBackground<S: Shape>(in shape: S) -> some View {
+        modifier(YuankuCardBackground(shape: shape))
+    }
+    func yuankuBarBackground() -> some View {
+        modifier(YuankuBarBackground())
+    }
+}
+
 /// HIG minimum tap target (44pt) for icon / small text buttons.
 private extension View {
     func higIconTapTarget() -> some View {
@@ -269,8 +363,7 @@ struct ContentView: View {
     /// Page background (#f4f5f7 light / #111318 dark, matching web --bg)
     /// fills the whole screen incl. status-bar area: no colour split.
     private var pageBg: Color {
-        webTheme == "dark" ? Color(red: 0.067, green: 0.075, blue: 0.094)
-                           : Color(red: 0.957, green: 0.961, blue: 0.969)
+        AppTheme.pageBackground(webTheme == "dark" ? .dark : .light)
     }
 
     /// Build 57 button refinement: tab icons are one family
@@ -380,7 +473,8 @@ struct ContentView: View {
                         }
                     }
                     .padding(22)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .yuankuCardBackground(in: RoundedRectangle(cornerRadius: 20))
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
                     .padding(.horizontal, 32)
                     .padding(.bottom, 110)
                 }
@@ -505,6 +599,7 @@ struct LocalFoldersMergedView: View {
                 .accessibilityHint("打开这个文件夹")
             }
             .navigationTitle("本机")
+            .yuankuPageBackground()
         }
     }
 }
@@ -809,6 +904,7 @@ struct GenerationTasksView: View {
             }
             }
             .navigationTitle("任务")
+            .yuankuPageBackground()
             .bottomConfirmationDialog(
                 "清除已完成任务记录？",
                 isPresented: $confirmClearCompletedTasks,
@@ -1186,7 +1282,7 @@ struct SettingsTabView: View {
                                 // is left alone.
                                 PiPManager.shared.refreshAutoStartSetting()
                             }
-                        Text("关闭后不自动开小窗；更多选单仍可手动启动。")
+                        Text("关闭后不自动开小窗；更多选单（或顶栏替换为小窗时）仍可手动启动。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .settingsExpandedRow()
@@ -1227,9 +1323,12 @@ struct SettingsTabView: View {
                     Toggle("投屏入口", isOn: $playerShowAirPlay)
                         .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowAirPlay)
-                    Toggle("画面适配按钮", isOn: $playerShowAspect)
+                    Toggle("画面适配按钮（顶栏位置）", isOn: $playerShowAspect)
                         .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowAspect)
+                    Text("长按顶栏该按钮可替换为投屏或小窗，再长按换回；此开关控制该位置显隐，「投屏入口」只控制更多选单里的投屏。")
+                        .font(.footnote).foregroundColor(.secondary)
+                        .padding(.leading, 58).settingsRow()
                     Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
                         .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
@@ -1571,6 +1670,7 @@ struct SettingsTabView: View {
         // the safe-area top instead of sliding clipped under
         // a transparent collapsed-title bar.
         .navigationTitle("")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .bottomConfirmationDialog(
@@ -1731,6 +1831,7 @@ struct SettingsTabView: View {
             .padding(20)
         }
         .navigationTitle(meRole == "admin" ? "用户管理" : "账号设置")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -1873,6 +1974,7 @@ struct SettingsTabView: View {
             .padding(20)
         }
         .navigationTitle("授权管理")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -1951,6 +2053,7 @@ struct SettingsTabView: View {
             .padding(20)
         }
         .navigationTitle("新建用户")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -2569,6 +2672,7 @@ struct ServerSettingsView: View {
                 }
             }
             .navigationTitle(title)
+            .yuankuPageBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }.higTextTapTarget()
@@ -2821,6 +2925,146 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.add(
             WeakScriptMessageHandler(context.coordinator),
             name: "yuankuSubtitleBadge")
+        // Resolution gold badge (build 57, Scott 2026-12-24
+        // 「4k 以上不管什么 都给4k金标」): the web page's
+        // resBadge renders every resolution as the same
+        // accent-yellow .badge, and its resTag ladder is
+        // height-only, so cropped 4K (3840x1600) shows as
+        // a plain "2K". Shell-only injection, layout
+        // untouched -- badge colour/text only:
+        //   * 4K-and-above (long side >= 3840 or short
+        //     side >= 2160; 8K >= 7680 / >= 4320), HDR or
+        //     SDR, any codec/source: gold shimmer badge,
+        //     relabelled 4K/8K when resTag said less, and
+        //     the .vmeta "3840x1600 2K" label corrected
+        //     to 4K in gold text.
+        //   * Below 4K: plain white/grey badge (page
+        //     --card2/--muted/--line, so light and dark
+        //     both read), label unchanged.
+        // Same thresholds as ResolutionLabel in
+        // LiveTranslate.swift -- keep them in sync.
+        // Browser use of the web page is untouched; a
+        // server-side resTag fix would supersede this.
+        let resolutionGoldJS = #"""
+        (function(){
+          if (window.__yuankuResGoldInstalled) return;
+          window.__yuankuResGoldInstalled = true;
+          var timer = null, cachedSrc = null, byRel = {};
+          function injectCSS(){
+            if (document.getElementById('yuanku-res-gold-css')) return;
+            var s = document.createElement('style');
+            s.id = 'yuanku-res-gold-css';
+            s.textContent =
+              '.badge{background:var(--card2);color:var(--muted);'
+              + 'box-shadow:inset 0 0 0 1px var(--line);}'
+              + '.badge.yuanku-gold-4k{color:#3a2400;'
+              + 'background:linear-gradient(110deg,#b7791f,#d48806 25%,'
+              + '#f6c453 45%,#fff2b0 55%,#f6c453 65%,#d48806 85%,#b7791f);'
+              + 'background-size:200% 100%;'
+              + 'box-shadow:0 0 0 1px rgba(212,136,6,.65),'
+              + '0 0 8px rgba(246,196,83,.55);'
+              + 'animation:yuanku-gold-flow 2.8s linear infinite;}'
+              + '.yuanku-gold-text{font-weight:700;color:#b7791f;'
+              + 'background:linear-gradient(110deg,#b7791f,#d48806 30%,'
+              + '#f6c453 50%,#d48806 70%,#b7791f);'
+              + 'background-size:200% 100%;'
+              + '-webkit-background-clip:text;background-clip:text;'
+              + '-webkit-text-fill-color:transparent;'
+              + 'animation:yuanku-gold-flow 2.8s linear infinite;}'
+              + '@keyframes yuanku-gold-flow{'
+              + 'from{background-position:200% 0;}'
+              + 'to{background-position:-100% 0;}}'
+              + '@media (prefers-reduced-motion: reduce){'
+              + '.badge.yuanku-gold-4k,.yuanku-gold-text{animation:none;}}';
+            (document.head || document.documentElement).appendChild(s);
+          }
+          function labelFor(w, h){
+            var dims = [w, h].filter(function(n){ return n > 0; });
+            if (!dims.length) return '';
+            var long = Math.max.apply(null, dims);
+            var short = Math.min.apply(null, dims);
+            if (long >= 7680 || short >= 4320) return '8K';
+            if (long >= 3840 || short >= 2160) return '4K';
+            if (long >= 2560 || short >= 1440) return '2K';
+            if (long >= 1920 || short >= 1080) return '1080p';
+            if (long >= 1280 || short >= 720) return '720p';
+            if (long >= 854 || short >= 480) return '480p';
+            return short + 'p';
+          }
+          function isGold(t){ return t === '4K' || t === '8K'; }
+          function videoMap(){
+            var videos = null;
+            try { videos = DATA.videos || null; } catch(e){}
+            if (!videos) return {};
+            if (cachedSrc !== videos) {
+              cachedSrc = videos; byRel = {};
+              for (var i = 0; i < videos.length; i++) {
+                if (videos[i] && videos[i].rel) byRel[videos[i].rel] = videos[i];
+              }
+            }
+            return byRel;
+          }
+          function setGold(el, cls, on){
+            if (el.classList.contains(cls) !== on) {
+              el.classList.toggle(cls, on);
+            }
+          }
+          function apply(){
+            injectCSS();
+            var map = videoMap();
+            var links = document.querySelectorAll('a[data-video-rel]');
+            var seen = [];
+            for (var i = 0; i < links.length; i++) {
+              var v = map[links[i].dataset.videoRel];
+              var label = v ? labelFor(v.width || 0, v.height || 0) : '';
+              var badge = links[i].querySelector('.badge');
+              if (badge) {
+                seen.push(badge);
+                if (label && badge.textContent !== label) {
+                  badge.textContent = label;
+                }
+                setGold(badge, 'yuanku-gold-4k',
+                        isGold(label || badge.textContent));
+              }
+              if (!label) continue;
+              var card = links[i].closest('.vitem')
+                || links[i].parentElement;
+              var meta = card && card.querySelector('.vmeta');
+              if (!meta) continue;
+              var spans = meta.querySelectorAll('span');
+              for (var j = 0; j < spans.length; j++) {
+                var m = spans[j].textContent
+                  .match(/^(\d+)×(\d+)\s+(\S+)$/);
+                if (!m) continue;
+                var want = m[1] + '×' + m[2] + ' ' + label;
+                if (spans[j].textContent !== want) {
+                  spans[j].textContent = want;
+                }
+                setGold(spans[j], 'yuanku-gold-text', isGold(label));
+              }
+            }
+            // Any .badge outside a video link: judge by its
+            // own text (4K/8K gold, the rest plain via CSS).
+            var all = document.querySelectorAll('.badge');
+            for (var k = 0; k < all.length; k++) {
+              if (seen.indexOf(all[k]) >= 0) continue;
+              setGold(all[k], 'yuanku-gold-4k',
+                      isGold(all[k].textContent));
+            }
+          }
+          function schedule(){
+            if (timer) return;
+            timer = setTimeout(function(){ timer = null; apply(); }, 150);
+          }
+          document.addEventListener('DOMContentLoaded', schedule);
+          new MutationObserver(schedule).observe(
+            document.documentElement, {childList:true, subtree:true});
+          schedule();
+        })();
+        """#
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: resolutionGoldJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
         // Batch pregeneration (build 38): the list multi-select
         // posts [{rel,url,title,region}]; native queues them.
         cfg.userContentController.add(
@@ -3226,8 +3470,8 @@ struct WebView: UIViewRepresentable {
     /// through until the page paints.
     func applyBackground(to wv: WKWebView) {
         let bg: UIColor = webTheme == "dark"
-            ? UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1)   // #111318
-            : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1)   // #f4f5f7
+            ? AppTheme.uiPageBackground(.dark)
+            : AppTheme.uiPageBackground(.light)
         wv.isOpaque = false
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
@@ -3636,6 +3880,7 @@ struct LicensesView: View {
                 }.padding(.vertical, 4)
             }
             .navigationTitle("开源许可")
+            .yuankuPageBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }.higTextTapTarget()
