@@ -1,5 +1,5 @@
 name: Build IPA
-run-name: 源库 v2.0 build 66
+run-name: 源库 v2.0 build 67
 
 on:
   push:
@@ -49,14 +49,14 @@ jobs:
           test -n "$APP_PATH"
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -qry YuanKuShell-build66.ipa Payload
-          ls -lh YuanKuShell-build66.ipa
+          zip -qry YuanKuShell-build67.ipa Payload
+          ls -lh YuanKuShell-build67.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: YuanKuShell-IPA
-          path: YuanKuShell-build66.ipa
+          path: YuanKuShell-build67.ipa
 
       - name: Publish latest release
         env:
@@ -66,4 +66,4 @@ jobs:
           BUILD=$(grep -m1 'CFBundleVersion' project.yml | sed -E 's/.*: *"?([^"]+)"?/\1/')
           echo "Release version: v$VERSION build $BUILD"
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest YuanKuShell-build66.ipa --title "源库 v$VERSION build $BUILD" --notes "源库 v$VERSION build $BUILD — Unsigned IPA built from ${{ github.sha }}." --latest
+          gh release create latest YuanKuShell-build67.ipa --title "源库 v$VERSION build $BUILD" --notes "源库 v$VERSION build $BUILD — Unsigned IPA built from ${{ github.sha }}." --latest

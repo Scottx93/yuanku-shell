@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import PhotosUI
 import AVFoundation
 import WebKit
 import CryptoKit
@@ -841,6 +842,13 @@ struct PhotosBrowserView: View {
     @State private var loadingID: String?
     @State private var errorText = ""
     @State private var changeObserver: PhotosChangeObserver?
+    // Build 67 (Scott 2026-12-25: 「我们也用系统选择器呢」):
+    // adding videos uses the system PhotosPicker like
+    // WeChat -- no limited-library authorization popup.
+    // The grid above still browses authorized/limited assets.
+    @State private var pickingPhotos = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var importingPicked = false
     @Environment(\.scenePhase) private var scenePhase
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
     // no remove/restore; album shows all system videos.
@@ -854,7 +862,7 @@ struct PhotosBrowserView: View {
                         Label("相册里没有视频", systemImage: "photo.on.rectangle")
                     } description: {
                         Text(status == .limited
-                             ? "当前是受限访问，只显示你允许的照片。可在系统设置里改为完整访问。"
+                             ? "当前是受限访问，只显示你允许的照片。点下面用系统选择器选视频，不用改权限。"
                              : "相册里暂时没有可播放的视频。")
                     } actions: {
                         Button("刷新相册") {
@@ -864,8 +872,8 @@ struct PhotosBrowserView: View {
                         .buttonStyle(.borderedProminent)
                         .frame(minHeight: 44)
                         if status == .limited {
-                            Button("添加更多可访问照片") {
-                                presentLimitedLibraryPicker()
+                            Button("从相册添加视频") {
+                                pickingPhotos = true
                             }
                             .buttonStyle(.bordered)
                             .frame(minHeight: 44)
@@ -892,14 +900,12 @@ struct PhotosBrowserView: View {
                                 }
                             }
                             if status == .limited {
-                                // Build 65 (Scott 2026-12-24:
-                                // 「而且可以选择更多」): like
-                                // WeChat's limited-access grid,
-                                // a trailing tile opens the
-                                // system picker to grant more
-                                // photos without full access.
+                                // Build 67: trailing tile opens
+                                // the system PhotosPicker
+                                // (WeChat-style, no popup);
+                                // picked videos import & play.
                                 Button {
-                                    presentLimitedLibraryPicker()
+                                    pickingPhotos = true
                                 } label: {
                                     // Build 66: square defined by
                                     // clear fill like PhotoAssetCell;
@@ -911,7 +917,7 @@ struct PhotosBrowserView: View {
                                             VStack(spacing: 8) {
                                                 Image(systemName: "plus")
                                                     .font(.title2)
-                                                Text("添加更多\n可访问照片")
+                                                Text("从相册\n添加视频")
                                                     .font(.footnote)
                                                     .multilineTextAlignment(.center)
                                             }
@@ -920,7 +926,7 @@ struct PhotosBrowserView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel("添加更多可访问照片")
+                                .accessibilityLabel("从相册添加视频")
                             }
                         }
                         .padding(3)
@@ -930,15 +936,20 @@ struct PhotosBrowserView: View {
                 ContentUnavailableView {
                     Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
                 } description: {
-                    Text("源库需要相册权限才能浏览和播放相册视频。请在系统设置里允许。")
+                    Text("浏览相册网格需要相册权限；也可以直接用系统选择器选视频，不用授权。")
                 } actions: {
+                    Button("从相册添加视频") {
+                        pickingPhotos = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
                     Button("去系统设置") {
                         if let url = URL(string: UIApplication
                             .openSettingsURLString) {
                             UIApplication.shared.open(url)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .frame(minHeight: 44)
                 }
             default:
@@ -950,11 +961,11 @@ struct PhotosBrowserView: View {
             if status == .limited {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        presentLimitedLibraryPicker()
+                        pickingPhotos = true
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("添加更多可访问照片")
+                    .accessibilityLabel("从相册添加视频")
                 }
             }
         }
@@ -962,7 +973,7 @@ struct PhotosBrowserView: View {
         .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .overlay(alignment: .bottom) {
-            if !errorText.isEmpty {
+            if importingPicked || !errorText.isEmpty {
                 Text(errorText)
                     .font(.footnote)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1004,28 +1015,71 @@ struct PhotosBrowserView: View {
             if phase == .active { reload() }
         }
         .refreshable { reload() }
+        .photosPicker(isPresented: $pickingPhotos,
+                      selection: $photoItems,
+                      maxSelectionCount: 20, matching: .videos)
+        .onChange(of: photoItems) { items in
+            guard !items.isEmpty else { return }
+            importPicked(items)
+        }
     }
 
-    /// Build 65: limited access -- let the user grant
-    /// more photos via the system limited-library picker
-    /// (WeChat-style 「添加更多可访问照片」) instead of
-    /// forcing full access in Settings. Newly granted
-    /// assets arrive through PhotosChangeObserver.
-    private func presentLimitedLibraryPicker() {
-        guard status == .limited else { return }
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
-            .first
-        var top = window?.rootViewController
-        while let presented = top?.presentedViewController {
-            top = presented
+    /// Build 67: system PhotosPicker import (no popup,
+    /// no authorization change). Reuses LocalFilesView's
+    /// fast original-copy path when the asset is fetchable
+    /// and falls back to system export under limited
+    /// access; imported videos play immediately and also
+    /// land in 本机已存视频.
+    private func importPicked(_ items: [PhotosPickerItem]) {
+        importingPicked = true
+        errorText = "正在导入 \(items.count) 个相册视频…"
+        AppLog.write("photos",
+                     "picker import start count=\(items.count)")
+        Task {
+            let t0 = Date()
+            var imported: [URL] = []
+            await withTaskGroup(of: URL?.self) { group in
+                var iterator = items.makeIterator()
+                func enqueueNext() {
+                    guard let item = iterator.next() else { return }
+                    group.addTask {
+                        do {
+                            if let url = try await LocalFilesView
+                                .importOriginal(item) {
+                                return url
+                            }
+                            return try await item.loadTransferable(
+                                type: ImportedMovie.self)?.url
+                        } catch {
+                            AppLog.write("photos",
+                                "picker import item failed error=\(error.localizedDescription)")
+                            return nil
+                        }
+                    }
+                }
+                for _ in 0..<min(3, items.count) { enqueueNext() }
+                for await url in group {
+                    if let url { imported.append(url) }
+                    enqueueNext()
+                }
+            }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            await MainActor.run {
+                importingPicked = false
+                photoItems = []
+                AppLog.write("photos",
+                    "picker import done count=\(imported.count) ms=\(ms)")
+                if let first = imported.first {
+                    errorText = ""
+                    onPlay(first, imported.map {
+                        PlaylistItem(url: $0,
+                                     title: $0.lastPathComponent)
+                    })
+                } else {
+                    errorText = "相册导入失败（详见日志）"
+                }
+            }
         }
-        guard let top else {
-            AppLog.write("photos", "limited picker no presenter")
-            return
-        }
-        AppLog.write("photos", "present limited library picker")
-        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: top)
     }
 
     private func reload() {
