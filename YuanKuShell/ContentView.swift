@@ -1008,19 +1008,27 @@ struct SettingsTabView: View {
 
                 if showPlaybackSettings {
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle("视频小窗", isOn: $videoPiPEnabled)
+                        // Scott 2026-12-24: this switch is
+                        // ONLY 退后台自动启动. Off never
+                        // hides the 更多选单 小窗 entry and
+                        // never blocks/stops a manual start
+                        // from there; it only stops the
+                        // video floating by itself when the
+                        // app backgrounds. Task PiP separate.
+                        Toggle("退后台启动小窗", isOn: $videoPiPEnabled)
                             .font(.body).higTextTapTarget()
                             .sensoryFeedback(.selection, trigger: videoPiPEnabled)
-                            .onChange(of: videoPiPEnabled) { _, on in
-                                // Off = no video PiP at all
-                                // (build 46): stop a window
-                                // already floating right now.
-                                // Task PiP is separate, untouched.
-                                if !on {
-                                    PiPManager.shared.stopIfActive()
-                                    VLCEngine.stopActiveVideoPiP()
-                                }
+                            .onChange(of: videoPiPEnabled) { _, _ in
+                                // Refresh the AVPlayer auto-
+                                // from-inline flag live; VLC
+                                // reads the default in its
+                                // auto-start guard. A window
+                                // already floating (manual)
+                                // is left alone.
+                                PiPManager.shared.refreshAutoStartSetting()
                             }
+                        Text("关闭后退到后台不会自动开小窗；播放页更多选单里仍可手动启动。")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
                     VStack(alignment: .leading, spacing: 4) {

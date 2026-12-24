@@ -27,8 +27,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Strong: player.drawable is untyped id; the wrapper must
     /// outlive every host view. It weakly references us back.
     let pipDrawable = VLCPiPDrawable()
-    /// Build 46: plain (non-PiP) drawable used whenever the
-    /// 视频小窗 switch is off. libVLC only creates its
+    /// Build 46: plain (non-PiP) drawable used while the
+    /// 退后台启动小窗 switch is off (and no manual start has
+    /// armed this session). libVLC only creates its
     /// AVPictureInPictureController -- with automatic
     /// start-from-inline enabled inside VLCKit, which the
     /// window-controlling protocol gives us no switch for --
@@ -37,16 +38,24 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// bypassed the manual toggle guard: switch off, video
     /// still floated by itself on backgrounding (Scott,
     /// build 45). With the plain drawable no controller is
-    /// ever created, so neither auto nor manual video PiP
-    /// can start. The task （任务小窗） PiP is a separate
+    /// ever created, so auto PiP cannot start; a manual tap
+    /// arms the session (manualPiPArmed) and swaps to the
+    /// PiP drawable without writing the switch. The task
+    /// （任务小窗） PiP is a separate
     /// sample-buffer controller and is unaffected.
     let plainDrawable = VLCPlainDrawable()
-    /// Latest engine, so Settings can stop a floating video
-    /// PiP the moment the switch is turned off.
+    /// Latest engine (stopActiveVideoPiP helper).
     nonisolated(unsafe) private(set) static weak var current: VLCEngine?
+    /// 设置「退后台启动小窗」: auto-start on backgrounding
+    /// ONLY (Scott 2026-12-24). Never gates manual start.
     static var videoPiPEnabled: Bool {
         UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
     }
+    /// Session-only manual arm: set by a 更多选单 小窗 tap,
+    /// cleared when that PiP stops. Lets manual start use
+    /// the PiP drawable / pass the auto-start guard while
+    /// the switch stays off; never persisted.
+    private var manualPiPArmed = false
     @MainActor static func stopActiveVideoPiP() {
         current?.stopPiP()
     }
@@ -74,7 +83,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.drawable = Self.videoPiPEnabled ? pipDrawable : plainDrawable
     }
 
-    /// Pick the drawable matching the 视频小窗 switch. Only
+    /// Pick the drawable matching the auto-start switch
+    /// (or a manual arm). Only
     /// swapped before a load starts (init / load), never
     /// mid-playback: swapping the drawable under a live vout
     /// could drop the picture. A switch flipped mid-play is
@@ -82,10 +92,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Settings stopping any floating window immediately.
     private func applyDrawableSelection() {
         Self.current = self
-        let wanted: VLCBaseDrawable = Self.videoPiPEnabled ? pipDrawable : plainDrawable
+        let usePiP = Self.videoPiPEnabled || manualPiPArmed
+        let wanted: VLCBaseDrawable = usePiP ? pipDrawable : plainDrawable
         if (player.drawable as? VLCBaseDrawable) !== wanted {
             player.drawable = wanted
-            AppLog.write("player", "vlc drawable -> \(Self.videoPiPEnabled ? "pip" : "plain (videoPiPEnabled off)")")
+            AppLog.write("player", "vlc drawable -> \(usePiP ? "pip" : "plain (auto-start switch off)")")
         }
         if let host = pipDrawable.hostView ?? plainDrawable.hostView {
             wanted.hostView = host
@@ -626,12 +637,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         controller.stateChangeEventHandler = { [weak self] started in
             Task { @MainActor in
                 guard let self else { return }
-                // Build 46 defence in depth: a controller left
-                // over from an earlier switch-on session must
-                // never float the video while the switch is
-                // off (VLCKit's internal auto-from-inline).
-                if started, !Self.videoPiPEnabled {
-                    AppLog.write("player", "vlc pip auto-start blocked: videoPiPEnabled off, stopping")
+                // Defence in depth: VLCKit's internal
+                // auto-from-inline must never float the
+                // video while 退后台启动小窗 is off --
+                // unless this start is the manual one the
+                // user just tapped (manualPiPArmed).
+                if started, !Self.videoPiPEnabled, !self.manualPiPArmed {
+                    AppLog.write("player", "vlc pip auto-start blocked: auto-start switch off, stopping")
                     self.isPiPActive = false
                     self.pipStartConfirmed = false
                     self.pipController?.stopPictureInPicture()
@@ -642,6 +654,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 self.pipStartConfirmed = started
                 if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
                 if !started {
+                    self.manualPiPArmed = false
                     self.pipDrawable.attachPendingVideoView()
                     // Slot released. Build 42: foreground
                     // reconcile does not pop the task PiP
@@ -657,29 +670,47 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip controller ready")
     }
 
-    /// Manual start only from here -- but NOT the sole
-    /// start path: VLCKit internally enables automatic
-    /// start-from-inline on its own controller, and the
-    /// window-controlling protocol exposes no switch for
-    /// it (build 45 bug: switch off, still floated). The
-    /// switch-off case is therefore handled by never
-    /// giving libVLC a PiP drawable (plainDrawable) plus
-    /// the state-change auto-stop. AVPlayer PiP sets
+    /// Manual start from 更多选单 -- always allowed,
+    /// whatever 退后台启动小窗 says, and never writes it
+    /// (Scott 2026-12-24). NOT the sole start path: VLCKit
+    /// internally enables automatic start-from-inline and
+    /// exposes no switch for it (build 45 bug), so the
+    /// auto-off case is handled by the plain drawable at
+    /// load plus the state-change auto-stop, which a
+    /// manual arm bypasses. AVPlayer PiP drives
     /// canStartPictureInPictureAutomaticallyFromInline
-    /// = false in PiPManager.attach.
+    /// from the switch in PiPManager.attach.
     @MainActor func togglePiP() {
-        // Switch off = no video PiP at all, manual included
-        // (Scott confirmed 2026-12-23); stopping stays allowed.
-        if !isPiPActive,
-           !(UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true) {
-            AppLog.write("player", "vlc pip toggle ignored: videoPiPEnabled off")
-            return
-        }
         if isPiPActive {
             pipController?.stopPictureInPicture()
             AppLog.write("player", "vlc pip stop requested")
             return
         }
+        // Arm this session and make sure libVLC has the
+        // PiP drawable. If playback started on the plain
+        // drawable (switch off at load), swapping now is
+        // the minimal manual path: the controller may
+        // only appear with a vout rebuild, so retry once
+        // after a beat and keep the arm for the next load
+        // if it does not (logged; switch untouched).
+        manualPiPArmed = true
+        if (player.drawable as? VLCBaseDrawable) !== pipDrawable {
+            applyDrawableSelection()
+            AppLog.write("player", "vlc pip manual arm: drawable swapped to pip (switch untouched)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self, self.manualPiPArmed, !self.isPiPActive else { return }
+                if self.pipController == nil {
+                    AppLog.write("player", "vlc pip manual start pending: controller not ready after drawable swap; arm kept for next load")
+                    return
+                }
+                self.startPiPManually()
+            }
+            return
+        }
+        startPiPManually()
+    }
+
+    @MainActor private func startPiPManually() {
         guard let pipController else {
             // Controller arrives with the video output; before the
             // first frame there is nothing to float yet.
@@ -691,7 +722,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // collide (-1001 / flash-and-die).
         PregenPiPManager.shared.yieldToVideoPiP { [weak self] in
             guard let self, let pipController = self.pipController,
-                  !self.isPiPActive, Self.videoPiPEnabled else { return }
+                  !self.isPiPActive else { return }
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
             pipController.invalidatePlaybackState()
@@ -708,6 +739,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     guard let self, self.isPiPActive, !self.pipStartConfirmed else { return }
                     AppLog.write("player", "vlc pip start timeout: no state change in 4s, resetting isPiPActive")
                     self.isPiPActive = false
+                    self.manualPiPArmed = false
                     self.pipDrawable.attachPendingVideoView()
                     PregenManager.shared.reconcileAutoPiP(reason: "vlc-pip-timeout")
                 }
@@ -720,6 +752,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func stopPiP() {
         if isPiPActive { pipController?.stopPictureInPicture() }
         isPiPActive = false
+        manualPiPArmed = false
     }
 
     // VLCMediaPlayerDelegate: keep the PiP overlay's time/state
@@ -1139,7 +1172,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 SMBStreaming.cancelLoaders()
                 AppLog.write("player", "smb thumbnails/loaders cancelled before play")
             }
-            // Drawable per 视频小窗 switch before the vout is
+            // Drawable per auto-start switch / manual arm
+            // before the vout is
             // (re)built for this media (build 46).
             self.applyDrawableSelection()
             // Picture FIRST: VLC plays immediately; the FFmpeg
@@ -1438,13 +1472,15 @@ class VLCBaseDrawable: NSObject, VLCDrawable {
     }
 }
 
-/// Plain drawable for 视频小窗 switch OFF (build 46): no
+/// Plain drawable while 退后台启动小窗 is OFF and no manual
+/// start has armed the session (build 46): no
 /// VLCPictureInPictureDrawable conformance, so libVLC never
 /// creates an AVPictureInPictureController and the video
-/// cannot float -- automatically or manually.
+/// cannot float automatically.
 final class VLCPlainDrawable: VLCBaseDrawable {}
 
-/// PiP-capable drawable for switch ON: conforming to
+/// PiP-capable drawable (auto-start on, or manually armed):
+/// conforming to
 /// VLCPictureInPictureDrawable is what makes libVLC create
 /// its AVPictureInPictureController (VLCKit 4). It is also
 /// the mediaController and forwards the PiP overlay's

@@ -2266,12 +2266,13 @@ final class PiPArbiter {
 }
 
 /// 小窗播放 (PiP): retains the player layer's view + controller so
-/// the floating window survives leaving the app. Manual only
-/// (build 42 re-confirmed): canStartPictureInPictureAutomatically
-/// FromInline = false in attach(), so backgrounding never floats
-/// the video by itself; only the top-bar button (toggle) starts
-/// it. Explicit close (✕) stops PiP first — closing means ending
-/// playback.
+/// the floating window survives leaving the app. Scott
+/// 2026-12-24 semantics: 设置「退后台启动小窗」only controls
+/// automatic start-from-inline on backgrounding
+/// (canStartPictureInPictureAutomaticallyFromInline = switch in
+/// attach()). Manual start from 更多选单 (toggle) always works,
+/// switch on or off, and never writes the switch. Explicit
+/// close (✕) stops PiP first — closing means ending playback.
 @MainActor
 final class PiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     static let shared = PiPManager()
@@ -2288,36 +2289,25 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     /// Attach to the on-screen player view (called when it appears).
     func attach(view: PlayerUIView) {
         playerView = view
-        // Build 46: switch off = no controller at all, so
-        // neither automatic-from-inline nor manual start is
-        // possible; a window already floating is stopped.
-        guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
-            controller?.canStartPictureInPictureAutomaticallyFromInline = false
-            if controller?.isPictureInPictureActive == true || startRequested {
-                startRequested = false
-                controller?.stopPictureInPicture()
-                AppLog.write("player", "pip stopped: videoPiPEnabled off")
-            }
-            controller = nil
-            return
-        }
+        // Controller always attached (manual start must work
+        // with the switch off); the switch only drives
+        // automatic start-from-inline on backgrounding.
         guard isSupported, let layer = view.layer as? AVPlayerLayer else { return }
         if controller?.playerLayer !== layer {
             controller = AVPictureInPictureController(playerLayer: layer)
             controller?.delegate = self
         }
-        // Manual PiP only (user 2026-12-22): backgrounding pauses
-        // playback unless the user tapped the PiP button.
-        controller?.canStartPictureInPictureAutomaticallyFromInline = false
+        refreshAutoStartSetting()
+    }
+    /// 设置「退后台启动小窗」-> auto-from-inline only.
+    /// Called from attach() and live from Settings onChange.
+    func refreshAutoStartSetting() {
+        controller?.canStartPictureInPictureAutomaticallyFromInline =
+            UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
     }
     func toggle() {
-        // Switch off = no video PiP at all, manual included
-        // (Scott confirmed 2026-12-23).
-        if controller?.isPictureInPictureActive != true, !startRequested,
-           !(UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true) {
-            AppLog.write("player", "pip toggle ignored: videoPiPEnabled off")
-            return
-        }
+        // Manual start: always allowed, whatever the
+        // 退后台启动小窗 switch says; never writes it.
         guard let controller else {
             AppLog.write("player", "pip toggle ignored: no controller supported=\(isSupported)")
             return
@@ -2331,8 +2321,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             // video PiP starts -- never two PiPs, never -1001.
             PiPArbiter.shared.requestVideoPiP { [weak self] in
                 guard let self, let controller = self.controller,
-                      !controller.isPictureInPictureActive, !self.startRequested,
-                      UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
+                      !controller.isPictureInPictureActive, !self.startRequested
                 else { return }
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                 try? AVAudioSession.sharedInstance().setActive(true)
@@ -2364,9 +2353,12 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            // Build 46 defence in depth (see VLC state guard).
-            guard UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true else {
-                AppLog.write("player", "pip auto-start blocked: videoPiPEnabled off, stopping")
+            // Defence in depth: block only an AUTOMATIC
+            // start (no manual request in flight) while
+            // 退后台启动小窗 is off; manual starts pass.
+            guard (UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true)
+                    || self.startRequested else {
+                AppLog.write("player", "pip auto-start blocked: auto-start switch off, stopping")
                 self.isActive = false; self.startRequested = false
                 pictureInPictureController.stopPictureInPicture()
                 return
@@ -5165,6 +5157,38 @@ final class CorrectedPlaybackClock {
     }
 }
 
+/// Gold label with a slowly flowing highlight （金标溢彩，
+/// Scott 2026-12-24): used for 4K/8K and 高精字幕 only.
+/// Reduce Motion keeps a static gold gradient.
+private struct GoldShimmerText: View {
+    let text: String
+    let font: Font
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: CGFloat = 0
+    var body: some View {
+        Text(text)
+            .font(font)
+            .foregroundStyle(LinearGradient(
+                colors: [Color(red: 0.72, green: 0.48, blue: 0.08),
+                         Color(red: 1, green: 0.84, blue: 0.35),
+                         Color(red: 1, green: 0.96, blue: 0.72),
+                         Color(red: 1, green: 0.78, blue: 0.22),
+                         Color(red: 0.72, green: 0.48, blue: 0.08)],
+                startPoint: UnitPoint(x: -1 + phase * 2, y: 0.5),
+                endPoint: UnitPoint(x: phase * 2, y: 0.5)))
+            .shadow(color: Color(red: 1, green: 0.72, blue: 0.2)
+                        .opacity(0.55),
+                    radius: 6)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 2.8)
+                    .repeatForever(autoreverses: false)) {
+                    phase = 1
+                }
+            }
+    }
+}
+
 struct LivePlayerView: View {
     let url: URL
     var playlist: [PlaylistItem] = []
@@ -5223,9 +5247,10 @@ struct LivePlayerView: View {
     @State private var infoToastVisible = false
     @State private var infoToastSeq = 0
     /// Scott 2026-12-24: after ~3s the info card does not
-    /// just fade -- it shrinks into the small resolution
-    /// badge beside the title, which then stays in the top
-    /// bar. The badge is display-only: no Button, no tap
+    /// just fade -- it shrinks into the abbreviation
+    /// badges in the top bar itself, right-aligned in the
+    /// gap between the title and the aspect icon. The
+    /// badges are display-only: no Button, no tap
     /// gesture, hit testing off, so it can never reopen
     /// the card. While the card is up the badge is hidden
     /// (opacity 0, layout kept) so two "720P" never show
@@ -5246,7 +5271,6 @@ struct LivePlayerView: View {
     // (west = English, asia = Japanese). Manual off lasts for this
     // player session; manual language lasts until the next swipe.
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
-    @AppStorage("videoPiPEnabled") private var videoPiPEnabled: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
     /// 字幕就绪再播放 (default off, set in 设置 › AI 字幕翻译):
     /// opening/switching/scrubbing holds playback until the first
@@ -5458,9 +5482,22 @@ struct LivePlayerView: View {
     /// the resolution badge's centre during the shrink.
     private var infoToastShrinkOffset: CGSize {
         guard infoBadgeFrame != .zero, infoToastFrame != .zero
-        else { return CGSize(width: -180, height: -70) }
+        else { return CGSize(width: -120, height: -40) }
         return CGSize(width: infoBadgeFrame.midX - infoToastFrame.midX,
                       height: infoBadgeFrame.midY - infoToastFrame.midY)
+    }
+    /// Gold label （金标） applies to 4K/8K only; 720P/1080P
+    /// and a lone HDR (non-4K) stay plain white.
+    private var infoToastIsGoldResolution: Bool {
+        infoToastLabel == "4K" || infoToastLabel == "8K"
+    }
+    private var infoGoldGradient: LinearGradient {
+        LinearGradient(
+            colors: [Color(red: 0.72, green: 0.48, blue: 0.08),
+                     Color(red: 1, green: 0.84, blue: 0.35),
+                     Color(red: 1, green: 0.96, blue: 0.72),
+                     Color(red: 1, green: 0.78, blue: 0.22)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
     }
     private func tapHaptic() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -5853,43 +5890,63 @@ struct LivePlayerView: View {
                 // 2026-12-24 screenshot). Fixed divider height +
                 // fixedSize keeps the toast a small top-right card.
                 VStack(alignment: .trailing) {
-                    HStack(alignment: .top, spacing: 14) {
+                    HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(infoToastDynamicRange.isEmpty
-                                 ? infoToastLabel
-                                 : "\(infoToastLabel) \(infoToastDynamicRange)")
-                                .font(.headline.weight(.semibold))
-                                .foregroundColor(.white)
+                            if infoToastIsGoldResolution {
+                                // 4K/8K (incl. "4K HDR") gold.
+                                GoldShimmerText(
+                                    text: infoToastDynamicRange.isEmpty
+                                        ? infoToastLabel
+                                        : "\(infoToastLabel) \(infoToastDynamicRange)",
+                                    font: .system(size: 13, weight: .semibold))
+                            } else {
+                                Text(infoToastDynamicRange.isEmpty
+                                     ? infoToastLabel
+                                     : "\(infoToastLabel) \(infoToastDynamicRange)")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
                             if !infoToastVideoDetail.isEmpty {
                                 Text(infoToastVideoDetail)
-                                    .font(.caption)
+                                    .font(.system(size: 10))
                                     .foregroundColor(.white.opacity(0.75))
                             }
                             if infoToastHighSubtitle {
-                                Text("高精字幕")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(Color(red: 1, green: 0.84, blue: 0.35))
+                                GoldShimmerText(
+                                    text: "高精字幕",
+                                    font: .system(size: 10, weight: .semibold))
                             }
                         }
                         if !infoToastAudioCodec.isEmpty {
-                            Divider().frame(width: 1, height: 36)
+                            Divider().frame(width: 1, height: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(infoToastAudioCodec)
-                                    .font(.headline.weight(.semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundColor(.white)
                                 if !infoToastChannelLabel.isEmpty {
                                     Text(infoToastChannelLabel)
-                                        .font(.caption)
+                                        .font(.system(size: 10))
                                         .foregroundColor(.white.opacity(0.75))
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(.black.opacity(0.55),
-                                in: RoundedRectangle(cornerRadius: 18))
-                    .overlay(RoundedRectangle(cornerRadius: 18)
-                        .stroke(.white.opacity(0.25)))
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12)
+                        .stroke(infoToastIsGoldResolution
+                                    || infoToastHighSubtitle
+                                ? AnyShapeStyle(infoGoldGradient)
+                                : AnyShapeStyle(.white.opacity(0.25)),
+                                lineWidth: infoToastIsGoldResolution
+                                    || infoToastHighSubtitle ? 1.2 : 1))
+                    .shadow(color: infoToastIsGoldResolution
+                                || infoToastHighSubtitle
+                            ? Color(red: 1, green: 0.72, blue: 0.2)
+                                .opacity(0.35)
+                            : .clear,
+                            radius: 8)
                     .fixedSize(horizontal: true, vertical: true)
                     .onGeometryChange(for: CGRect.self) {
                         $0.frame(in: .global)
@@ -5904,7 +5961,7 @@ struct LivePlayerView: View {
                     insertion: .opacity.combined(
                         with: .scale(scale: 0.95,
                                      anchor: .topTrailing)),
-                    // Shrink into the title badge: scale down
+                    // Shrink into the top-bar badges: scale down
                     // toward its centre and fade, 0.45s
                     // easeInOut (see showInfoToast). Falls
                     // back to a fixed up-left drift when the
@@ -6012,7 +6069,9 @@ struct LivePlayerView: View {
             if showControls && !controlsLocked {
                 VStack(spacing: 0) {
                     // Top bar (dd proportions, Scott 2026-12-24):
-                    // X  title  resolution  aspect  PiP  ... (投屏 in panel)
+                    // X  title  badges  aspect  ... (投屏/小窗
+                    // in panel; abbreviation badges sit
+                    // between title and aspect icon)
                     // No 弹幕 (源库 has none); PiP kept between
                     // aspect and AirPlay. 44pt targets with 2pt
                     // gaps give dd-like ~46pt icon centres.
@@ -6026,34 +6085,83 @@ struct LivePlayerView: View {
                         .accessibilityLabel("关闭播放器")
                         Text(item.title).font(.title3).lineLimit(1).truncationMode(.tail)
                             .padding(.leading, 10)
-                        // dd layout: resolution badge next to
-                        // the title coexists with the info
-                        // toast (Scott's dd screenshot).
+                            .layoutPriority(0)
+                        Spacer(minLength: 8)
                         if !infoToastLabel.isEmpty {
-                            // Display-only badge (Scott
-                            // 2026-12-24): the info card
-                            // shrinks into this after ~3s;
-                            // tapping it must NOT reopen the
-                            // card -- no Button, no gesture,
-                            // hit testing off. Hidden while
-                            // the card is up (opacity only,
-                            // so the title layout never jumps),
-                            // fades in during the shrink.
-                            Text(infoToastLabel)
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .overlay(RoundedRectangle(cornerRadius: 5)
-                                    .stroke(.white.opacity(0.55)))
-                                .opacity(infoToastVisible
-                                         && !infoToastShrinking ? 0 : 1)
-                                .scaleEffect(infoToastVisible && !infoToastShrinking ? 0.92 : 1)
-                                .allowsHitTesting(false)
-                                .onGeometryChange(for: CGRect.self) {
-                                    $0.frame(in: .global)
-                                } action: { infoBadgeFrame = $0 }
-                                .accessibilityLabel("分辨率 \(infoToastLabel)")
+                            // Abbreviation badges (Scott
+                            // 2026-12-24): after the info card
+                            // shrinks, "4K HDR" (+ "高精字幕"
+                            // when present) stays here in the
+                            // top bar, between title and the
+                            // aspect icon, right-aligned.
+                            // Display-only, never opens the
+                            // card; hidden while the card is
+                            // up so labels never double. Long
+                            // titles truncate first (badges
+                            // keep their size, icons stay).
+                            HStack(spacing: 6) {
+                                Group {
+                                    if infoToastIsGoldResolution {
+                                        GoldShimmerText(
+                                            text: infoToastDynamicRange.isEmpty
+                                                ? infoToastLabel
+                                                : "\(infoToastLabel) \(infoToastDynamicRange)",
+                                            font: .caption.weight(.semibold)
+                                                .monospacedDigit())
+                                    } else {
+                                        Text(infoToastDynamicRange.isEmpty
+                                             ? infoToastLabel
+                                             : "\(infoToastLabel) \(infoToastDynamicRange)")
+                                            .font(.caption.weight(.semibold)
+                                                .monospacedDigit())
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(.black.opacity(0.5),
+                                            in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7)
+                                    .stroke(infoToastIsGoldResolution
+                                            ? AnyShapeStyle(infoGoldGradient)
+                                            : AnyShapeStyle(.white.opacity(0.55)),
+                                            lineWidth: infoToastIsGoldResolution
+                                                ? 1.2 : 1))
+                                .shadow(color: infoToastIsGoldResolution
+                                        ? Color(red: 1, green: 0.72, blue: 0.2)
+                                            .opacity(0.45)
+                                        : .clear,
+                                        radius: 7)
+                                if infoToastHighSubtitle {
+                                    GoldShimmerText(
+                                        text: "高精字幕",
+                                        font: .caption.weight(.semibold))
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(.black.opacity(0.5),
+                                                    in: RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7)
+                                            .stroke(AnyShapeStyle(infoGoldGradient),
+                                                    lineWidth: 1.2))
+                                        .shadow(color: Color(red: 1, green: 0.72, blue: 0.2)
+                                                    .opacity(0.45),
+                                                radius: 7)
+                                }
+                            }
+                            .fixedSize(horizontal: true, vertical: true)
+                            .layoutPriority(1)
+                            .opacity(infoToastVisible
+                                     && !infoToastShrinking ? 0 : 1)
+                            .scaleEffect(infoToastVisible
+                                         && !infoToastShrinking ? 0.92 : 1)
+                            .animation(infoToastShrinkAnimation,
+                                       value: infoToastShrinking)
+                            .onGeometryChange(for: CGRect.self) {
+                                $0.frame(in: .global)
+                            } action: { infoBadgeFrame = $0 }
+                            .allowsHitTesting(false)
+                            .accessibilityLabel(infoToastHighSubtitle
+                                ? "分辨率 \(infoToastLabel)，高精字幕"
+                                : "分辨率 \(infoToastLabel)")
                         }
-                        Spacer()
                         if playerShowAspect {
                         // dd 画面适配 menu (Scott 2026-12-24):
                         // native Menu with checkmarked mode +
@@ -8410,9 +8518,19 @@ struct LivePlayerView: View {
                             .accessibilityValue(airPlayActive
                                                 ? "已连接" : "未连接")
                         }
-                        if PiPManager.shared.isSupported && videoPiPEnabled {
+                        // 小窗 entry always shows top-right
+                        // (Scott 2026-12-24 「小窗呢」+「设置
+                        // 里是退后台启动小窗的开关，这里是
+                        // 如果关了手动启动」): the settings
+                        // switch only governs auto-start on
+                        // backgrounding, so this entry never
+                        // hides, never shows 已关闭, and a
+                        // tap manually starts PiP directly
+                        // without touching the switch.
+                        // Unsupported devices show 不支持.
                         Button {
                             tapHaptic()
+                            guard PiPManager.shared.isSupported else { return }
                             withAnimation(chromeAnimation) {
                                 showMoreMenu = false
                             }
@@ -8424,18 +8542,21 @@ struct LivePlayerView: View {
                                     .font(.title3.weight(.semibold))
                                 Text("小窗")
                                     .font(.subheadline.weight(.semibold))
-                                Text("画中画")
+                                Text(PiPManager.shared.isSupported
+                                     ? "画中画" : "不支持")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
-                            .foregroundColor(.primary)
+                            .foregroundColor(PiPManager.shared.isSupported
+                                             ? .primary : .secondary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 84)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("小窗播放")
-                        }
+                        .accessibilityValue(PiPManager.shared.isSupported
+                                            ? "画中画" : "不支持")
                     }
                     .padding(.top, 14).padding(.bottom, 6)
                     .onAppear { refreshAirPlayActive() }
@@ -9099,7 +9220,7 @@ struct LivePlayerView: View {
         guard infoToastPending, size.width > 0, size.height > 0 else { return }
         infoToastPending = false
         let w = Int(size.width.rounded()), h = Int(size.height.rounded())
-        infoToastLabel = min(w, h) >= 2160 ? "4K" : "\(min(w, h))P"
+        infoToastLabel = min(w, h) >= 4320 ? "8K"\n            : min(w, h) >= 2160 ? "4K" : "\(min(w, h))P"
         // 高精 = a Medium track exists for this video, loaded
         // or not (same check as the gold list badge).
         infoToastHighSubtitle = pregenTrackModel == "medium"
