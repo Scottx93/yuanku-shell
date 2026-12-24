@@ -38,6 +38,48 @@ struct AISubtitleLanguage: Identifiable {
         .init(id: "it", name: "意大利语", localeId: "it_IT"),
         .init(id: "pt", name: "葡萄牙语", localeId: "pt_BR"),
         .init(id: "ru", name: "俄语", localeId: "ru_RU"),
+        // 更多 (Scott 2026-12-24): every other language the
+        // system may support; actual support/download state
+        // is judged per device by LanguageAvailability +
+        // SpeechTranscriber (AIModelStatus), unsupported
+        // ones are hidden in the 更多 list.
+        .init(id: "nl", name: "荷兰语", localeId: "nl_NL"),
+        .init(id: "pl", name: "波兰语", localeId: "pl_PL"),
+        .init(id: "tr", name: "土耳其语", localeId: "tr_TR"),
+        .init(id: "ar", name: "阿拉伯语", localeId: "ar_SA"),
+        .init(id: "hi", name: "印地语", localeId: "hi_IN"),
+        .init(id: "th", name: "泰语", localeId: "th_TH"),
+        .init(id: "vi", name: "越南语", localeId: "vi_VN"),
+        .init(id: "id", name: "印尼语", localeId: "id_ID"),
+        .init(id: "uk", name: "乌克兰语", localeId: "uk_UA"),
+        .init(id: "sv", name: "瑞典语", localeId: "sv_SE"),
+        .init(id: "da", name: "丹麦语", localeId: "da_DK"),
+        .init(id: "nb", name: "挪威语", localeId: "nb_NO"),
+        .init(id: "fi", name: "芬兰语", localeId: "fi_FI"),
+        .init(id: "cs", name: "捷克语", localeId: "cs_CZ"),
+        .init(id: "el", name: "希腊语", localeId: "el_GR"),
+        .init(id: "he", name: "希伯来语", localeId: "he_IL"),
+        .init(id: "ms", name: "马来语", localeId: "ms_MY"),
+        .init(id: "ro", name: "罗马尼亚语", localeId: "ro_RO"),
+        .init(id: "hu", name: "匈牙利语", localeId: "hu_HU"),
+        .init(id: "ca", name: "加泰罗尼亚语", localeId: "ca_ES"),
+        .init(id: "hr", name: "克罗地亚语", localeId: "hr_HR"),
+        .init(id: "sk", name: "斯洛伐克语", localeId: "sk_SK"),
+        .init(id: "sl", name: "斯洛文尼亚语", localeId: "sl_SI"),
+        .init(id: "bg", name: "保加利亚语", localeId: "bg_BG"),
+        .init(id: "lt", name: "立陶宛语", localeId: "lt_LT"),
+        .init(id: "lv", name: "拉脱维亚语", localeId: "lv_LV"),
+        .init(id: "et", name: "爱沙尼亚语", localeId: "et_EE"),
+        .init(id: "fa", name: "波斯语", localeId: "fa_IR"),
+        .init(id: "ur", name: "乌尔都语", localeId: "ur_PK"),
+        .init(id: "bn", name: "孟加拉语", localeId: "bn_IN"),
+        .init(id: "ta", name: "泰米尔语", localeId: "ta_IN"),
+        .init(id: "te", name: "泰卢固语", localeId: "te_IN"),
+        .init(id: "mr", name: "马拉地语", localeId: "mr_IN"),
+        .init(id: "gu", name: "古吉拉特语", localeId: "gu_IN"),
+        .init(id: "kn", name: "卡纳达语", localeId: "kn_IN"),
+        .init(id: "ml", name: "马拉雅拉姆语", localeId: "ml_IN"),
+        .init(id: "pa", name: "旁遮普语", localeId: "pa_IN"),
     ]
     nonisolated static func name(for id: String) -> String {
         all.first { $0.id == id }?.name ?? id
@@ -179,6 +221,7 @@ struct AISubtitleSettingsView: View {
     @State private var states: [String: AIModelState] = [:]
     @State private var downloading: Set<String> = []
     @State private var alertMessage: String?
+    @State private var showMoreLanguages = false
     @ObservedObject private var kitModels = WhisperKitModelManager.shared
     @State private var kitDeleteCandidate: WhisperModel?
     #if canImport(Translation)
@@ -188,7 +231,9 @@ struct AISubtitleSettingsView: View {
 
     /// Model grid cards: 中文 split into 简体中文 / 繁体中文 with
     /// separate installed + enabled state.
-    private var gridLanguages: [AISubtitleLanguage] {
+    /// All candidate cards (中文 split, 粤语 folded into
+    /// 繁体 card as before).
+    private var allCards: [AISubtitleLanguage] {
         var list: [AISubtitleLanguage] = []
         for lang in AISubtitleLanguage.all {
             if lang.id == "zh" {
@@ -200,6 +245,20 @@ struct AISubtitleSettingsView: View {
         }
         return list
     }
+    /// Scott 2026-12-24: only enabled languages show
+    /// directly; everything not enabled (common or
+    /// extra) folds into 更多 at the end. Enabling moves
+    /// a card up here; disabling returns it to 更多.
+    /// Unsupported-on-this-device extras are hidden.
+    private var gridLanguages: [AISubtitleLanguage] {
+        allCards.filter { enabledLanguages.contains($0.id) }
+    }
+    private var moreLanguages: [AISubtitleLanguage] {
+        allCards.filter {
+            !enabledLanguages.contains($0.id)
+                && states[$0.id] != .unsupported
+        }
+    }
     private var enabledLanguages: Set<String> {
         var set = Set(enabledLanguagesRaw.split(separator: ",").map(String.init))
         // Migrate old single 中文 (zh) enablement to both cards.
@@ -210,7 +269,7 @@ struct AISubtitleSettingsView: View {
         var set = enabledLanguages
         if set.contains(id) { set.remove(id) } else { set.insert(id) }
         // Keep canonical order; never store an empty selection.
-        let ordered = gridLanguages.map(\.id).filter { set.contains($0) }
+        let ordered = allCards.map(\.id).filter { set.contains($0) }
         enabledLanguagesRaw = (ordered.isEmpty ? ["en", "ja"] : ordered).joined(separator: ",")
     }
 
@@ -297,6 +356,36 @@ struct AISubtitleSettingsView: View {
                               spacing: 12) {
                         ForEach(gridLanguages) { lang in
                             modelCard(lang)
+                        }
+                    }
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                            showMoreLanguages.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            Text("更多").font(.headline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .rotationEffect(.degrees(showMoreLanguages ? 90 : 0))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("更多语言")
+                    .accessibilityValue(showMoreLanguages ? "已展开" : "已收起")
+                    if showMoreLanguages {
+                        LazyVGrid(columns: dynamicTypeSize.isAccessibilitySize
+                                  ? [GridItem(.flexible(), spacing: 12)]
+                                  : [GridItem(.adaptive(minimum: 160), spacing: 12)],
+                                  spacing: 12) {
+                            ForEach(moreLanguages) { lang in
+                                modelCard(lang)
+                            }
                         }
                     }
                     Text("系统模型无法在 App 内删除，由系统自行清理。")
@@ -502,7 +591,7 @@ struct AISubtitleSettingsView: View {
         switch state {
         case .checking: return "检查中…"
         case .downloaded: return "已安装"
-        case .notDownloaded: return "可下载"
+        case .notDownloaded: return "未下载"
         case .unsupported: return "此设备不支持"
         }
     }
@@ -511,7 +600,7 @@ struct AISubtitleSettingsView: View {
 
     private func refreshStates() async {
         await ensureEnabledReservations()
-        for lang in gridLanguages {
+        for lang in allCards {
             states[lang.id] = await modelState(lang)
         }
         // Downloaded alone does not enable (user 2026-12-22):
@@ -526,7 +615,7 @@ struct AISubtitleSettingsView: View {
     /// cap) and reinstalls any that went missing.
     private func ensureEnabledReservations() async {
         guard #available(iOS 26, *), SpeechTranscriber.isAvailable else { return }
-        let enabled = gridLanguages.filter { enabledLanguages.contains($0.id) }
+        let enabled = allCards.filter { enabledLanguages.contains($0.id) }
         var reserved = await AssetInventory.reservedLocales
         for lang in enabled {
             guard let locale = await SpeechTranscriber.supportedLocale(
