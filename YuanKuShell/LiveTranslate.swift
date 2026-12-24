@@ -6397,7 +6397,7 @@ struct LivePlayerView: View {
         .bottomConfirmationDialog("删除本视频的全部本机字幕？",
                             isPresented: $showDeleteSubtitleConfirm,
                             titleVisibility: .visible) {
-            Button("删除本视频字幕", role: .destructive) {
+            Button("删除字幕", role: .destructive) {
                 showMoreMenu = false
                 deletePregenTrack()
             }
@@ -7528,8 +7528,13 @@ struct LivePlayerView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "captions.bubble").frame(width: 24)
-                            Text(pregenCues.isEmpty ? "生成字幕" : "重新生成字幕")
-                                .foregroundColor(.primary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("生成字幕").foregroundColor(.primary)
+                                if !pregenCues.isEmpty {
+                                    Text("已生成\(pregenTrackModel.isEmpty ? "" : " · \(pregenTrackModel.capitalized)")，点按重新生成")
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
+                            }
                             Spacer()
                         }
                         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -7543,7 +7548,11 @@ struct LivePlayerView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "trash").frame(width: 24)
-                            Text("删除本视频字幕")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("删除字幕")
+                                Text("删除本机预生成字幕")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
                             Spacer()
                         }
                         .padding(.horizontal, 20).padding(.vertical, 12)
@@ -7552,7 +7561,7 @@ struct LivePlayerView: View {
                     .bottomConfirmationDialog("删除本视频的全部本机字幕？",
                                         isPresented: $showDeleteSubtitleConfirm,
                                         titleVisibility: .visible) {
-                        Button("删除本视频字幕", role: .destructive) {
+                        Button("删除字幕", role: .destructive) {
                             showSubtitleMenu = false
                             deletePregenTrack()
                         }
@@ -8408,29 +8417,6 @@ struct LivePlayerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
-                        || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
-                        Button {
-                            tapHaptic()
-                            showDeleteSubtitleConfirm = true
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: "trash")
-                                    .font(.body.weight(.semibold)).frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("删除本视频字幕").font(.body)
-                                    Text("本机预生成字幕").font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 20)
-                            .frame(minHeight: 56)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
                     Button {
                         tapHaptic()
                         withAnimation(chromeAnimation) {
