@@ -855,8 +855,13 @@ struct PhotosBrowserView: View {
     // list takes the normal local-file pipeline.)
     // Build 70: when the added list is non-empty, the big
     // album empty state contradicts it ("相册里没有视频"
-    // above a list of videos) -- hide it and keep only a
-    // compact add entry above the list.
+    // above a list of videos) -- hide it.
+    // Build 71 (Scott 2026-12-25: 「我要的是这样的 不用
+    // 弹窗的」, quoting the 05:00 square-grid screenshot):
+    // added videos show as the same 3-column square grid
+    // (frame thumbnail + duration badge) with a trailing
+    // "+" tile opening the system PhotosPicker -- no
+    // limited-access popup anywhere on this page.
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importingPicked = false
@@ -890,11 +895,10 @@ struct PhotosBrowserView: View {
             Text("只删源库里保存的副本，不影响相册原件。")
         }
         .toolbar {
-            // Build 70: the compact add entry replaces the
-            // empty state when the added list is non-empty;
-            // don't duplicate it in the toolbar then.
-            if status == .limited,
-               assets.isEmpty == false || addedDocs.isEmpty {
+            // Build 71: when added videos exist, the grid's
+            // trailing "+" tile is the add entry; don't
+            // duplicate it in the toolbar then.
+            if status == .limited, addedDocs.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         pickingPhotos = true
@@ -967,13 +971,15 @@ struct PhotosBrowserView: View {
         switch status {
         case .authorized, .limited:
             if assets.isEmpty, !addedDocs.isEmpty {
-                compactAddEntry
+                // Build 70/71: no big empty state above the
+                // added grid; its "+" tile is the add entry.
+                EmptyView()
             } else if assets.isEmpty {
                 ContentUnavailableView {
                     Label("相册里没有视频", systemImage: "photo.on.rectangle")
                 } description: {
                     Text(status == .limited
-                         ? "当前是受限访问，只显示你允许的照片。点下面从相册添加视频到源库，添加后点列表播放，不用改权限。"
+                         ? "当前是受限访问，只显示你允许的照片。点下面从相册添加视频到源库，添加后点方格播放，不用改权限。"
                          : "相册里暂时没有可播放的视频。")
                 } actions: {
                     Button("刷新相册") {
@@ -993,10 +999,22 @@ struct PhotosBrowserView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 340)
             } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
-                                    GridItem(.flexible(), spacing: 3),
-                                    GridItem(.flexible(), spacing: 3)],
-                          spacing: 3) {
+                // Authorized album grid. When the added grid
+                // also shows below, label this one 相册 so
+                // the two square grids are not confused, and
+                // leave the single "+" add tile to the added
+                // grid (no duplicate add entries).
+                VStack(alignment: .leading, spacing: 10) {
+                    if !addedDocs.isEmpty {
+                        Text("相册")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 18)
+                    }
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
+                                        GridItem(.flexible(), spacing: 3),
+                                        GridItem(.flexible(), spacing: 3)],
+                              spacing: 3) {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
                                        loading: loadingID == asset.localIdentifier) {
@@ -1011,11 +1029,13 @@ struct PhotosBrowserView: View {
                             }
                         }
                     }
-                    if status == .limited {
+                    if status == .limited, addedDocs.isEmpty {
                         // Build 67: trailing tile opens the
                         // system PhotosPicker (WeChat-style,
                         // no popup); picked videos are added
-                        // to the list below, not auto-played.
+                        // to the grid below, not auto-played.
+                        // Hidden once the added grid exists --
+                        // its own "+" tile is the add entry.
                         Button {
                             pickingPhotos = true
                         } label: {
@@ -1041,17 +1061,20 @@ struct PhotosBrowserView: View {
                         .disabled(importingPicked)
                         .accessibilityLabel("从相册添加视频")
                     }
+                    }
+                    .padding(3)
                 }
-                .padding(3)
             }
         case .denied, .restricted:
             if !addedDocs.isEmpty {
-                compactAddEntry
+                // Added grid below (with "+" tile) is the
+                // whole page; no permission empty state.
+                EmptyView()
             } else {
             ContentUnavailableView {
                 Label("没有相册权限", systemImage: "photo.badge.exclamationmark")
             } description: {
-                Text("浏览相册网格需要相册权限；也可以从相册添加视频到源库，不用授权，添加后点列表播放。")
+                Text("浏览相册网格需要相册权限；也可以从相册添加视频到源库，不用授权，添加后点方格播放。")
             } actions: {
                 Button("从相册添加视频") {
                     pickingPhotos = true
@@ -1076,99 +1099,87 @@ struct PhotosBrowserView: View {
         }
     }
 
-    /// Build 70: compact add entry shown instead of the
-    /// big empty state when the added list below is
-    /// non-empty. Opens the same system PhotosPicker
-    /// (videos only, no authorization popup); picked
-    /// videos join the list, never auto-play.
-    private var compactAddEntry: some View {
-        Button {
-            pickingPhotos = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.tint)
-                Text("从相册添加视频")
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(importingPicked)
-        .yuankuCardBackground(
-            in: RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .accessibilityLabel("从相册添加视频")
-        .accessibilityHint("选视频添加到源库列表，点列表播放")
-    }
-
     /// Videos added from the picker (Documents root, where
-    /// picker imports land), newest first. The user taps a
-    /// row to play; adding never auto-plays (build 69).
+    /// picker imports land), newest first. Build 71: shown
+    /// as the square grid Scott asked for (05:00 screenshot
+    /// style) -- 3 columns, frame thumbnail filling the
+    /// cell, duration badge, filename overlay, trailing
+    /// "+" tile. The user taps a cell to play (playlist =
+    /// all added videos); adding never auto-plays (build
+    /// 69). Long-press deletes the 源库 copy only.
     @ViewBuilder
     private var addedSection: some View {
         if !addedDocs.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text("已添加到源库")
                     .font(.headline)
-                ForEach(addedDocs, id: \.self) { doc in
-                    Button {
-                        AppLog.write("photos",
-                            "added manual play name=\(doc.lastPathComponent)")
-                        onPlay(doc, addedDocs.map {
-                            PlaylistItem(url: $0,
-                                         title: $0.lastPathComponent)
-                        })
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "play.rectangle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.tint)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(doc.lastPathComponent)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                if let size = LocalFilesView
-                                    .fileSizeText(doc) {
-                                    Text(size)
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3)],
+                          spacing: 3) {
+                    ForEach(addedDocs, id: \.self) { doc in
+                        Button {
+                            AppLog.write("photos",
+                                "added manual play name=\(doc.lastPathComponent)")
+                            onPlay(doc, addedDocs.map {
+                                PlaylistItem(url: $0,
+                                             title: $0.lastPathComponent)
+                            })
+                        } label: {
+                            AddedVideoThumbnail(url: doc)
                         }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            "已添加视频，\(doc.lastPathComponent)")
+                        .accessibilityHint("点按播放，带实时翻译")
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                pendingDeleteAdded = doc
+                            } label: {
+                                Label("删除文件",
+                                      systemImage: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    // Trailing "+" tile, same square size:
+                    // opens the system PhotosPicker (videos
+                    // only, no authorization popup, works
+                    // with limited or no photo permission);
+                    // picked videos join this grid and are
+                    // played manually, never auto-played.
+                    Button {
+                        pickingPhotos = true
+                    } label: {
+                        Color(.tertiarySystemFill)
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay {
+                                VStack(spacing: 8) {
+                                    if importingPicked {
+                                        ProgressView()
+                                    } else {
+                                        Image(systemName: "plus")
+                                            .font(.title2)
+                                    }
+                                    Text(importingPicked
+                                         ? "正在添加…"
+                                         : "从相册\n添加视频")
+                                        .font(.footnote)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .foregroundStyle(.primary)
+                            }
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .yuankuCardBackground(
-                        in: RoundedRectangle(cornerRadius: 14))
-                    .accessibilityLabel("已添加视频，\(doc.lastPathComponent)")
-                    .accessibilityHint("点按播放，带实时翻译")
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            pendingDeleteAdded = doc
-                        } label: {
-                            Label("删除文件",
-                                  systemImage: "trash").foregroundStyle(.red)
-                        }
-                    }
+                    .disabled(importingPicked)
+                    .accessibilityLabel("从相册添加视频")
+                    .accessibilityHint(
+                        "选视频添加到源库网格，点方格播放")
                 }
+                .padding(3)
             }
-            .padding(.horizontal, 16)
             .padding(.top, 18)
             .padding(.bottom, 28)
         }
@@ -1268,7 +1279,7 @@ struct PhotosBrowserView: View {
                 if added.isEmpty {
                     errorText = "添加失败（详见日志）"
                 } else {
-                    errorText = "已添加到源库 \(added.count) 个视频，点列表播放"
+                    errorText = "已添加到源库 \(added.count) 个视频，点方格播放"
                     let seq = statusSeq
                     Task { @MainActor in
                         try? await Task.sleep(
@@ -1358,6 +1369,174 @@ struct PhotosBrowserView: View {
                 }
             }
         }
+    }
+}
+
+/// Build 71: square grid cell for 已添加到源库 (Scott
+/// 2026-12-25: 「我要的是这样的 不用弹窗的」-- the
+/// square-grid screenshot). Frame thumbnail fills and
+/// crops to the square, duration badge bottom-trailing,
+/// filename (and size) overlaid on a bottom gradient so
+/// cells stay identifiable. Generated locally from the
+/// imported Documents file (AVAssetImageGenerator, ~10%
+/// in, transform applied, +-2s tolerance so short videos
+/// do not snap to a black first frame); never SMB/network.
+/// Cached in memory keyed by path+size+mtime (count and
+/// cost capped), lazy via LazyVGrid + .task cancellation.
+/// Falls back to the play icon while loading or when the
+/// file has no readable frame (e.g. a codec AVFoundation
+/// cannot decode; VLC may still play it).
+private struct AddedVideoThumbnail: View {
+    var url: URL
+    @State private var thumb: UIImage?
+    @State private var durationSeconds: Double?
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 120
+        c.totalCostLimit = 64 << 20
+        return c
+    }()
+    private static let durationCache =
+        NSCache<NSString, NSNumber>()
+
+    private var cacheKey: String {
+        let v = try? url.resourceValues(
+            forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = v?.fileSize ?? 0
+        let mtime = v?.contentModificationDate?
+            .timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(mtime)"
+    }
+
+    private var durationText: String? {
+        guard let durationSeconds,
+              durationSeconds.isFinite, durationSeconds > 0
+        else { return nil }
+        let s = Int(durationSeconds.rounded())
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d",
+                     s / 3600, s / 60 % 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    var body: some View {
+        // Square defined by the fill like PhotoAssetCell;
+        // the image fills and clips, so portrait/landscape
+        // cells stay equal size.
+        Color(.tertiarySystemFill)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "play.rectangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.tint)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(url.lastPathComponent)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let size = LocalFilesView
+                        .fileSizeText(url) {
+                        Text(size)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.top, 14)
+                .padding(.bottom, 5)
+                .background(
+                    LinearGradient(
+                        colors: [.clear,
+                                 .black.opacity(0.65)],
+                        startPoint: .top, endPoint: .bottom))
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let durationText {
+                    Text(durationText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Color.black.opacity(0.55),
+                            in: RoundedRectangle(cornerRadius: 4))
+                        .padding(.trailing, 4)
+                        .padding(.bottom, 36)
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: cacheKey) {
+                let key = cacheKey as NSString
+                thumb = Self.cache.object(forKey: key)
+                durationSeconds = Self.durationCache
+                    .object(forKey: key)?.doubleValue
+                if thumb == nil || durationSeconds == nil {
+                    let loaded = await Self.load(url)
+                    guard !Task.isCancelled else { return }
+                    if let img = loaded.image {
+                        let cost = Int(img.size.width
+                            * img.size.height
+                            * img.scale * img.scale * 4)
+                        Self.cache.setObject(img, forKey: key,
+                                             cost: cost)
+                        thumb = img
+                    }
+                    if let secs = loaded.duration {
+                        Self.durationCache.setObject(
+                            NSNumber(value: secs), forKey: key)
+                        durationSeconds = secs
+                    }
+                }
+            }
+    }
+
+    private static func load(_ url: URL) async
+        -> (image: UIImage?, duration: Double?) {
+        let asset = AVURLAsset(url: url)
+        var total: Double?
+        if let duration = try? await asset.load(.duration) {
+            let secs = CMTimeGetSeconds(duration)
+            if secs.isFinite, secs > 0 { total = secs }
+        }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        // Square cell at 3x is ~390px; 512 keeps portrait
+        // crops sharp without decoding full frames.
+        generator.maximumSize = CGSize(width: 512, height: 512)
+        generator.requestedTimeToleranceBefore =
+            CMTime(seconds: 2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter =
+            CMTime(seconds: 2, preferredTimescale: 600)
+        var seconds = 5.0
+        if let total {
+            seconds = min(max(total * 0.1, 1),
+                          max(total - 1, 0.5))
+        }
+        var seen = Set<Double>()
+        for t in [seconds, 5.0, 1.0, 0.5]
+        where seen.insert(t).inserted {
+            if Task.isCancelled { return (nil, total) }
+            let time = CMTime(seconds: t, preferredTimescale: 600)
+            let cg = await withTaskCancellationHandler {
+                try? await generator.image(at: time).image
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
+            }
+            if let cg { return (UIImage(cgImage: cg), total) }
+        }
+        return (nil, total)
     }
 }
 
