@@ -752,11 +752,12 @@ struct SMBThumbnailView: View {
     var path: String
     var entry: SMBEntry
     @State private var image: UIImage?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8)
-                .fill(Color(.tertiarySystemGroupedBackground))
+                .fill(AppTheme.cardSecondaryBackground(colorScheme))
             if let image {
                 Image(uiImage: image)
                     .resizable()
@@ -886,8 +887,8 @@ struct SMBTabView: View {
                 .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("SMB")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.large)
             .sensoryFeedback(.selection, trigger: sortByName)
             .toolbar {
@@ -966,8 +967,7 @@ struct SMBServerCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 20))
+        .yuankuCardBackground(in: RoundedRectangle(cornerRadius: 20))
         .contentShape(Rectangle())
     }
 }
@@ -1337,6 +1337,7 @@ struct SMBBrowseView: View {
             refreshGenerated()
         }
         .navigationTitle(title)
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索当前文件夹")
         .toolbar {
@@ -1429,7 +1430,7 @@ struct SMBBrowseView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .yuankuBarBackground()
             }
         }
         .refreshable { await load() }
@@ -1843,6 +1844,7 @@ struct SMBSettingsView: View {
                 }
             }
             .navigationTitle("SMB 连接")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2012,8 +2014,8 @@ struct SMBEditView: View {
                         }
                     }
                     .padding(16)
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 20))
+                    .yuankuCardBackground(
+                        in: RoundedRectangle(cornerRadius: 20))
 
                     Button {
                         Task { await runTest() }
@@ -2038,8 +2040,8 @@ struct SMBEditView: View {
                 }
                 .padding(20)
             }
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(isNew ? "添加 SMB" : "编辑 SMB")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2071,8 +2073,7 @@ struct SMBEditView: View {
                 .disableAutocorrection(true)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16))
+        .yuankuCardBackground(in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func advancedRow<Content: View>(_ label: String,

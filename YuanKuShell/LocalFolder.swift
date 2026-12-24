@@ -263,6 +263,7 @@ struct LocalFolderListView: View {
             }
         }
         .navigationTitle(title)
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "搜索当前文件夹")
         .refreshable { reload() }

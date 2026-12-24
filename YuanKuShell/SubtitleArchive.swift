@@ -617,6 +617,7 @@ struct SubtitleImportView: View {
                 }
             }
             .navigationTitle("导入字幕")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -655,6 +656,7 @@ struct SubtitleManualAssignView: View {
             }
             .searchable(text: $search, prompt: "搜索文件名")
             .navigationTitle("配给视频")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .task { await store.refreshKnownRels() }
         }

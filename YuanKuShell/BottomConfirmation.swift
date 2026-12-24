@@ -99,6 +99,7 @@ private struct BottomConfirmationSheet<Actions: View, Message: View>: View {
     let onDismiss: () -> Void
 
     @State private var shown = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -133,9 +134,19 @@ private struct BottomConfirmationSheet<Actions: View, Message: View>: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
             }
-            .background(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(.regularMaterial))
+            // Build 57 底色统一：regularMaterial 之上染
+            // 资源库页面底色（--bg），与各页一致。
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28,
+                                     style: .continuous)
+                        .fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 28,
+                                     style: .continuous)
+                        .fill(AppTheme.pageBackground(colorScheme)
+                            .opacity(0.88))
+                }
+            }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
             .offset(y: shown ? 0 : 420)

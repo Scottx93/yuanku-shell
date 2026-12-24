@@ -394,6 +394,7 @@ struct AISubtitleSettingsView: View {
                 .padding(20)
             }
             .navigationTitle("AI 字幕")
+            .yuankuPageBackground()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -781,6 +782,7 @@ struct WhisperModelChoiceView: View {
             NavigationStack {
                 choiceContent
                     .navigationTitle("选择字幕模型")
+                    .yuankuPageBackground()
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -1054,6 +1056,7 @@ struct PregenSubtitleManageView: View {
             }
         }
         .navigationTitle("字幕管理")
+        .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if selecting || !isPushed {
@@ -1118,7 +1121,7 @@ struct PregenSubtitleManageView: View {
                     .accessibilityLabel("删除所选 \(selected.count) 部字幕")
                 }
                 .padding(.horizontal, 16).padding(.vertical, 4)
-                .background(.bar)
+                .yuankuBarBackground()
             }
         }
         .sensoryFeedback(.selection, trigger: selected)
