@@ -840,28 +840,8 @@ struct PhotosBrowserView: View {
     @State private var assets: [PHAsset] = []
     @State private var loadingID: String?
     @State private var errorText = ""
-    // Build 57 (Scott 2026-12-24: 「这里没有移除选项」): long-press
-    // 「从源库移除」. This page reads the system photo library
-    // directly -- there is no imported copy or record in the
-    // app to delete -- so removal is a persistent exclusion
-    // list keyed by PHAsset.localIdentifier (same pattern as
-    // LocalFilesView's hidden docs). The system original is
-    // never touched and no photo-library space is freed; the
-    // confirmation says so plainly. Removed items can be
-    // restored from the toolbar menu (shown only when some
-    // are hidden), so a mistaken removal is not a dead end.
-    @State private var pendingRemove: PHAsset?
-    @State private var hiddenIDs: Set<String> = Self.loadHiddenIDs()
-    private static let hiddenIDsKey = "yuanku.hiddenPhotoAssets.v1"
-    private static func loadHiddenIDs() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: hiddenIDsKey) ?? [])
-    }
-    private var visibleAssets: [PHAsset] {
-        assets.filter { !hiddenIDs.contains($0.localIdentifier) }
-    }
-    private var hiddenCount: Int {
-        assets.filter { hiddenIDs.contains($0.localIdentifier) }.count
-    }
+    // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
+    // no remove/restore; album shows all system videos.
 
     var body: some View {
         Group {
@@ -875,39 +855,16 @@ struct PhotosBrowserView: View {
                              ? "当前是受限访问，只显示你允许的照片。可在系统设置里改为完整访问。"
                              : "相册里暂时没有可播放的视频。")
                     }
-                } else if visibleAssets.isEmpty {
-                    ContentUnavailableView {
-                        Label("相册视频已全部从源库移除",
-                              systemImage: "photo.on.rectangle")
-                    } description: {
-                        Text("系统相册里的原视频没有被删除，只是这里不再显示。")
-                    } actions: {
-                        Button("恢复全部 \(hiddenCount) 部") { restoreAll() }
-                            .buttonStyle(.borderedProminent)
-                            .frame(minHeight: 44)
-                    }
                 } else {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
                                             GridItem(.flexible(), spacing: 3),
                                             GridItem(.flexible(), spacing: 3)],
                                   spacing: 3) {
-                            ForEach(visibleAssets, id: \.localIdentifier) { asset in
+                            ForEach(assets, id: \.localIdentifier) { asset in
                                 PhotoAssetCell(asset: asset,
                                                loading: loadingID == asset.localIdentifier) {
                                     play(asset)
-                                }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        pendingRemove = asset
-                                    } label: {
-                                        Label("从源库移除", systemImage: "trash")
-                                    }
-                                }
-                                .accessibilityActions {
-                                    Button("从源库移除") {
-                                        pendingRemove = asset
-                                    }
                                 }
                             }
                         }
@@ -937,36 +894,6 @@ struct PhotosBrowserView: View {
         .navigationTitle("相册")
         .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if hiddenCount > 0 {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Button { restoreAll() } label: {
-                            Label("恢复已移除的 \(hiddenCount) 部",
-                                  systemImage: "arrow.uturn.backward")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("相册选项，已移除 \(hiddenCount) 部")
-                }
-            }
-        }
-        .bottomConfirmationDialog("从源库移除这部视频？",
-            isPresented: Binding(
-                get: { pendingRemove != nil },
-                set: { if !$0 { pendingRemove = nil } }),
-            titleVisibility: .visible) {
-            Button("从源库移除", role: .destructive) {
-                if let asset = pendingRemove { remove(asset) }
-                pendingRemove = nil
-            }
-            Button("取消", role: .cancel) { pendingRemove = nil }
-        } message: {
-            Text("只从源库的相册列表移除这条记录，不删除系统相册里的原视频。相册页直接读取系统相册，源库没有保存这部视频的副本，所以不会释放相册占用空间。移除后可在右上角菜单恢复。")
-        }
         .overlay(alignment: .bottom) {
             if !errorText.isEmpty {
                 Text(errorText)
@@ -985,6 +912,7 @@ struct PhotosBrowserView: View {
                     .requestAuthorization(for: .readWrite)
                 AppLog.write("photos", "authorization=\(status.rawValue)")
             }
+            UserDefaults.standard.removeObject(forKey: "yuanku.hiddenPhotoAssets.v1")
             reload()
         }
         .refreshable { reload() }
@@ -1012,22 +940,6 @@ struct PhotosBrowserView: View {
                              "videos=\(out.count) fetchMs=\(ms)")
             }
         }
-    }
-
-    private func remove(_ asset: PHAsset) {
-        withAnimation {
-            hiddenIDs.insert(asset.localIdentifier)
-        }
-        UserDefaults.standard.set(Array(hiddenIDs).sorted(),
-                                  forKey: Self.hiddenIDsKey)
-        PhotoAssetCell.evictThumbnail(id: asset.localIdentifier)
-        AppLog.write("photos", "removed from library hidden=\(hiddenCount)")
-    }
-
-    private func restoreAll() {
-        withAnimation { hiddenIDs = [] }
-        UserDefaults.standard.removeObject(forKey: Self.hiddenIDsKey)
-        AppLog.write("photos", "restored all removed")
     }
 
     private func play(_ asset: PHAsset) {

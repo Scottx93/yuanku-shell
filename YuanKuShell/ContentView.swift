@@ -376,6 +376,7 @@ final class WebBridge: ObservableObject {
 struct ContentView: View {
     @AppStorage("serverURL") private var serverURL: String = ""  // first run: user enters own server (no personal default)
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+    @AppStorage("showLibraryTab") private var showLibraryTab: Bool = true
     @AppStorage("showFilesTab") private var showFilesTab: Bool = true
     @AppStorage("showTasksTab") private var showTasksTab: Bool = true
     @Environment(\.colorScheme) private var systemScheme
@@ -449,6 +450,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
+            if showLibraryTab {
             Tab("资源库", image: "YuankuLogo", value: ShellTab.library) {
             ZStack(alignment: .bottom) {
                 pageBg.ignoresSafeArea()
@@ -540,6 +542,7 @@ struct ContentView: View {
                 }
             }
             }
+            }
             // Build 49 (Scott): bottom SMB renamed 文件;
             // added SMB / 本机文件夹 / 本机文档 / 下载 /
             // 相册 all live inside it, no per-source tabs.
@@ -550,7 +553,7 @@ struct ContentView: View {
             }
             if showTasksTab {
             Tab("任务", systemImage: "captions.bubble.fill", value: ShellTab.tasks) {
-                GenerationTasksView(onBrowseLibrary: { selectedTab = .library })
+                GenerationTasksView(onBrowseLibrary: { selectedTab = showLibraryTab ? .library : .settings })
             }
             .badge(pregenManager.taskBadgeText.map { Text($0) })
             .accessibilityLabel(Text(pregenManager.taskBadgeText.map { "任务，任务进度 \($0)" } ?? "任务"))
@@ -562,7 +565,7 @@ struct ContentView: View {
                 webLoaded = false
                 serverNotConnected = false
                 reloadToken = UUID()
-                selectedTab = .library
+                if showLibraryTab { selectedTab = .library }
             }
             }
             Tab("新增", systemImage: "plus", value: ShellTab.add, role: addTabRole) {
@@ -570,11 +573,15 @@ struct ContentView: View {
             }
             .accessibilityLabel(Text("新增储存位置"))
         }
+        .onChange(of: showLibraryTab) { _, on in
+            if !on && selectedTab == .library { selectedTab = .settings }
+        }
+        .onAppear { if !showLibraryTab && selectedTab == .library { selectedTab = .settings } }
         .onChange(of: showFilesTab) { _, on in
-            if !on && selectedTab == .files { selectedTab = .library }
+            if !on && selectedTab == .files { selectedTab = showLibraryTab ? .library : .settings }
         }
         .onChange(of: showTasksTab) { _, on in
-            if !on && selectedTab == .tasks { selectedTab = .library }
+            if !on && selectedTab == .tasks { selectedTab = showLibraryTab ? .library : .settings }
         }
         .onChange(of: selectedTab) { tab in
             if tab == .add {
@@ -1122,6 +1129,7 @@ struct SettingsTabView: View {
     // 播放组内「播放器按钮」11 个显隐开关的子折叠，默认收起。
     @State private var showPlayerButtonSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+    @AppStorage("showLibraryTab") private var showLibraryTab: Bool = true
     @AppStorage("showFilesTab") private var showFilesTab: Bool = true
     @AppStorage("showTasksTab") private var showTasksTab: Bool = true
     @AppStorage("interfaceOrientationMode") private var interfaceOrientationMode: String = "portrait"
@@ -1470,7 +1478,7 @@ struct SettingsTabView: View {
 // dd 外观子页 (Scott 2026-12-24 预览第 10 区):
 // 浅色/夜间/跟随系统大胶囊 (图标+字), 软件语言
 // 胶囊行 (跟随系统, 无假选择), 界面方向, 菜单栏
-// 开关 (文件/任务真开关; 资源库/设置常显防锁死)。
+// 开关 (资源库/文件/任务真开关; 设置常显不列)。
 // App 图标保持现状, 不做选择。
 VStack(alignment: .leading, spacing: 12) {
     HStack(spacing: 2) {
@@ -1556,17 +1564,16 @@ VStack(alignment: .leading, spacing: 0) {
     Text("菜单栏").font(.footnote.weight(.semibold))
         .foregroundColor(.secondary)
         .padding(.bottom, 6)
-    Toggle("资源库", isOn: .constant(true))
-        .font(.body).settingsRow().disabled(true)
+    Toggle("资源库", isOn: $showLibraryTab)
+        .font(.body).settingsRow()
+        .sensoryFeedback(.selection, trigger: showLibraryTab)
     Toggle("文件", isOn: $showFilesTab)
         .font(.body).settingsRow()
         .sensoryFeedback(.selection, trigger: showFilesTab)
     Toggle("任务", isOn: $showTasksTab)
         .font(.body).settingsRow()
         .sensoryFeedback(.selection, trigger: showTasksTab)
-    Toggle("设置", isOn: .constant(true))
-        .font(.body).settingsRow().disabled(true)
-    Text("资源库与设置常显，避免找不到入口。")
+    Text("设置常显，避免找不到入口。")
         .font(.footnote).foregroundColor(.secondary)
 }
 .padding(.vertical, 6)
