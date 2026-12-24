@@ -5446,6 +5446,11 @@ struct LivePlayerView: View {
     @State private var delayedLiveOriginal = ""
     @State private var subtitleDelaySeq = 0
     @State private var showMoreMenu = false
+    /// Top-bar … button frame (global): the 更多选单 panel
+    /// floats from it -- right edges aligned, small gap
+    /// below the top bar (Scott 2026-12-24 「这个弹窗缩窄
+    /// 由...浮动 靠边」).
+    @State private var moreButtonFrame: CGRect = .zero
     @State private var showTargetOptions = false
     @State private var translateGeneration = 0
     @Environment(\.dismiss) var dismiss
@@ -6220,6 +6225,9 @@ struct LivePlayerView: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("更多选单")
+                        .onGeometryChange(for: CGRect.self) {
+                            $0.frame(in: .global)
+                        } action: { moreButtonFrame = $0 }
                         }
                     }
                     .foregroundColor(.white)
@@ -6318,7 +6326,6 @@ struct LivePlayerView: View {
             }
             if showMoreMenu {
                 moreMenuOverlay(topInset: topInset)
-                    .transition(.opacity)
             }
             // Build 57: 选集/报告问题/影片详情/模型选择统一浮动
             // 毛玻璃面板（同字幕设定），不再全屏 sheet；同一时间
@@ -8635,8 +8642,14 @@ struct LivePlayerView: View {
 
     // MARK: Scrubbing (throttled preview seeks, no slider fighting)
 
-    /// dd 更多选单 panel (Scott 2026-12-24 screenshot):
-    /// floating frosted-glass rounded panel on the right,
+    /// dd 更多选单 panel (Scott 2026-12-24 screenshot;
+    /// narrowed + anchored to the … button same day
+    /// 「这个弹窗缩窄 由...浮动 靠边」): ~58% of screen
+    /// width (320pt cap in landscape), floating from the
+    /// top-bar … -- right edge aligned with the button's
+    /// right edge, 6pt below it, scale/opacity anchored
+    /// top-trailing so it grows out of / shrinks back
+    /// into the …. Floating frosted-glass rounded panel,
     /// centred header entry, divider, then icon+name rows
     /// with grey status subtitles and chevrons for rows
     /// that open something. Only existing 源库 items:
@@ -8654,6 +8667,19 @@ struct LivePlayerView: View {
     @ViewBuilder
     private func moreMenuOverlay(topInset: CGFloat) -> some View {
         GeometryReader { geo in
+            // Anchor to the … button's measured frame so the
+            // panel hugs the right edge under it in both
+            // orientations; fallback = top bar's known layout
+            // (12pt side padding, 8 + 44pt bar, 6pt gap) if
+            // the frame was never captured.
+            let geoFrame = geo.frame(in: .global)
+            let anchorTrailing = moreButtonFrame == .zero
+                ? 12
+                : max(0, geoFrame.maxX - moreButtonFrame.maxX)
+            let anchorTop = moreButtonFrame == .zero
+                ? topInset + PlayerChrome.topPadding
+                    + PlayerChrome.minTouchTarget + 6
+                : max(0, moreButtonFrame.maxY - geoFrame.minY + 6)
             ZStack(alignment: .topTrailing) {
                 Color.black.opacity(0.25)
                     .ignoresSafeArea()
@@ -8665,6 +8691,7 @@ struct LivePlayerView: View {
                     }
                     .accessibilityLabel("关闭更多选单")
                     .accessibilityAddTraits(.isButton)
+                    .transition(.opacity)
                 VStack(alignment: .leading, spacing: 0) {
                     // dd top row (Scott 2026-12-24): two big
                     // entries, icon over label -- 投屏 left,
@@ -8744,7 +8771,11 @@ struct LivePlayerView: View {
                         for: AVAudioSession.routeChangeNotification)) { _ in
                         refreshAirPlayActive()
                     }
-                    HStack(spacing: 6) {
+                    // Five stars centred at fixed size:
+                    // 5x40 + 4x4 spacing = 216pt, inside the
+                    // narrowed panel (~218pt even on a 375pt
+                    // phone) with no compression.
+                    HStack(spacing: 4) {
                         ForEach(1...5, id: \.self) { star in
                             Button {
                                 tapHaptic()
@@ -8757,7 +8788,7 @@ struct LivePlayerView: View {
                                 Image(systemName: star <= rating ? "star.fill" : "star")
                                     .font(.title3.weight(.semibold))
                                     .foregroundColor(star <= rating ? .primary : .secondary)
-                                    .frame(width: PlayerChrome.minTouchTarget,
+                                    .frame(width: 40,
                                            height: PlayerChrome.minTouchTarget)
                                     .contentShape(Rectangle())
                             }
@@ -8815,10 +8846,18 @@ struct LivePlayerView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.bottom, 10)
-                .frame(width: min(340, geo.size.width * 0.62))
+                // Narrowed (Scott 2026-12-24): ~58% of the
+                // screen width, capped at 320pt so landscape
+                // stays a corner menu, not a slab. 投屏+小窗
+                // still sit side by side (~109pt each on a
+                // 375pt phone).
+                .frame(width: min(320, geo.size.width * 0.58))
                 .floatingPanelStyle()
-                .padding(.trailing, 12)
-                .padding(.top, topInset + 64)
+                .padding(.trailing, anchorTrailing)
+                .padding(.top, anchorTop)
+                .transition(.scale(scale: 0.85,
+                                   anchor: .topTrailing)
+                    .combined(with: .opacity))
             }
         }
     }
