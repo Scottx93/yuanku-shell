@@ -15,6 +15,18 @@ private extension View {
     func higTextTapTarget() -> some View {
         frame(minHeight: 44).contentShape(Rectangle())
     }
+    /// Build 57 settings rows: one row height (52pt) for
+    /// toggles / pickers / disclosure rows so switches and
+    /// chevrons sit on a single rhythm inside each card.
+    func settingsRow() -> some View {
+        frame(minHeight: 52).contentShape(Rectangle())
+    }
+    /// Expanded rows indent to the group title (30pt glyph
+    /// + 12pt gap), so an expanded group reads as belonging
+    /// to its header instead of scattering to the card edge.
+    func settingsExpandedRow() -> some View {
+        padding(.leading, 42).settingsRow()
+    }
 }
 
 /// Build 43 settings glyphs: plain monochrome SF Symbols, no
@@ -49,6 +61,116 @@ private struct YuankuLogoGlyph: View {
             .frame(width: 30, height: 30)
             .foregroundStyle(.primary)
             .accessibilityHidden(true)
+    }
+}
+
+/// Build 57: one chevron for every settings disclosure /
+/// navigation row -- same size, weight, colour and trailing
+/// frame, rotating only for in-place folds.
+private struct SettingsChevron: View {
+    var expanded: Bool? = nil
+    var body: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .frame(width: 18, alignment: .trailing)
+            .rotationEffect(.degrees(expanded == true ? 90 : 0))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Build 57 refined segmented control (外观 / 界面方向 / 角色):
+/// official proportions instead of the stock segmented
+/// picker's oversized label -- 3pt track inset, 10pt inner
+/// radius inside a 13pt track, subheadline labels, semibold
+/// selected on a lifted pill with a hairline shadow, medium
+/// secondary unselected. 44pt tall overall.
+private struct SettingsSegmentedControl: View {
+    var options: [(value: String, label: String)]
+    @Binding var selection: String
+    var accessibilityLabel: String
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.value) { option in
+                let selected = selection == option.value
+                Button {
+                    withAnimation(reduceMotion ? nil
+                                  : .easeInOut(duration: 0.18)) {
+                        selection = option.value
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(.subheadline.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? .primary : .secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 10,
+                                                 style: .continuous)
+                                    .fill(colorScheme == .dark
+                                          ? Color.white.opacity(0.22)
+                                          : Color.white)
+                                    .shadow(color: .black.opacity(0.10),
+                                            radius: 3, y: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(option.label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Color(.tertiarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 13,
+                                         style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Build 57 refined seek-duration row: label left, value in
+/// a quiet filled capsule (subheadline semibold + small
+/// up/down chevron) instead of the stock menu picker's
+/// oversized blue value. The menu itself stays native with
+/// checkmarks.
+private struct SeekDurationRow: View {
+    var title: String
+    @Binding var selection: Int
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).font(.body).foregroundStyle(.primary)
+            Spacer()
+            Menu {
+                Picker(title, selection: $selection) {
+                    ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
+                        Text("\(sec) 秒").tag(sec)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("\(selection) 秒")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(Color(.tertiarySystemFill),
+                            in: RoundedRectangle(cornerRadius: 10,
+                                                 style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue("\(selection) 秒")
+        }
     }
 }
 
@@ -151,6 +273,13 @@ struct ContentView: View {
                            : Color(red: 0.957, green: 0.961, blue: 0.969)
     }
 
+    /// Build 57 button refinement: tab icons are one family
+    /// (template 源库 logo + filled SF symbols 文件/任务/设置,
+    /// plain + for the prominent action), one system label
+    /// size/weight and the system selected tint; the +
+    /// circle's size and shadow are the system's prominent
+    /// tab treatment, deliberately not custom-drawn, so it
+    /// stays the official glass instead of a lookalike.
     /// Official tab bar, built with the iOS 27 SDK (Xcode 27 on
     /// the xcode-27 runner). On iOS 27 the + entry uses
     /// TabRole.prominent (separate glass circle beside the tab
@@ -922,37 +1051,55 @@ struct SettingsTabView: View {
         // only in the 字幕 group, 任务小窗 only in the 播放
         // group, 原文对照 name unchanged; 字幕 / 播放 / 源库
         // stay folded groups.
+        // Build 57 (Scott 2026-12-24 设置页异常): each group
+        // is its own inset-grouped Section = its own rounded
+        // card (white on light, dark grey on dark) with
+        // system separators. Before, 外观/字幕/播放/App 日志
+        // all lived in ONE 客户端 section, so expanded rows
+        // scattered down one giant card with no grouping, a
+        // standalone grey 「播放器按钮」 title row duplicated
+        // the fold row below it, and footnote rows broke the
+        // separator rhythm. Now: 外观+界面方向 one card,
+        // 字幕 one card, 播放 one card (expanded content
+        // stays inside it), App 日志 its own card; expanded
+        // rows indent to their group title.
         List {
             Section {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         SettingsGlyph(systemName: "circle.lefthalf.filled")
                         Text("外观").font(.headline)
                     }
-                    Picker("外观模式", selection: $appearanceMode) {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("夜间").tag("dark")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(minHeight: 44)
+                    SettingsSegmentedControl(
+                        options: [("system", "跟随系统"),
+                                  ("light", "浅色"),
+                                  ("dark", "夜间")],
+                        selection: $appearanceMode,
+                        accessibilityLabel: "外观模式")
+                }
+                .padding(.vertical, 6)
+
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         SettingsGlyph(systemName: "rotate.right")
                         Text("界面方向").font(.headline)
                     }
-                    Picker("界面方向", selection: $interfaceOrientationMode) {
-                        Text("自动旋转").tag("gravity")
-                        Text("竖屏").tag("portrait")
-                        Text("横屏").tag("landscape")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(minHeight: 44)
+                    SettingsSegmentedControl(
+                        options: [("gravity", "自动旋转"),
+                                  ("portrait", "竖屏"),
+                                  ("landscape", "横屏")],
+                        selection: $interfaceOrientationMode,
+                        accessibilityLabel: "界面方向")
                     .onChange(of: interfaceOrientationMode) { _, _ in
                         OrientationManager.settingChanged()
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
+            } header: {
+                Text("客户端")
+            }
 
+            Section {
                 collapsibleHeader(title: "字幕",
                                   subtitle: "翻译、原文对照与模型",
                                   expanded: showSubtitleSettings,
@@ -964,39 +1111,35 @@ struct SettingsTabView: View {
 
                 if showSubtitleSettings {
                     Toggle("默认开启翻译", isOn: $defaultTranslateEnabled)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).settingsExpandedRow()
                         .sensoryFeedback(.selection, trigger: defaultTranslateEnabled)
                     Toggle("原文对照", isOn: $showOriginalSubtitle)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).settingsExpandedRow()
                         .sensoryFeedback(.selection, trigger: showOriginalSubtitle)
                     Button { showPregenManage = true } label: {
                         HStack(spacing: 12) {
-                            Text("字幕管理").foregroundColor(.primary)
+                            Text("字幕管理").font(.body).foregroundColor(.primary)
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                                .accessibilityHidden(true)
+                            SettingsChevron()
                         }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .settingsExpandedRow()
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("管理本机已生成的字幕")
                     Button { showAISubtitles = true } label: {
                         HStack(spacing: 12) {
-                            Text("端侧翻译模型").foregroundColor(.primary)
+                            Text("端侧翻译模型").font(.body).foregroundColor(.primary)
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                                .accessibilityHidden(true)
+                            SettingsChevron()
                         }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .settingsExpandedRow()
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("管理识别与翻译模型")
                 }
+            }
 
+            Section {
                 collapsibleHeader(title: "播放",
                                   subtitle: "小窗、快进快退与按钮显隐",
                                   expanded: showPlaybackSettings,
@@ -1007,7 +1150,12 @@ struct SettingsTabView: View {
                 }
 
                 if showPlaybackSettings {
-                    VStack(alignment: .leading, spacing: 4) {
+                    // Order inside the 播放 card: the two 小窗
+                    // switches first, then the 播放器按钮 fold
+                    // (the name appears once -- no grey group
+                    // title above it, no count label), then
+                    // 快退时长 above 快进时长, then 缓存管理.
+                    VStack(alignment: .leading, spacing: 3) {
                         // Scott 2026-12-24: this switch is
                         // ONLY 退后台自动启动. Off never
                         // hides the 更多选单 小窗 entry and
@@ -1016,7 +1164,7 @@ struct SettingsTabView: View {
                         // video floating by itself when the
                         // app backgrounds. Task PiP separate.
                         Toggle("退后台启动小窗", isOn: $videoPiPEnabled)
-                            .font(.body).higTextTapTarget()
+                            .font(.body)
                             .sensoryFeedback(.selection, trigger: videoPiPEnabled)
                             .onChange(of: videoPiPEnabled) { _, _ in
                                 // Refresh the AVPlayer auto-
@@ -1030,10 +1178,11 @@ struct SettingsTabView: View {
                         Text("关闭后退到后台不会自动开小窗；播放页更多选单里仍可手动启动。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 4)
-                    VStack(alignment: .leading, spacing: 4) {
+                    .settingsExpandedRow()
+                    .padding(.vertical, 6)
+                    VStack(alignment: .leading, spacing: 3) {
                         Toggle("任务小窗", isOn: $pregenPiPEnabled)
-                            .font(.body).higTextTapTarget()
+                            .font(.body)
                             .sensoryFeedback(.selection, trigger: pregenPiPEnabled)
                             .onChange(of: pregenPiPEnabled) { _, on in
                                 PregenManager.shared.autoPiPToggleChanged(enabled: on)
@@ -1041,10 +1190,8 @@ struct SettingsTabView: View {
                         Text("关闭任务小窗后，切后台无法保持生成和下载持续。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 4)
-                    Text("播放器按钮")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .padding(.top, 10)
+                    .settingsExpandedRow()
+                    .padding(.vertical, 6)
                     // 按钮显隐开关折叠进「播放器按钮」子组，
                     // 默认收起，无数量标签。
                     Button {
@@ -1054,17 +1201,12 @@ struct SettingsTabView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Text("播放器按钮")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.body)
                                 .foregroundColor(.primary)
                             Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .rotationEffect(.degrees(showPlayerButtonSettings ? 90 : 0))
-                                .foregroundColor(.secondary)
-                                .accessibilityHidden(true)
+                            SettingsChevron(expanded: showPlayerButtonSettings)
                         }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                        .settingsExpandedRow()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("播放器按钮")
@@ -1072,69 +1214,64 @@ struct SettingsTabView: View {
                     .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
                     if showPlayerButtonSettings {
                     Toggle("投屏入口", isOn: $playerShowAirPlay)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowAirPlay)
                     Toggle("画面适配按钮", isOn: $playerShowAspect)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowAspect)
                     Toggle("字幕按钮", isOn: $playerShowSubtitleButton)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowSubtitleButton)
                     Toggle("选集按钮", isOn: $playerShowEpisodes)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowEpisodes)
                     Toggle("倍速按钮", isOn: $playerShowSpeed)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowSpeed)
                     Toggle("下一集按钮", isOn: $playerShowNext)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowNext)
                     Toggle("锁定按钮", isOn: $playerShowLock)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowLock)
                     Toggle("旋转按钮", isOn: $playerShowRotate)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowRotate)
                     Toggle("更多选单", isOn: $playerShowMore)
-                        .font(.body).higTextTapTarget()
+                        .font(.body).padding(.leading, 58).settingsRow()
                         .sensoryFeedback(.selection, trigger: playerShowMore)
                     }
-                    // dd settings layout (Scott 2026-12-24):
-                    // grey group title, then 播放器按钮 fold,
-                    // 快退时长 above 快进时长, menu pickers.
-                    Picker("快退时长", selection: seekBackwardBinding) {
-                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
-                            Text("\(sec) 秒").tag(sec)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .font(.body).higTextTapTarget()
-                    .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
-                    Picker("快进时长", selection: seekForwardBinding) {
-                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
-                            Text("\(sec) 秒").tag(sec)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .font(.body).higTextTapTarget()
-                    .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
+                    SeekDurationRow(title: "快退时长",
+                                    selection: seekBackwardBinding)
+                        .settingsExpandedRow()
+                        .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
+                    SeekDurationRow(title: "快进时长",
+                                    selection: seekForwardBinding)
+                        .settingsExpandedRow()
+                        .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
                     Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，连续双击累加。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("缓存管理").font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("持久图片").foregroundColor(.primary)
-                            if !persistentImages.detailText.isEmpty {
-                                Text(persistentImages.detailText)
-                                    .font(.footnote).foregroundColor(.secondary)
+                        .padding(.leading, 42)
+                        .padding(.vertical, 6)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("缓存管理")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.secondary)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("持久图片").font(.body).foregroundColor(.primary)
+                                if !persistentImages.detailText.isEmpty {
+                                    Text(persistentImages.detailText)
+                                        .font(.footnote).foregroundColor(.secondary)
+                                }
                             }
+                            Spacer()
+                            Text(persistentImages.usageText)
+                                .font(.footnote).foregroundColor(.secondary)
                         }
-                        Spacer()
-                        Text(persistentImages.usageText)
-                            .font(.footnote).foregroundColor(.secondary)
                     }
-                    .frame(minHeight: 44)
+                    .settingsExpandedRow()
+                    .padding(.vertical, 6)
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("持久图片占用，\(persistentImages.usageText)")
                     .onAppear {
@@ -1144,24 +1281,24 @@ struct SettingsTabView: View {
                     Button("清理持久图片", role: .destructive) {
                         confirmClearPersistentImages = true
                     }
-                    .higTextTapTarget()
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .settingsExpandedRow()
                 }
+            }
 
+            Section {
                 Button { showAppLog = true } label: {
                     HStack(spacing: 12) {
                         SettingsGlyph(systemName: "doc.text.magnifyingglass")
                         Text("App 日志").font(.headline).foregroundColor(.primary)
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                            .accessibilityHidden(true)
+                        SettingsChevron()
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 56)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } header: {
-                Text("客户端")
             }
 
             Section {
@@ -1176,12 +1313,12 @@ struct SettingsTabView: View {
 
                 if showYuanKuSettings {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("源库服务器地址").font(.headline)
+                        Text("源库服务器地址").font(.body.weight(.semibold))
                         TextField("如 192.168.1.10:8765", text: $draft)
                             .keyboardType(.URL).autocapitalization(.none).disableAutocorrection(true)
                             .textContentType(.URL)
                             .accessibilityLabel("源库服务器地址")
-                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                         Text("保存后立即重新加载资源库。")
                             .font(.footnote).foregroundColor(.secondary)
                         HStack {
@@ -1194,22 +1331,24 @@ struct SettingsTabView: View {
                                 .higTextTapTarget()
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
 
                     // Build 44: protocol 0.3 server-side audio
                     // extraction for pregeneration; off falls
                     // back to local extraction.
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
-                            .font(.body).higTextTapTarget()
+                            .font(.body)
                             .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
                         Text("生成字幕时由服务端抽取音频流；关闭后在本机抽取。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(meRole == "admin" ? "用户管理" : "账号").font(.headline)
+                        Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
                         if meName.isEmpty {
                             Text("电脑开机并在资源库登录后显示账号。").font(.footnote).foregroundColor(.secondary)
                         } else {
@@ -1220,13 +1359,14 @@ struct SettingsTabView: View {
                                 .higTextTapTarget()
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
 
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
                     // 来源文件夹与重新扫描在服务端。
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("媒体来源").font(.headline)
+                        Text("媒体来源").font(.body.weight(.semibold))
                         if meRole != "user" {
                         Text("来源文件夹").font(.subheadline.weight(.semibold))
                         if sources.isEmpty {
@@ -1253,7 +1393,7 @@ struct SettingsTabView: View {
                             TextField("如 <视频目录>", text: $newSource)
                                 .autocapitalization(.none).disableAutocorrection(true)
                                 .accessibilityLabel("新增来源文件夹路径")
-                                .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                                .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                             Button("添加") {
                                 let v = newSource.trimmingCharacters(in: .whitespaces)
                                 guard !v.isEmpty else { return }
@@ -1272,11 +1412,12 @@ struct SettingsTabView: View {
                             Text("来源文件夹由管理员在服务端管理。").font(.footnote).foregroundColor(.secondary)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
 
                     if meRole != "user" {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("数据备份").font(.headline)
+                        Text("数据备份").font(.body.weight(.semibold))
                         if !backupInfo.isEmpty {
                             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
                         }
@@ -1305,11 +1446,12 @@ struct SettingsTabView: View {
                         Text("含图片、评价、标签和封面。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("如何用 Muse 操作").font(.headline)
+                        Text("如何用 Muse 操作").font(.body.weight(.semibold))
                         Text("复制给你的 Muse 即可；尖括号换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
@@ -1327,7 +1469,8 @@ struct SettingsTabView: View {
                         }
                         .font(.body).frame(minHeight: 44)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.leading, 42)
+                    .padding(.vertical, 6)
                 }
             } header: {
                 Text("媒体服务器")
@@ -1369,6 +1512,15 @@ struct SettingsTabView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(18)
+        // Build 57: the iOS 27 floating tab bar (pill + the
+        // prominent + circle) overlays the list's bottom;
+        // without scroll-content bottom margin the last rows
+        // (e.g. 快进时长 when 播放 is expanded) sit under it
+        // and cannot be scrolled clear. 104pt clears the
+        // bar plus its bottom margin.
+        .contentMargins(.bottom, 104, for: .scrollContent)
+        .contentMargins(.top, 4, for: .scrollContent)
         // Pull-to-refresh (user 2026-12-21): both 资源库 and
         // 设置 refresh by pulling down at the top, instead of
         // force-refreshing on every tab switch.
@@ -1514,15 +1666,15 @@ struct SettingsTabView: View {
                     SecureField("当前密码", text: $ownCurrentPassword)
                         .textContentType(.password)
                         .accessibilityLabel("当前密码")
-                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                     SecureField("新密码（至少 6 位）", text: $ownNewPassword)
                         .textContentType(.newPassword)
                         .accessibilityLabel("新密码，至少 6 位")
-                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                     SecureField("再次填写新密码", text: $ownConfirmPassword)
                         .textContentType(.newPassword)
                         .accessibilityLabel("再次填写新密码")
-                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                     if !ownConfirmPassword.isEmpty && ownConfirmPassword != ownNewPassword {
                         Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                     }
@@ -1638,7 +1790,7 @@ struct SettingsTabView: View {
                             .autocapitalization(.none).disableAutocorrection(true)
                             .textContentType(.username)
                             .accessibilityLabel("新用户名")
-                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                         Button("保存用户名") {
                             Task { await manageUser(action: "rename", username: renameUserName, newUsername: renameNewName.trimmingCharacters(in: .whitespaces)) }
                         }
@@ -1652,11 +1804,11 @@ struct SettingsTabView: View {
                         SecureField("给 \(resetUserName) 的新密码（至少 6 位）", text: $resetPassword)
                             .textContentType(.newPassword)
                             .accessibilityLabel("给 \(resetUserName) 的新密码，至少 6 位")
-                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                         SecureField("再次填写新密码", text: $resetConfirmPassword)
                             .textContentType(.newPassword)
                             .accessibilityLabel("再次填写新密码")
-                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                         if !resetConfirmPassword.isEmpty && resetConfirmPassword != resetPassword {
                             Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                         }
@@ -1712,24 +1864,23 @@ struct SettingsTabView: View {
                     .autocapitalization(.none).disableAutocorrection(true)
                     .textContentType(.username)
                     .accessibilityLabel("新用户名")
-                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                 SecureField("新用户密码（至少 6 位）", text: $newUserPassword)
                     .textContentType(.newPassword)
                     .accessibilityLabel("新用户密码，至少 6 位")
-                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                 SecureField("再次填写新密码", text: $newUserConfirmPassword)
                     .textContentType(.newPassword)
                     .accessibilityLabel("再次填写新密码")
-                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
                 if !newUserConfirmPassword.isEmpty && newUserConfirmPassword != newUserPassword {
                     Text("两次填写的新密码不一致").font(.footnote.weight(.semibold)).foregroundColor(.primary)
                 }
-                Picker("角色", selection: $newUserRole) {
-                    Text("普通用户").tag("user")
-                    Text("管理员").tag("admin")
-                }
-                .pickerStyle(.segmented)
-                .frame(minHeight: 44)
+                SettingsSegmentedControl(
+                    options: [("user", "普通用户"),
+                              ("admin", "管理员")],
+                    selection: $newUserRole,
+                    accessibilityLabel: "角色")
                 if newUserRole != "admin" {
                     durationPicker($newUserDuration)
                     if newUserDuration == "custom" {
@@ -1793,12 +1944,9 @@ struct SettingsTabView: View {
                         .font(.footnote).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .accessibilityHidden(true)
+                SettingsChevron(expanded: expanded)
             }
-            .frame(minHeight: 44)
+            .frame(minHeight: 56)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
