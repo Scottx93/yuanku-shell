@@ -913,15 +913,26 @@ struct PhotosBrowserView: View {
 
     private func reload() {
         guard status == .authorized || status == .limited else { return }
-        let options = PHFetchOptions()
-        options.sortDescriptors = [
-            NSSortDescriptor(key: "creationDate", ascending: false)
-        ]
-        let result = PHAsset.fetchAssets(with: .video, options: options)
-        var out: [PHAsset] = []
-        result.enumerateObjects { asset, _, _ in out.append(asset) }
-        assets = out
-        AppLog.write("photos", "videos=\(out.count)")
+        // Build 56: fetch off the main thread (enumerating a
+        // large library synchronously froze first paint) and
+        // log timing for on-device verification.
+        Task.detached(priority: .userInitiated) {
+            let t0 = Date()
+            let options = PHFetchOptions()
+            options.sortDescriptors = [
+                NSSortDescriptor(key: "creationDate", ascending: false)
+            ]
+            let result = PHAsset.fetchAssets(with: .video, options: options)
+            var out: [PHAsset] = []
+            out.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in out.append(asset) }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            await MainActor.run {
+                assets = out
+                AppLog.write("photos",
+                             "videos=\(out.count) fetchMs=\(ms)")
+            }
+        }
     }
 
     private func play(_ asset: PHAsset) {
@@ -956,48 +967,85 @@ private struct PhotoAssetCell: View {
     var loading: Bool
     var onTap: () -> Void
     @State private var thumb: UIImage?
+    @State private var requestID: PHImageRequestID?
+    /// Build 56: shared thumbnail cache so scrolling back
+    /// does not re-request (and re-decode) every cell.
+    private static let cache = NSCache<NSString, UIImage>()
 
     var body: some View {
         Button(action: onTap) {
-            ZStack(alignment: .bottomTrailing) {
-                if let thumb {
-                    Image(uiImage: thumb)
-                        .resizable().scaledToFill()
-                } else {
-                    Color(.tertiarySystemFill)
+            // Build 56 fix: the cell size must come from the
+            // grid column, not the thumbnail. Previously
+            // Image.scaledToFill with no frame let each
+            // thumbnail's intrinsic aspect size the cell, so
+            // portrait/landscape videos made unequal, cropped
+            // columns (Scott screenshot). A clear square
+            // defines the cell; the image fills and clips.
+            Color(.tertiarySystemFill)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let thumb {
+                        Image(uiImage: thumb)
+                            .resizable().scaledToFill()
+                    }
                 }
-                if loading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.35))
-                } else {
-                    Text(durationText)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.black.opacity(0.55),
-                                    in: RoundedRectangle(cornerRadius: 4))
-                        .padding(4)
+                .overlay(alignment: .bottomTrailing) {
+                    if loading {
+                        ProgressView()
+                            .frame(maxWidth: .infinity,
+                                   maxHeight: .infinity)
+                            .background(Color.black.opacity(0.35))
+                    } else {
+                        Text(durationText)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55),
+                                        in: RoundedRectangle(cornerRadius: 4))
+                            .padding(4)
+                    }
                 }
-            }
-            .aspectRatio(1, contentMode: .fit)
-            .clipped()
-            .contentShape(Rectangle())
+                .clipped()
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("相册视频，时长 \(durationText)")
         .accessibilityHint("播放，带实时翻译")
         .task(id: asset.localIdentifier) {
+            let key = asset.localIdentifier as NSString
+            if let cached = Self.cache.object(forKey: key) {
+                thumb = cached
+                return
+            }
+            let t0 = Date()
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.resizeMode = .fast
-            PHImageManager.default().requestImage(
+            // iCloud-only assets: allow network so the cell
+            // fills in instead of staying blank; opportunistic
+            // delivery shows a local/degraded image first and
+            // never blocks the grid.
+            options.isNetworkAccessAllowed = true
+            requestID = PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 320, height: 320),
-                contentMode: .aspectFill, options: options) { image, _ in
-                if let image {
-                    Task { @MainActor in thumb = image }
+                targetSize: CGSize(width: 360, height: 360),
+                contentMode: .aspectFill, options: options) { image, info in
+                guard let image else { return }
+                let degraded = (info?[PHImageResultIsDegradedKey]
+                                as? Bool) ?? false
+                if !degraded {
+                    Self.cache.setObject(image, forKey: key)
+                    AppLog.write("photos",
+                        "thumbMs=\(Int(Date().timeIntervalSince(t0) * 1000))")
                 }
+                Task { @MainActor in thumb = image }
+            }
+        }
+        .onDisappear {
+            if let requestID {
+                PHImageManager.default()
+                    .cancelImageRequest(requestID)
             }
         }
     }

@@ -816,6 +816,8 @@ struct SettingsTabView: View {
     @ObservedObject private var persistentImages = PersistentImageCache.shared
     @State private var showSubtitleSettings = false
     @State private var showPlaybackSettings = false
+    // 播放组内「播放器按钮」11 个显隐开关的子折叠，默认收起。
+    @State private var showPlayerButtonSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
     @AppStorage("interfaceOrientationMode") private var interfaceOrientationMode: String = "portrait"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
@@ -824,18 +826,47 @@ struct SettingsTabView: View {
     @AppStorage("serverAudioExtractEnabled") private var serverAudioExtractEnabled: Bool = true
     // Build 55 player chrome: seek step + per-button visibility
     // (设置 › 播放). Keys/defaults mirror LivePlayerView exactly.
+    // Build 56 split: separate 快进/快退 steps; new
+    // keys default 0 = unset -> legacy combined value
+    // is the initial for both (migration), then each
+    // picker writes only its own key.
     @AppStorage("playerSeekStepSeconds") private var playerSeekStepSeconds: Int = 10
+    @AppStorage("playerSeekForwardSeconds") private var playerSeekForwardSeconds: Int = 0
+    @AppStorage("playerSeekBackwardSeconds") private var playerSeekBackwardSeconds: Int = 0
     @AppStorage("playerShowAirPlay") private var playerShowAirPlay: Bool = true
     @AppStorage("playerShowAspect") private var playerShowAspect: Bool = true
     @AppStorage("playerShowSubtitleButton") private var playerShowSubtitleButton: Bool = true
     @AppStorage("playerShowEpisodes") private var playerShowEpisodes: Bool = true
     @AppStorage("playerShowSpeed") private var playerShowSpeed: Bool = true
-    @AppStorage("playerShowPrevious") private var playerShowPrevious: Bool = true
     @AppStorage("playerShowNext") private var playerShowNext: Bool = true
-    @AppStorage("playerShowSeekButtons") private var playerShowSeekButtons: Bool = true
+    // dd layout (Scott 2026-12-24): no side seek buttons
+    // by default (double-tap seek instead). New key,
+    // default off; the old playerShowSeekButtons value
+    // is ignored so the dd layout applies on upgrade.
+    @AppStorage("playerShowSideSeekButtons") private var playerShowSeekButtons: Bool = false
     @AppStorage("playerShowLock") private var playerShowLock: Bool = true
     @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
     @AppStorage("playerShowMore") private var playerShowMore: Bool = true
+    private var seekForwardBinding: Binding<Int> {
+        Binding(
+            get: { [3, 5, 10, 15, 20, 30, 45, 60]
+                .contains(playerSeekForwardSeconds)
+                ? playerSeekForwardSeconds
+                : ([3, 5, 10, 15, 20, 30, 45, 60]
+                    .contains(playerSeekStepSeconds)
+                    ? playerSeekStepSeconds : 10) },
+            set: { playerSeekForwardSeconds = $0 })
+    }
+    private var seekBackwardBinding: Binding<Int> {
+        Binding(
+            get: { [3, 5, 10, 15, 20, 30, 45, 60]
+                .contains(playerSeekBackwardSeconds)
+                ? playerSeekBackwardSeconds
+                : ([3, 5, 10, 15, 20, 30, 45, 60]
+                    .contains(playerSeekStepSeconds)
+                    ? playerSeekStepSeconds : 10) },
+            set: { playerSeekBackwardSeconds = $0 })
+    }
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
@@ -1006,18 +1037,50 @@ struct SettingsTabView: View {
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
-                    // Build 55: double-tap / 快转倒转 step.
-                    Picker("快进/快退时长", selection: $playerSeekStepSeconds) {
+                    // Build 56: separate 快进/快退 steps
+                    // (double-tap right/left + side buttons).
+                    Picker("快进时长", selection: seekForwardBinding) {
                         ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
                             Text("\(sec) 秒").tag(sec)
                         }
                     }
                     .font(.body).higTextTapTarget()
-                    .sensoryFeedback(.selection, trigger: playerSeekStepSeconds)
-                    Text("播放器双击左右半屏与快转/倒转按钮按此时长跳转。")
+                    .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
+                    Picker("快退时长", selection: seekBackwardBinding) {
+                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
+                            Text("\(sec) 秒").tag(sec)
+                        }
+                    }
+                    .font(.body).higTextTapTarget()
+                    .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
+                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，侧边快转/倒转按钮同理。")
                         .font(.footnote).foregroundColor(.secondary)
-                    Text("播放器按钮").font(.subheadline.weight(.semibold))
+                    // 10 个按钮显隐开关折叠进「播放器按钮」子组，
+                    // 默认收起；交互与字幕/播放折叠组一致。
+                    Button {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showPlayerButtonSettings.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text("播放器按钮")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .rotationEffect(.degrees(showPlayerButtonSettings ? 90 : 0))
+                                .foregroundColor(.secondary)
+                                .accessibilityHidden(true)
+                        }
                         .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("播放器按钮")
+                    .accessibilityValue(showPlayerButtonSettings ? "已展开" : "已收起")
+                    .accessibilityHint(showPlayerButtonSettings ? "点按收起" : "点按展开")
+                    if showPlayerButtonSettings {
                     Toggle("投屏按钮", isOn: $playerShowAirPlay)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowAirPlay)
@@ -1033,9 +1096,6 @@ struct SettingsTabView: View {
                     Toggle("倍速按钮", isOn: $playerShowSpeed)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowSpeed)
-                    Toggle("上一集按钮", isOn: $playerShowPrevious)
-                        .font(.body).higTextTapTarget()
-                        .sensoryFeedback(.selection, trigger: playerShowPrevious)
                     Toggle("下一集按钮", isOn: $playerShowNext)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowNext)
@@ -1048,9 +1108,10 @@ struct SettingsTabView: View {
                     Toggle("旋转按钮", isOn: $playerShowRotate)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowRotate)
-                    Toggle("更多按钮", isOn: $playerShowMore)
+                    Toggle("更多选单", isOn: $playerShowMore)
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowMore)
+                    }
                     Text("缓存管理").font(.subheadline.weight(.semibold))
                         .frame(minHeight: 44)
                     HStack(spacing: 12) {
@@ -1724,8 +1785,9 @@ struct SettingsTabView: View {
                         .font(.footnote).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
                     .accessibilityHidden(true)
             }
             .frame(minHeight: 44)

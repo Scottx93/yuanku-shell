@@ -5222,6 +5222,25 @@ struct LivePlayerView: View {
     @State private var infoToastHighSubtitle = false
     @State private var infoToastVisible = false
     @State private var infoToastSeq = 0
+    /// Scott 2026-12-24: after ~3s the info card does not
+    /// just fade -- it shrinks into the small resolution
+    /// badge beside the title, which then stays in the top
+    /// bar. The badge is display-only: no Button, no tap
+    /// gesture, hit testing off, so it can never reopen
+    /// the card. While the card is up the badge is hidden
+    /// (opacity 0, layout kept) so two "720P" never show
+    /// at once; it fades in as the card shrinks into it.
+    @State private var infoToastShrinking = false
+    /// Global frames of badge / card, read via
+    /// onGeometryChange, so the shrink can aim the card
+    /// at the badge's real position (title length and
+    /// orientation vary). matchedGeometryEffect was not
+    /// used: card and badge live in different conditional
+    /// hierarchies (overlay vs showControls top bar), so
+    /// a matched pair would pop whenever the chrome is
+    /// hidden; scale+offset+opacity is the safe route.
+    @State private var infoBadgeFrame: CGRect = .zero
+    @State private var infoToastFrame: CGRect = .zero
     @State private var rating = 0
     // Default translation ON, language follows video region
     // (west = English, asia = Japanese). Manual off lasts for this
@@ -5242,22 +5261,41 @@ struct LivePlayerView: View {
     // Build 55 player chrome (设置 › 播放): seek step for
     // double-tap + 快转/倒转 buttons, and per-button visibility.
     // Keys/defaults mirror SettingsTabView exactly; all on.
+    // Build 56 split (Scott 2026-12-24 拆分): separate
+    // 快进/快退 steps. New keys default 0 = unset, in
+    // which case the legacy combined key's stored value
+    // is the initial for both (migration); once a picker
+    // writes a new key that direction is independent.
     @AppStorage("playerSeekStepSeconds") private var playerSeekStepSeconds: Int = 10
+    @AppStorage("playerSeekForwardSeconds") private var playerSeekForwardSeconds: Int = 0
+    @AppStorage("playerSeekBackwardSeconds") private var playerSeekBackwardSeconds: Int = 0
     @AppStorage("playerShowAirPlay") private var playerShowAirPlay: Bool = true
     @AppStorage("playerShowAspect") private var playerShowAspect: Bool = true
     @AppStorage("playerShowSubtitleButton") private var playerShowSubtitleButton: Bool = true
     @AppStorage("playerShowEpisodes") private var playerShowEpisodes: Bool = true
     @AppStorage("playerShowSpeed") private var playerShowSpeed: Bool = true
-    @AppStorage("playerShowPrevious") private var playerShowPrevious: Bool = true
     @AppStorage("playerShowNext") private var playerShowNext: Bool = true
-    @AppStorage("playerShowSeekButtons") private var playerShowSeekButtons: Bool = true
+    // dd layout (Scott 2026-12-24): no side seek buttons
+    // by default (double-tap seek instead). New key,
+    // default off; the old playerShowSeekButtons value
+    // is ignored so the dd layout applies on upgrade.
+    @AppStorage("playerShowSideSeekButtons") private var playerShowSeekButtons: Bool = false
     @AppStorage("playerShowLock") private var playerShowLock: Bool = true
     @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
     @AppStorage("playerShowMore") private var playerShowMore: Bool = true
-    /// Stored value outside the offered steps falls back to 10s.
-    private var seekStepSeconds: Int {
-        [3, 5, 10, 15, 20, 30, 45, 60].contains(playerSeekStepSeconds)
+    /// Stored value outside the offered steps falls back
+    /// to the legacy combined value, then to 10s.
+    private func seekStep(_ stored: Int) -> Int {
+        let steps = [3, 5, 10, 15, 20, 30, 45, 60]
+        if steps.contains(stored) { return stored }
+        return steps.contains(playerSeekStepSeconds)
             ? playerSeekStepSeconds : 10
+    }
+    private var seekForwardSeconds: Int {
+        seekStep(playerSeekForwardSeconds)
+    }
+    private var seekBackwardSeconds: Int {
+        seekStep(playerSeekBackwardSeconds)
     }
     /// Build 55: controls locked (only the unlock button shows;
     /// taps / double-tap seek / swipe episode are inert).
@@ -5340,10 +5378,9 @@ struct LivePlayerView: View {
         /// Subtitle box bottom with controls hidden.
         static let subtitleBottom: CGFloat = 40
         /// Subtitle box bottom with controls shown: bottom bar
-        /// (time row + slider + 44pt button row + padding) plus
-        /// a gap. Was a bare 120 before the button row grew to
-        /// 44pt targets.
-        static let subtitleAboveControls: CGFloat = 128
+        /// (time row + slider + 52pt dd button row + padding)
+        /// plus a gap.
+        static let subtitleAboveControls: CGFloat = 150
         /// Pause hint sits this far above the subtitle box.
         static let hintAboveSubtitle: CGFloat = 76
         static let errorBottom: CGFloat = 140
@@ -5353,8 +5390,36 @@ struct LivePlayerView: View {
     /// Chrome show/hide + sheet-internal expansion animation,
     /// suppressed under Reduce Motion.
     private var chromeAnimation: Animation? { reduceMotion ? nil : .default }
+    /// Info-card shrink-into-badge animation (Scott
+    /// 2026-12-24), suppressed under Reduce Motion.
+    private var infoToastShrinkAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.45)
+    }
+    /// Offset that carries the info card's centre onto
+    /// the resolution badge's centre during the shrink.
+    private var infoToastShrinkOffset: CGSize {
+        guard infoBadgeFrame != .zero, infoToastFrame != .zero
+        else { return CGSize(width: -180, height: -70) }
+        return CGSize(width: infoBadgeFrame.midX - infoToastFrame.midX,
+                      height: infoBadgeFrame.midY - infoToastFrame.midY)
+    }
     private func tapHaptic() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+    /// Right-edge rotate (dd layout, kept Scott 2026-12-24):
+    /// toggles only the playback interface between portrait
+    /// and landscape via OrientationManager.playerOverride;
+    /// leaving playback clears the override and restores the
+    /// 设置 › 外观 界面方向 (see close()/onDisappear).
+    private func rotate() {
+        tapHaptic()
+        let scene = UIApplication.shared.connectedScenes
+            .first(where: { $0 is UIWindowScene }) as? UIWindowScene
+        let isLandscape = scene?.interfaceOrientation.isLandscape
+            ?? (OrientationManager.playerOverride == .landscape)
+        OrientationManager.setPlayerOverride(
+            isLandscape ? .portrait : .landscape)
+        announce(isLandscape ? "已切换竖屏" : "已切换横屏")
     }
     private func announce(_ message: String) {
         UIAccessibility.post(notification: .announcement, argument: message)
@@ -5500,8 +5565,8 @@ struct LivePlayerView: View {
                     SpatialTapGesture(count: 2).onEnded { v in
                         guard !controlsLocked else { return }
                         jump(by: v.location.x < proxy.size.width / 2
-                             ? -Double(seekStepSeconds)
-                             : Double(seekStepSeconds))
+                             ? -Double(seekBackwardSeconds)
+                             : Double(seekForwardSeconds))
                     }
                     .exclusively(before: TapGesture(count: 1).onEnded {
                         guard !controlsLocked else { return }
@@ -5667,7 +5732,12 @@ struct LivePlayerView: View {
                 .ignoresSafeArea(.container, edges: .bottom)
             }
             if infoToastVisible {
-                VStack {
+                // Build 56 fix: Divider has no intrinsic height,
+                // so inside the full-height VStack+Spacer it
+                // stretched the card to near full screen (Scott
+                // 2026-12-24 screenshot). Fixed divider height +
+                // fixedSize keeps the toast a small top-right card.
+                VStack(alignment: .trailing) {
                     HStack(alignment: .top, spacing: 14) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(infoToastDynamicRange.isEmpty
@@ -5687,7 +5757,7 @@ struct LivePlayerView: View {
                             }
                         }
                         if !infoToastAudioCodec.isEmpty {
-                            Divider().frame(width: 1)
+                            Divider().frame(width: 1, height: 36)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(infoToastAudioCodec)
                                     .font(.headline.weight(.semibold))
@@ -5705,13 +5775,28 @@ struct LivePlayerView: View {
                                 in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18)
                         .stroke(.white.opacity(0.25)))
+                    .fixedSize(horizontal: true, vertical: true)
+                    .onGeometryChange(for: CGRect.self) {
+                        $0.frame(in: .global)
+                    } action: { infoToastFrame = $0 }
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.trailing, 16)
                 .padding(.top, topInset + 64)
                 .allowsHitTesting(false)
-                .transition(.opacity)
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(
+                        with: .scale(scale: 0.95,
+                                     anchor: .topTrailing)),
+                    // Shrink into the title badge: scale down
+                    // toward its centre and fade, 0.45s
+                    // easeInOut (see showInfoToast). Falls
+                    // back to a fixed up-left drift when the
+                    // badge frame is unknown (chrome hidden).
+                    removal: .scale(scale: 0.18, anchor: .center)
+                        .combined(with: .offset(infoToastShrinkOffset))
+                        .combined(with: .opacity)))
             }
             if !seekFeedback.isEmpty {
                 Text(seekFeedback)
@@ -5733,26 +5818,36 @@ struct LivePlayerView: View {
                         withAnimation(chromeAnimation) { showControls = true }
                         announce("已解锁")
                     } label: {
-                        Image(systemName: "lock.fill").font(.title3)
+                        Image(systemName: "lock.fill").font(.title3.weight(.semibold))
                             .foregroundColor(.white)
                             .frame(width: PlayerChrome.minTouchTarget,
                                    height: PlayerChrome.minTouchTarget)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .contentShape(Circle())
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("解锁播放器控件")
                     Spacer()
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 10)
             } else if showControls
                         && (playerShowSeekButtons || playerShowLock
-                            || playerShowAspect) {
-                // Build 55 side chrome: 锁定/倒转 left, 画面适配/
-                // 快转 right, vertically centred. Kept off the
-                // top/bottom bars so portrait chrome never
-                // overflows; each button follows its 设置 switch.
+                            || playerShowRotate) {
+                // dd layout (Scott 2026-12-24): mid-edge pure
+                // icons, no circle background, no text -- lock
+                // on the left edge, rotate on the right edge
+                // (kept, Scott 2026-12-24; only the old top-bar
+                // rotate button is gone). Side seek buttons
+                // only when the 设置 switch is on (default
+                // off, double-tap seek instead); 快退 stacks
+                // under lock, 快进 under rotate. A balancing
+                // spacer keeps lock/rotate centred (same
+                // height) when the seek buttons are shown.
                 HStack(alignment: .center) {
                     VStack(spacing: 18) {
+                        if playerShowLock && playerShowSeekButtons {
+                            Color.clear.frame(
+                                width: PlayerChrome.minTouchTarget,
+                                height: PlayerChrome.minTouchTarget)
+                        }
                         if playerShowLock {
                             Button {
                                 tapHaptic()
@@ -5762,110 +5857,125 @@ struct LivePlayerView: View {
                                 }
                                 announce("已锁定播放器控件")
                             } label: {
-                                Image(systemName: "lock.open.fill")
-                                    .font(.title3).foregroundColor(.white)
+                                Image(systemName: "lock.open")
+                                    .font(.title3.weight(.semibold)).foregroundColor(.white)
                                     .frame(width: PlayerChrome.minTouchTarget,
                                            height: PlayerChrome.minTouchTarget)
-                                    .background(.black.opacity(0.45),
-                                                in: Circle())
-                                    .contentShape(Circle())
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("锁定播放器控件")
                         }
                         if playerShowSeekButtons {
                             Button {
-                                jump(by: -Double(seekStepSeconds))
+                                jump(by: -Double(seekBackwardSeconds))
                             } label: {
-                                VStack(spacing: 1) {
-                                    Image(systemName: "gobackward")
-                                        .font(.title3)
-                                    Text("\(seekStepSeconds)秒")
-                                        .font(.caption2.monospacedDigit())
-                                }
-                                .foregroundColor(.white)
+                                seekSymbol(backward: true)
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
-                                .background(.black.opacity(0.45),
-                                            in: Circle())
-                                .contentShape(Circle())
+                                .contentShape(Rectangle())
                             }
-                            .accessibilityLabel("快退\(seekStepSeconds)秒")
+                            .accessibilityLabel("快退\(seekBackwardSeconds)秒")
                         }
                     }
                     Spacer()
                     VStack(spacing: 18) {
-                        if playerShowAspect {
+                        if playerShowRotate && playerShowSeekButtons {
+                            Color.clear.frame(
+                                width: PlayerChrome.minTouchTarget,
+                                height: PlayerChrome.minTouchTarget)
+                        }
+                        if playerShowRotate {
                             Button {
-                                tapHaptic()
-                                aspectMode = (aspectMode + 1) % 3
-                                announce("画面适配：\(aspectModeLabel)")
+                                rotate()
                             } label: {
-                                VStack(spacing: 1) {
-                                    Image(systemName: "aspectratio")
-                                        .font(.body)
-                                    Text(aspectModeLabel).font(.caption2)
-                                }
-                                .foregroundColor(.white)
-                                .frame(width: PlayerChrome.minTouchTarget,
-                                       height: PlayerChrome.minTouchTarget)
-                                .background(.black.opacity(0.45),
-                                            in: Circle())
-                                .contentShape(Circle())
+                                Image(systemName: "rectangle.portrait.rotate")
+                                    .font(.title3.weight(.semibold)).foregroundColor(.white)
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
-                            .accessibilityLabel("画面适配")
-                            .accessibilityValue(aspectModeLabel)
+                            .accessibilityLabel("横竖屏切换")
                         }
                         if playerShowSeekButtons {
                             Button {
-                                jump(by: Double(seekStepSeconds))
+                                jump(by: Double(seekForwardSeconds))
                             } label: {
-                                VStack(spacing: 1) {
-                                    Image(systemName: "goforward")
-                                        .font(.title3)
-                                    Text("\(seekStepSeconds)秒")
-                                        .font(.caption2.monospacedDigit())
-                                }
-                                .foregroundColor(.white)
+                                seekSymbol(backward: false)
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
-                                .background(.black.opacity(0.45),
-                                            in: Circle())
-                                .contentShape(Circle())
+                                .contentShape(Rectangle())
                             }
-                            .accessibilityLabel("快进\(seekStepSeconds)秒")
+                            .accessibilityLabel("快进\(seekForwardSeconds)秒")
                         }
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 10)
             }
             if showControls && !controlsLocked {
                 VStack(spacing: 0) {
-                    // Top bar: X  title  resolution  rotate  AirPlay  ...
-                    HStack(spacing: 14) {
+                    // Top bar (dd proportions, Scott 2026-12-24):
+                    // X  title  resolution  aspect  PiP  AirPlay  ...
+                    // No 弹幕 (源库 has none); PiP kept between
+                    // aspect and AirPlay. 44pt targets with 2pt
+                    // gaps give dd-like ~46pt icon centres.
+                    HStack(spacing: 2) {
                         Button { close() } label: {
-                            Image(systemName: "xmark").font(.title3.weight(.semibold))
+                            Image(systemName: "xmark").font(.title2.weight(.semibold))
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("关闭播放器")
-                        Text(item.title).font(.body).lineLimit(1).truncationMode(.tail)
-                        if !resolution.isEmpty {
-                            Text(resolution).font(.caption.weight(.semibold))
-                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
+                        Text(item.title).font(.title3).lineLimit(1).truncationMode(.tail)
+                            .padding(.leading, 10)
+                        // dd layout: resolution badge next to
+                        // the title coexists with the info
+                        // toast (Scott's dd screenshot).
+                        if !infoToastLabel.isEmpty {
+                            // Display-only badge (Scott
+                            // 2026-12-24): the info card
+                            // shrinks into this after ~3s;
+                            // tapping it must NOT reopen the
+                            // card -- no Button, no gesture,
+                            // hit testing off. Hidden while
+                            // the card is up (opacity only,
+                            // so the title layout never jumps),
+                            // fades in during the shrink.
+                            Text(infoToastLabel)
+                                .font(.caption.weight(.semibold).monospacedDigit())
                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.white.opacity(0.6)))
+                                .overlay(RoundedRectangle(cornerRadius: 5)
+                                    .stroke(.white.opacity(0.55)))
+                                .opacity(infoToastVisible
+                                         && !infoToastShrinking ? 0 : 1)
+                                .scaleEffect(infoToastVisible && !infoToastShrinking ? 0.92 : 1)
+                                .allowsHitTesting(false)
+                                .onGeometryChange(for: CGRect.self) {
+                                    $0.frame(in: .global)
+                                } action: { infoBadgeFrame = $0 }
+                                .accessibilityLabel("分辨率 \(infoToastLabel)")
                         }
                         Spacer()
-                        if playerShowRotate {
-                        Button { rotate() } label: {
-                            Image(systemName: "arrow.triangle.2.circlepath")
+                        if playerShowAspect {
+                        Button {
+                            tapHaptic()
+                            aspectMode = (aspectMode + 1) % 3
+                            announce("画面适配：\(aspectModeLabel)")
+                        } label: {
+                            // dd-style circled double-arrow,
+                            // direction follows the mode.
+                            Image(systemName: aspectMode == 1
+                                  ? "arrow.up.left.and.arrow.down.right.circle"
+                                  : aspectMode == 2
+                                  ? "arrow.left.and.right.circle"
+                                  : "arrow.down.right.and.arrow.up.left.circle")
+                                .font(.title2.weight(.semibold))
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("横竖屏切换")
+                        .accessibilityLabel("画面适配")
+                        .accessibilityValue(aspectModeLabel)
                         }
                         if PiPManager.shared.isSupported && videoPiPEnabled {
                             // VLC mode: the AVPlayerLayer is not on
@@ -5882,6 +5992,7 @@ struct LivePlayerView: View {
                                 else { PiPManager.shared.toggle() }
                             } label: {
                                 Image(systemName: "pip.enter")
+                                    .font(.title2.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
                                            height: PlayerChrome.minTouchTarget)
                                     .contentShape(Rectangle())
@@ -5895,17 +6006,17 @@ struct LivePlayerView: View {
                                 .accessibilityLabel("隔空播放")
                         }
                         if playerShowMore {
-                        Button { showMoreMenu = true } label: {
-                            Image(systemName: "ellipsis").font(.title3)
+                        Button { tapHaptic(); withAnimation(chromeAnimation) { showMoreMenu.toggle() } } label: {
+                            Image(systemName: "ellipsis").font(.title2.weight(.semibold))
                                 .frame(width: PlayerChrome.minTouchTarget,
                                        height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("更多选项")
+                        .accessibilityLabel("更多选单")
                         }
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 12)
                     .padding(.top, topInset + PlayerChrome.topPadding)
                     // Extra bottom padding is scrim fade room only;
                     // the bar itself stays at the top.
@@ -5914,42 +6025,30 @@ struct LivePlayerView: View {
                                                startPoint: .top, endPoint: .bottom))
                     Spacer()
                     // Bottom: time / progress / controls
-                    VStack(spacing: 6) {
+                    VStack(spacing: 8) {
                         HStack {
-                            Text(fmt(current)).font(.footnote.monospacedDigit())
+                            Text(fmt(current)).font(.subheadline.monospacedDigit())
                             Spacer()
-                            Text("-" + fmt(max(duration - current, 0))).font(.footnote.monospacedDigit())
+                            Text("-" + fmt(max(duration - current, 0))).font(.subheadline.monospacedDigit())
                         }
-                        Slider(value: Binding(
-                                   get: { scrubbing ? scrubValue : current },
-                                   set: { scrubValue = $0; previewSeek(to: $0) }),
-                               in: 0...max(duration, 1)) { editing in
-                            if editing { beginScrub() } else { endScrub() }
-                        }.tint(.white)
-                        .accessibilityLabel("播放进度")
-                        .accessibilityValue("\(fmt(scrubbing ? scrubValue : current))，共 \(fmt(duration))")
-                        HStack(spacing: 6) {
-                            if playerShowPrevious {
-                                Button { tapHaptic(); step(-1) } label: {
-                                    Image(systemName: "backward.end.fill").font(.title3)
-                                        .frame(width: PlayerChrome.minTouchTarget,
-                                               height: PlayerChrome.minTouchTarget)
-                                        .contentShape(Rectangle())
-                                }.disabled(index <= 0).opacity(index <= 0 ? 0.35 : 1)
-                                .accessibilityLabel("上一集")
-                            }
+                        .foregroundColor(.white.opacity(0.85))
+                        scrubBar
+                        // dd bottom row: big play + next only
+                        // (no 上一集 button, Scott 2026-12-24;
+                        // episode switching stays in 选集).
+                        HStack(spacing: 14) {
                             Button { tapHaptic(); togglePlay() } label: {
-                                Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title2)
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
-                                           height: PlayerChrome.minTouchTarget)
+                                           height: 52)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel(isPlaying ? "暂停" : "播放")
                             if playerShowNext {
                             Button { tapHaptic(); step(1) } label: {
-                                Image(systemName: "forward.end.fill").font(.title3)
+                                Image(systemName: "forward.end.fill").font(.title2.weight(.semibold))
                                     .frame(width: PlayerChrome.minTouchTarget,
-                                           height: PlayerChrome.minTouchTarget)
+                                           height: 52)
                                     .contentShape(Rectangle())
                             }.disabled(index >= items.count - 1).opacity(index >= items.count - 1 ? 0.35 : 1)
                             .accessibilityLabel("下一集")
@@ -5957,9 +6056,13 @@ struct LivePlayerView: View {
                             Spacer()
                             if playerShowSubtitleButton {
                             Button { tapHaptic(); showSubtitleMenu = true } label: {
-                                Text("字幕").foregroundColor(.white)
+                                // dd layout: pure text, no
+                                // glass circle (Scott screenshot).
+                                Text("字幕")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(subtitlesOnUI ? .white : .white.opacity(0.75))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: PlayerChrome.minTouchTarget)
+                                           minHeight: 52)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("AI字幕")
@@ -5968,8 +6071,9 @@ struct LivePlayerView: View {
                             if playerShowEpisodes {
                             Button { tapHaptic(); showEpisodes = true } label: {
                                 Text("选集")
+                                    .font(.body.weight(.semibold))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: PlayerChrome.minTouchTarget)
+                                           minHeight: 52)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("选集")
@@ -5981,8 +6085,9 @@ struct LivePlayerView: View {
                                 }
                             } label: {
                                 Text(String(format: "%g×", speed))
+                                    .font(.body.weight(.semibold).monospacedDigit())
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
-                                           minHeight: PlayerChrome.minTouchTarget)
+                                           minHeight: 52)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("播放速度")
@@ -5992,14 +6097,18 @@ struct LivePlayerView: View {
                         .foregroundColor(.white).font(.body)
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 20)
                     .padding(.bottom, bottomInset + PlayerChrome.controlsBottomPadding)
                     // Extra top padding is scrim fade room only;
                     // controls stay anchored to the bottom.
-                    .padding(.top, 24)
+                    .padding(.top, 28)
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
                 }
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
+            }
+            if showMoreMenu {
+                moreMenuOverlay(topInset: topInset)
+                    .transition(.opacity)
             }
         }
         }
@@ -6169,68 +6278,16 @@ struct LivePlayerView: View {
             clearDisplayQueue()
             controller.clearSubtitles(); lastSent = ""
         }
-        .sheet(isPresented: $showMoreMenu) {
-            NavigationStack {
-                List {
-                    Section("评分") {
-                        HStack(spacing: 18) {
-                            ForEach(1...5, id: \.self) { star in
-                                Button {
-                                    tapHaptic()
-                                    // Same toggle rule as setRating,
-                                    // read before it mutates rating.
-                                    let newValue = (rating == star) ? 0 : star
-                                    setRating(star)
-                                    announce(newValue == 0
-                                             ? "已清除评分"
-                                             : "已评\(newValue)星")
-                                } label: {
-                                    Image(systemName: star <= rating ? "star.fill" : "star")
-                                        .font(.title2)
-                                        .foregroundColor(star <= rating ? .orange : .secondary)
-                                        .frame(width: PlayerChrome.minTouchTarget,
-                                               height: PlayerChrome.minTouchTarget)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(star) 星")
-                                .accessibilityAddTraits(rating == star ? .isSelected : [])
-                            }
-                        }
-                    }
-                    Section {
-                        if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
-                            || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
-                            Button("删除本视频字幕", role: .destructive) {
-                                showDeleteSubtitleConfirm = true
-                            }
-                        }
-                        Button("报告问题") {
-                            showMoreMenu = false
-                            showReport = true
-                        }
-                    }
-                }
-                .navigationTitle("更多选项")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showMoreMenu = false }
-                    }
-                }
-                .bottomConfirmationDialog("删除本视频的全部本机字幕？",
-                                    isPresented: $showDeleteSubtitleConfirm,
-                                    titleVisibility: .visible) {
-                    Button("删除本视频字幕", role: .destructive) {
-                        showMoreMenu = false
-                        deletePregenTrack()
-                    }
-                    Button("取消", role: .cancel) {}
-                } message: {
-                    Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
-                }
+        .bottomConfirmationDialog("删除本视频的全部本机字幕？",
+                            isPresented: $showDeleteSubtitleConfirm,
+                            titleVisibility: .visible) {
+            Button("删除本视频字幕", role: .destructive) {
+                showMoreMenu = false
+                deletePregenTrack()
             }
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
         }
         .sheet(isPresented: $showSubtitleMenu) {
             subtitleMenu
@@ -6853,7 +6910,8 @@ struct LivePlayerView: View {
                                 .foregroundColor(.primary)
                         }
                         Spacer()
-                        Image(systemName: showTargetOptions ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
+                            .rotationEffect(.degrees(showTargetOptions ? 90 : 0))
                             .font(.footnote.weight(.semibold)).foregroundColor(.secondary)
                     }
                     .padding(.horizontal, 20).padding(.vertical, 16)
@@ -7709,6 +7767,201 @@ struct LivePlayerView: View {
     }
 
     // MARK: Scrubbing (throttled preview seeks, no slider fighting)
+
+    /// dd 更多选单 panel (Scott 2026-12-24 screenshot):
+    /// floating frosted-glass rounded panel on the right,
+    /// centred header entry, divider, then icon+name rows
+    /// with grey status subtitles and chevrons for rows
+    /// that open something. Only existing 源库 items:
+    /// 评分 (header + stars), 删除本视频字幕, 报告问题 --
+    /// no 音轨/画质增强/播放顺序/定时关闭/片头片尾/收藏/
+    /// 影片笔记 (源库 has none of those). Rows always
+    /// show (Scott 2026-12-24: 设置里的「更多选单」开关
+    /// 只控制右上角 … 按钮本身显隐，不控制面板内容). Tapping
+    /// outside closes; row actions are the original logic.
+    @ViewBuilder
+    private func moreMenuOverlay(topInset: CGFloat) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topTrailing) {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(chromeAnimation) {
+                            showMoreMenu = false
+                        }
+                    }
+                    .accessibilityLabel("关闭更多选单")
+                    .accessibilityAddTraits(.isButton)
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(spacing: 6) {
+                        Image(systemName: rating > 0 ? "star.fill" : "star")
+                            .font(.title3.weight(.semibold))
+                            .foregroundColor(.primary)
+                        Text("评分").font(.subheadline.weight(.semibold))
+                        Text(rating > 0 ? "\(rating) 星" : "未评分")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 18).padding(.bottom, 12)
+                    HStack(spacing: 6) {
+                        ForEach(1...5, id: \.self) { star in
+                            Button {
+                                tapHaptic()
+                                let newValue = (rating == star) ? 0 : star
+                                setRating(star)
+                                announce(newValue == 0
+                                         ? "已清除评分"
+                                         : "已评\(newValue)星")
+                            } label: {
+                                Image(systemName: star <= rating ? "star.fill" : "star")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundColor(star <= rating ? .primary : .secondary)
+                                    .frame(width: PlayerChrome.minTouchTarget,
+                                           height: PlayerChrome.minTouchTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(star) 星")
+                            .accessibilityAddTraits(rating == star ? .isSelected : [])
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 8)
+                    Divider().padding(.horizontal, 20)
+                    if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
+                        || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
+                        Button {
+                            tapHaptic()
+                            showDeleteSubtitleConfirm = true
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "trash")
+                                    .font(.body.weight(.semibold)).frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("删除本视频字幕").font(.body)
+                                    Text("本机预生成字幕").font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .foregroundColor(.red)
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 56)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        tapHaptic()
+                        withAnimation(chromeAnimation) {
+                            showMoreMenu = false
+                        }
+                        showReport = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "exclamationmark.bubble")
+                                .font(.body.weight(.semibold)).frame(width: 24)
+                            Text("报告问题").font(.body)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.bottom, 10)
+                .frame(width: min(340, geo.size.width * 0.62))
+                .background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: 28))
+                .overlay(RoundedRectangle(cornerRadius: 28)
+                    .stroke(.white.opacity(0.18)))
+                .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+                .padding(.trailing, 12)
+                .padding(.top, topInset + 64)
+            }
+        }
+    }
+    /// Build 56: official-style seek symbol. SF Symbols has
+    /// gobackward/goforward with baked-in numbers for
+    /// 5/10/15/30/45/60; other steps (3/20) use the plain
+    /// arrow with the number centred inside it, like
+    /// AVPlayer. Direction differs left vs right, and the
+    /// rotate button no longer shares the circular-arrow
+    /// look (Scott: 按钮功能重复/分不清).
+    @ViewBuilder
+    private func seekSymbol(backward: Bool) -> some View {
+        let base = backward ? "gobackward" : "goforward"
+        let seconds = backward ? seekBackwardSeconds
+            : seekForwardSeconds
+        if [5, 10, 15, 30, 45, 60].contains(seconds) {
+            Image(systemName: "\(base).\(seconds)")
+                .font(.title2.weight(.semibold))
+                .foregroundColor(.white)
+        } else {
+            ZStack {
+                Image(systemName: base).font(.title2.weight(.semibold))
+                Text("\(seconds)")
+                    .font(.system(size: 9, weight: .bold)
+                        .monospacedDigit())
+                    .offset(y: 1)
+            }
+            .foregroundColor(.white)
+        }
+    }
+    /// Build 56: custom scrub bar. The system Slider thumb
+    /// rendered as a huge white capsule on iOS 27 (Scott
+    /// screenshot); this is a 4pt track + 14pt knob with a
+    /// 44pt touch area. Scrub semantics are unchanged:
+    /// beginScrub on first touch, previewSeek while
+    /// dragging, endScrub on release.
+    private var scrubBar: some View {
+        GeometryReader { geo in
+            let total = max(duration, 1)
+            let value = min(max(scrubbing ? scrubValue : current, 0), total)
+            let fraction = CGFloat(value / total)
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.3))
+                    .frame(height: 4)
+                Capsule().fill(.white)
+                    .frame(width: max(4, geo.size.width * fraction),
+                           height: 4)
+                Circle().fill(.white)
+                    .frame(width: 14, height: 14)
+                    .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+                    .offset(x: min(max(geo.size.width * fraction - 7, 0),
+                                   max(geo.size.width - 14, 0)))
+            }
+            .frame(height: PlayerChrome.minTouchTarget)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { drag in
+                    if !scrubbing { beginScrub() }
+                    let f = min(max(drag.location.x / max(geo.size.width, 1), 0), 1)
+                    scrubValue = Double(f) * total
+                    previewSeek(to: scrubValue)
+                }
+                .onEnded { _ in
+                    if scrubbing { endScrub() }
+                })
+        }
+        .frame(height: PlayerChrome.minTouchTarget)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(fmt(scrubbing ? scrubValue : current))，共 \(fmt(duration))")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: jump(by: Double(seekForwardSeconds))
+            case .decrement: jump(by: -Double(seekBackwardSeconds))
+            @unknown default: break
+            }
+        }
+    }
     private func beginScrub() {
         // Build 50: rapid begin/end toggling at the same
         // target (log 2026-12-24) must not stop the
@@ -7943,8 +8196,8 @@ struct LivePlayerView: View {
         let seq = seekFeedbackSeq
         withAnimation(chromeAnimation) {
             seekFeedback = delta < 0
-                ? "快退 \(seekStepSeconds) 秒"
-                : "快进 \(seekStepSeconds) 秒"
+                ? "快退 \(Int(-delta)) 秒"
+                : "快进 \(Int(delta)) 秒"
         }
         announce(seekFeedback)
         Task {
@@ -8021,15 +8274,6 @@ struct LivePlayerView: View {
         }
     }
     private func close() { OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
-    /// Build 54: toggles the playback screen between portrait
-    /// and landscape only; exit restores the settings
-    /// orientation (portrait by default).
-    private func rotate() {
-        guard let scene = UIApplication.shared.connectedScenes
-            .first(where: { $0 is UIWindowScene }) as? UIWindowScene else { return }
-        OrientationManager.setPlayerOverride(
-            scene.interfaceOrientation.isPortrait ? .landscapeRight : .portrait)
-    }
     private func loadResolution(_ u: URL) {
         // In VLC mode the AVPlayerItem is an empty placeholder
         // and SMB items carry a yuanku-smb:// URL: AVAsset can
@@ -8133,37 +8377,38 @@ struct LivePlayerView: View {
                               UInt8((fourCC >> 8) & 0xff),
                               UInt8(fourCC & 0xff)]
         let decoded = String(bytes: bytes, encoding: .ascii) ?? ""
-        // CoreMedia FourCharCodes are big-endian ('avc1');
-        // libvlc fourccs are little-endian, so the same
-        // codec arrives byte-reversed from VLC tracks.
+        // CoreMedia FourCharCodes are big-endian ('avc1',
+        // 'aac '); libvlc fourccs are little-endian, so the
+        // same codec arrives byte-reversed from VLC tracks.
+        // Build 56: try BOTH orders against the map. The old
+        // known-set missed 'aac ', so AVAsset's AAC was
+        // reversed and displayed as "CAA" (Scott screenshot).
+        let labels: [String: String] = [
+            "avc1": "H.264", "avc3": "H.264", "h264": "H.264",
+            "x264": "H.264",
+            "hev1": "H.265", "hvc1": "H.265", "hevc": "H.265",
+            "h265": "H.265", "x265": "H.265",
+            "dvh1": "Dolby Vision", "dvhe": "Dolby Vision",
+            "vp09": "VP9", "vp9 ": "VP9", "vp08": "VP8",
+            "av01": "AV1", "mp4v": "MPEG-4",
+            "mp4a": "AAC", "aac ": "AAC", "mp4s": "AAC",
+            "ac-3": "AC-3", "ac3 ": "AC-3",
+            "ec-3": "E-AC-3", "eac3": "E-AC-3",
+            "dts ": "DTS", "dtsc": "DTS", "dtsh": "DTS",
+            "dtsl": "DTS", "dtse": "DTS",
+            "mp3 ": "MP3", ".mp3": "MP3",
+            "opus": "Opus", "flac": "FLAC", "alac": "ALAC",
+            "samr": "AMR",
+        ]
+        if let hit = labels[decoded.lowercased()] { return hit }
         let reversed = String(decoded.reversed())
-        let known: Set<String> = ["avc1","avc3","h264","x264","hev1","hvc1",
-            "hevc","h265","x265","dvh1","dvhe","vp09","vp08","av01","mp4v",
-            "mp4a","ac-3","ec-3","eac3","dtsc","dtsh","dtsl","dtse",
-            "opus","flac","alac","samr"]
-        let raw = known.contains(decoded.lowercased()) ? decoded : reversed
-        switch raw.lowercased() {
-        case "avc1", "avc3", "h264", "x264": return "H.264"
-        case "hev1", "hvc1", "hevc", "h265", "x265": return "H.265"
-        case "dvh1", "dvhe": return "Dolby Vision"
-        case "vp09", "vp9 ": return "VP9"
-        case "vp08": return "VP8"
-        case "av01": return "AV1"
-        case "mp4v": return "MPEG-4"
-        case "mp4a", "aac ", "mp4s": return "AAC"
-        case "ac-3", "ac3 ": return "AC-3"
-        case "ec-3", "eac3": return "E-AC-3"
-        case "dts ", "dtsc", "dtsh", "dtsl", "dtse": return "DTS"
-        case "mp3 ", ".mp3": return "MP3"
-        case "opus": return "Opus"
-        case "flac": return "FLAC"
-        case "alac": return "ALAC"
-        case "samr": return "AMR"
-        default:
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            return trimmed.allSatisfy { $0.isASCII && !$0.isWhitespace }
-                && !trimmed.isEmpty ? trimmed.uppercased() : ""
-        }
+        if let hit = labels[reversed.lowercased()] { return hit }
+        // Unknown: show the big-endian reading as-is (never a
+        // reversed string); hide non-printable fourccs.
+        let trimmed = decoded.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty
+            && trimmed.allSatisfy { $0.isASCII && !$0.isWhitespace }
+            ? trimmed.uppercased() : ""
     }
     /// VLC track info covers SMB / VLC-only formats where
     /// AVAsset cannot read tracks. libvlc track bitrate is
@@ -8208,6 +8453,7 @@ struct LivePlayerView: View {
         infoToastAudioCodec = ""
         infoToastAudioChannels = 0
         infoToastHighSubtitle = false
+        infoToastShrinking = false
         infoToastSeq += 1
     }
     private func showInfoToast(pixelSize size: CGSize) {
@@ -8224,13 +8470,25 @@ struct LivePlayerView: View {
         if resolution.isEmpty { resolution = "\(min(w, h))P" }
         infoToastSeq += 1
         let seq = infoToastSeq
+        infoToastShrinking = false
         withAnimation(chromeAnimation) { infoToastVisible = true }
         AppLog.write("player", "info toast \(infoToastLabel) \(infoToastDynamicRange) \(infoToastVideoDetail) audio=\(infoToastAudioCodec) \(infoToastChannelLabel) highSubtitle=\(infoToastHighSubtitle) name=\(item.title)")
         Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             await MainActor.run {
                 guard infoToastSeq == seq else { return }
-                withAnimation(chromeAnimation) { infoToastVisible = false }
+                // Shrink into the title badge instead of
+                // fading in place; the badge fades in over
+                // the same 0.45s and stays (display-only).
+                withAnimation(infoToastShrinkAnimation) {
+                    infoToastShrinking = true
+                    infoToastVisible = false
+                }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await MainActor.run {
+                guard infoToastSeq == seq else { return }
+                infoToastShrinking = false
             }
         }
     }

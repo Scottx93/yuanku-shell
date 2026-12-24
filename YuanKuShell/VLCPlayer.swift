@@ -187,6 +187,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     // VPN-to-NAS opening froze 24.7s, nudges forever,
     // FFmpeg fed the recognizer against a dead clock).
     private var stallNudgeCount = 0
+    /// Build 56: log the ended-skip once per video so a
+    /// finished clip sitting at its last frame does not
+    /// spam the log every watchdog tick.
+    private var stallEndedSkipLogged = false
     private var ffmpegGateGeneration = 0
     private var pendingTime: Double = 0
     private var pendingPlaying = false
@@ -463,6 +467,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             retries = 0
             failedNotified = false
             stallNudgeCount = 0
+            stallEndedSkipLogged = false
             ffmpegGateGeneration += 1
             // New video: drop any PCM from the previous one,
             // re-anchor PCM pacing at the start position and
@@ -828,6 +833,21 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // and, past 25s frozen in opening, reports
                 // failure once (explicit UI) instead of
                 // nudging forever against a dead clock.
+                // Build 56: a finished video (clock at the
+                // end, VLC stopped) is not a stall. The
+                // watchdog used to nudge play 5s after the
+                // end, reopening the clip stuck at its last
+                // frame until the user exited (log
+                // 2026-12-24, IMG_0823.MP4). Skip the nudge
+                // entirely; genuine mid-playback freezes
+                // (not at the end) keep the ladder below.
+                if vlcDuration > 0, vlcNow >= vlcDuration - 0.5 {
+                    lastStallNudgeAt = now
+                    if !stallEndedSkipLogged {
+                        stallEndedSkipLogged = true
+                        AppLog.write("player", "vlc stall nudge skipped reason=ended vlc=\(String(format: "%.1f", vlcNow)) length=\(String(format: "%.1f", vlcDuration)) state=\(Self.stateName(player.state))")
+                    }
+                } else {
                 lastStallNudgeAt = now
                 stallNudgeCount += 1
                 let frozen = now.timeIntervalSince(lastClockAdvanceAt)
@@ -842,6 +862,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 } else if stallNudgeCount <= 4 {
                     if !player.isPlaying { player.play() }
                     AppLog.write("player", "vlc stall nudge play vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) frozenSec=\(String(format: "%.1f", frozen)) nudge=\(stallNudgeCount)/4")
+                }
                 }
             }
         }

@@ -354,18 +354,38 @@ struct LocalFilesView: View {
             status = "正在导入 \(items.count) 个相册视频…"
             AppLog.write("local", "photos import start count=\(items.count)")
             Task {
+                // Build 56: import up to 3 concurrently with
+                // progress (was strictly serial: each 4K clip
+                // fully exported+copied before the next, no
+                // feedback -- Scott: 添加视频慢).
+                let t0 = Date()
                 var imported: [URL] = []
-                for item in items {
-                    if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
-                        imported.append(movie.url)
+                await withTaskGroup(of: URL?.self) { group in
+                    var iterator = items.makeIterator()
+                    func enqueueNext() {
+                        guard let item = iterator.next() else { return }
+                        group.addTask {
+                            (try? await item.loadTransferable(
+                                type: ImportedMovie.self))?.url
+                        }
+                    }
+                    for _ in 0..<min(3, items.count) { enqueueNext() }
+                    for await url in group {
+                        if let url { imported.append(url) }
+                        let done = imported.count
+                        await MainActor.run {
+                            status = "正在导入 \(done)/\(items.count) 个相册视频…"
+                        }
+                        enqueueNext()
                     }
                 }
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
                 await MainActor.run {
                     importingPhotos = false
                     photoItems = []
                     docs = Self.listDocs()
                     status = imported.isEmpty ? "相册导入失败" : "已从相册导入 \(imported.count) 个视频"
-                    AppLog.write("local", "photos import done count=\(imported.count)")
+                    AppLog.write("local", "photos import done count=\(imported.count) ms=\(ms)")
                     if let first = imported.first { play(first) }
                 }
             }
@@ -503,13 +523,34 @@ struct ImportedMovie: Transferable {
         } importing: { received in
             let dir = LocalFilesView.docsDir()
             var dest = dir.appendingPathComponent(received.file.lastPathComponent)
-            if FileManager.default.fileExists(atPath: dest.path) {
+            let fm = FileManager.default
+            func size(_ u: URL) -> Int64 {
+                (try? u.resourceValues(forKeys: [.fileSizeKey])
+                    .fileSize).map(Int64.init) ?? -1
+            }
+            // Build 56: re-adding the same clip used to copy
+            // the whole file again under a timestamped name.
+            // Same name + same size = already imported, reuse.
+            if fm.fileExists(atPath: dest.path),
+               size(dest) == size(received.file), size(dest) > 0 {
+                LocalFilesView.unhideDoc(dest)
+                AppLog.write("local", "photos import reuse name=\(dest.lastPathComponent)")
+                return ImportedMovie(url: dest)
+            }
+            if fm.fileExists(atPath: dest.path) {
                 let stamp = Int(Date().timeIntervalSince1970)
                 dest = dir.appendingPathComponent(
                     "\(dest.deletingPathExtension().lastPathComponent)-\(stamp).\(dest.pathExtension)")
             }
             LocalFilesView.unhideDoc(dest)
-            try FileManager.default.copyItem(at: received.file, to: dest)
+            // Move the exported temp file instead of copying
+            // it a second time (4K clips are hundreds of MB);
+            // fall back to copy if the move is refused.
+            do {
+                try fm.moveItem(at: received.file, to: dest)
+            } catch {
+                try fm.copyItem(at: received.file, to: dest)
+            }
             AppLog.write("local", "photos imported name=\(dest.lastPathComponent)")
             return ImportedMovie(url: dest)
         }
