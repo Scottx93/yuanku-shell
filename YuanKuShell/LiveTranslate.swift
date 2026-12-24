@@ -10176,7 +10176,7 @@ struct LivePlayerView: View {
                         showDeleteSubtitleConfirm = true
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "trash").frame(width: 24)
+                            Image(systemName: "trash").foregroundStyle(.red).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("删除字幕")
                                 Text("删除本机预生成字幕")

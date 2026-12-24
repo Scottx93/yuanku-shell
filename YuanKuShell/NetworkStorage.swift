@@ -1,5 +1,7 @@
 import SwiftUI
+import UIKit
 import PhotosUI
+import Photos
 import Network
 import UniformTypeIdentifiers
 
@@ -196,7 +198,10 @@ struct LocalFilesView: View {
     @ObservedObject private var folderStore = LocalFolderStore.shared
     var body: some View {
         List {
-            Button { pickingPhotos = true } label: {
+            Button {
+                AppLog.write("local", "photos picker presented")
+                pickingPhotos = true
+            } label: {
                 if importingPhotos {
                     HStack(spacing: 10) {
                         ProgressView().accessibilityHidden(true)
@@ -229,6 +234,17 @@ struct LocalFilesView: View {
                 }
             }
             .frame(minHeight: 44)
+            if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("相册为受限访问：单独导入走系统导出，较慢。授予完全访问后可直拷原文件，速度快很多。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("去设置授予完全访问") {
+                        if let u = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(u)
+                        }
+                    }.font(.footnote)
+                }
+            }
             if !status.isEmpty {
                 Text(status).font(.footnote).foregroundStyle(.secondary)
                     .accessibilityLabel(status)
@@ -250,7 +266,7 @@ struct LocalFilesView: View {
                             Label(folder.name, systemImage: "folder.fill").lineLimit(1)
                             Spacer()
                             Button(role: .destructive) { pendingFolderRemove = folder } label: {
-                                Image(systemName: "trash")
+                                Image(systemName: "trash").foregroundStyle(.red)
                                     .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
@@ -288,7 +304,7 @@ struct LocalFilesView: View {
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) { pendingAction = .deleteFile(u) } label: {
-                                Label("删除文件", systemImage: "trash")
+                                Label("删除文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                         .contextMenu {
@@ -296,7 +312,7 @@ struct LocalFilesView: View {
                                 Label("删除记录", systemImage: "minus.circle")
                             }
                             Button(role: .destructive) { pendingAction = .deleteFile(u) } label: {
-                                Label("删除文件", systemImage: "trash")
+                                Label("删除文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                     }
@@ -334,8 +350,23 @@ struct LocalFilesView: View {
                     func enqueueNext() {
                         guard let item = iterator.next() else { return }
                         group.addTask {
-                            (try? await item.loadTransferable(
-                                type: ImportedMovie.self))?.url
+                            do {
+                                // Build 65 (Scott: 单独导入慢):
+                                // PhotosPicker loadTransferable
+                                // exports/transcodes via system,
+                                // slow for single 4K clip. Fast
+                                // path streams original resource
+                                // bytes directly, no transcode.
+                                if let url = try await Self.importOriginal(item) {
+                                    return url
+                                }
+                                return try await item.loadTransferable(
+                                    type: ImportedMovie.self)?.url
+                            } catch {
+                                AppLog.write("local",
+                                    "photos import item failed error=\(error.localizedDescription)")
+                                return nil
+                            }
                         }
                     }
                     for _ in 0..<min(3, items.count) { enqueueNext() }
@@ -353,7 +384,9 @@ struct LocalFilesView: View {
                     importingPhotos = false
                     photoItems = []
                     docs = Self.listDocs()
-                    status = imported.isEmpty ? "相册导入失败" : "已从相册导入 \(imported.count) 个视频"
+                    status = imported.isEmpty
+                        ? "相册导入失败（详见日志）"
+                        : "已从相册导入 \(imported.count) 个视频"
                     AppLog.write("local", "photos import done count=\(imported.count) ms=\(ms)")
                     if let first = imported.first { play(first) }
                 }
@@ -465,6 +498,75 @@ struct LocalFilesView: View {
     static func docsDir() -> URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return d
+    }
+
+    /// Fast single import: PHAssetResource original bytes
+    /// streamed to Documents (no system export/transcode).
+    /// Returns nil when no identifier/asset (limited access)
+    /// so caller falls back to loadTransferable.
+    static func importOriginal(_ item: PhotosPickerItem) async throws -> URL? {
+        guard let id = item.itemIdentifier else {
+            AppLog.write("local", "photos import no identifier (limited access?) fallback export")
+            return nil
+        }
+        let fetched = PHAsset.fetchAssets(
+            withLocalIdentifiers: [id], options: nil)
+        guard let asset = fetched.firstObject else {
+            AppLog.write("local", "photos import asset not fetchable (limited access) fallback export")
+            return nil
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first(where: {
+            $0.type == .fullSizeVideo || $0.type == .video
+        }) else { return nil }
+        let dir = docsDir()
+        var dest = dir.appendingPathComponent(resource.originalFilename)
+        let fm = FileManager.default
+        let expected = (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? -1
+        func size(_ u: URL) -> Int64 {
+            (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                .map(Int64.init) ?? -1
+        }
+        if fm.fileExists(atPath: dest.path), expected > 0,
+           size(dest) == expected {
+            unhideDoc(dest)
+            AppLog.write("local", "photos import reuse name=\(dest.lastPathComponent)")
+            return dest
+        }
+        if fm.fileExists(atPath: dest.path) {
+            let stamp = Int(Date().timeIntervalSince1970)
+            dest = dir.appendingPathComponent(
+                "\(dest.deletingPathExtension().lastPathComponent)-\(stamp).\(dest.pathExtension)")
+        }
+        unhideDoc(dest)
+        fm.createFile(atPath: dest.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: dest)
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let t0 = Date()
+        do {
+            try await withCheckedThrowingContinuation {
+                (cont: CheckedContinuation<Void, Error>) in
+                PHAssetResourceManager.default().requestData(
+                    for: resource, options: options,
+                    dataReceivedHandler: { data in
+                        try? handle.write(contentsOf: data)
+                    },
+                    completionHandler: { error in
+                        if let error { cont.resume(throwing: error) }
+                        else { cont.resume() }
+                    })
+            }
+        } catch {
+            try? handle.close()
+            try? fm.removeItem(at: dest)
+            throw error
+        }
+        try? handle.close()
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        AppLog.write("local",
+            "photos imported original name=\(dest.lastPathComponent) bytes=\(size(dest)) ms=\(ms)")
+        return dest
     }
     static func listDocs() -> [URL] {
         let fm = FileManager.default
@@ -863,12 +965,12 @@ struct WiFiTransferView: View {
                         .accessibilityHint("播放这个视频")
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) { pendingDelete = u } label: {
-                                Label("删除文件", systemImage: "trash")
+                                Label("删除文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                         .contextMenu {
                             Button(role: .destructive) { pendingDelete = u } label: {
-                                Label("删除文件", systemImage: "trash")
+                                Label("删除文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                     }

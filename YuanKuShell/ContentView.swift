@@ -967,7 +967,7 @@ struct GenerationTasksView: View {
                             Button {
                                 confirmClearCompletedTasks = true
                             } label: {
-                                Image(systemName: "trash")
+                                Image(systemName: "trash").foregroundStyle(.red)
                                     .higIconTapTarget()
                             }
                             .accessibilityLabel("清除已完成任务记录")
@@ -2190,7 +2190,7 @@ HStack(spacing: 6) {
                                     Button(role: .destructive) {
                                         userToDelete = name; confirmDeleteUser = true
                                     } label: {
-                                        Image(systemName: "trash")
+                                        Image(systemName: "trash").foregroundStyle(.red)
                                             .higIconTapTarget()
                                     }
                                     .accessibilityLabel("删除用户，\(name)")
