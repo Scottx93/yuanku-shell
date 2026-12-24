@@ -839,6 +839,10 @@ struct WiFiTransferView: View {
     @StateObject private var server = WiFiServer()
     @State private var files: [URL] = []
     @State private var filesLoaded = false
+    // Build 57: uploaded files are app copies, so they get the
+    // same delete as 本机档案 (previously this page had no
+    // removal at all; the files were only deletable elsewhere).
+    @State private var pendingDelete: URL?
     var body: some View {
         List {
             Section {
@@ -888,6 +892,16 @@ struct WiFiTransferView: View {
                         .frame(minHeight: 44)
                         .accessibilityLabel("视频，\(u.lastPathComponent)")
                         .accessibilityHint("播放这个视频")
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) { pendingDelete = u } label: {
+                                Label("删除文件", systemImage: "trash")
+                            }
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) { pendingDelete = u } label: {
+                                Label("删除文件", systemImage: "trash")
+                            }
+                        }
                     }
                 }
             }
@@ -896,5 +910,28 @@ struct WiFiTransferView: View {
         .onAppear { server.start(); files = LocalFilesView.listDocs(); filesLoaded = true }
         .onDisappear { server.stop() }
         .onChange(of: server.received) { _ in files = LocalFilesView.listDocs() }
+        .bottomConfirmationDialog("删除文件？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible) {
+            Button("删除文件", role: .destructive) {
+                if let u = pendingDelete { deleteUploaded(u) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("删除 App 里保存的副本并移除记录，不影响相册、文件 App 或服务端里的原件。")
+        }
+    }
+    private func deleteUploaded(_ u: URL) {
+        if let record = DownloadManager.shared.record(forFile: u) {
+            DownloadManager.shared.remove(record, deleteFile: true)
+        } else {
+            try? FileManager.default.removeItem(at: u)
+            LocalFilesView.unhideDoc(u)
+        }
+        AppLog.write("local", "wifi doc deleted name=\(u.lastPathComponent)")
+        files = LocalFilesView.listDocs()
     }
 }
