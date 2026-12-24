@@ -943,8 +943,18 @@ struct SettingsTabView: View {
     // precache logic keeps running with its stored defaults;
     // it is simply no longer managed from Settings.
     @ObservedObject private var persistentImages = PersistentImageCache.shared
-    @State private var showSubtitleSettings = false
-    @State private var showPlaybackSettings = false
+    // Scott 2026-12-24 13:13 「该折叠的要折叠」: only the
+    // common groups (外观/界面方向 always visible, 字幕/播放)
+    // start expanded; every low-frequency group below
+    // (播放器按钮, 其他=缓存管理+App 日志, 媒体服务器/源库
+    // and its 媒体来源/数据备份/Muse subgroups) starts
+    // folded, tap title to expand (chevron + animation).
+    @State private var showSubtitleSettings = true
+    @State private var showPlaybackSettings = true
+    @State private var showOtherSettings = false
+    @State private var showMediaSources = false
+    @State private var showDataBackup = false
+    @State private var showMuseGuide = false
     // 播放组内「播放器按钮」11 个显隐开关的子折叠，默认收起。
     @State private var showPlayerButtonSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
@@ -1101,7 +1111,7 @@ struct SettingsTabView: View {
 
             Section {
                 collapsibleHeader(title: "字幕",
-                                  subtitle: "翻译、原文对照与模型",
+                                  subtitle: "",
                                   expanded: showSubtitleSettings,
                                   systemName: "captions.bubble.fill") {
                     withAnimation(reduceMotion ? nil : .default) {
@@ -1141,7 +1151,7 @@ struct SettingsTabView: View {
 
             Section {
                 collapsibleHeader(title: "播放",
-                                  subtitle: "小窗、快进快退与按钮显隐",
+                                  subtitle: "",
                                   expanded: showPlaybackSettings,
                                   systemName: "play.fill") {
                     withAnimation(reduceMotion ? nil : .default) {
@@ -1154,7 +1164,8 @@ struct SettingsTabView: View {
                     // switches first, then the 播放器按钮 fold
                     // (the name appears once -- no grey group
                     // title above it, no count label), then
-                    // 快退时长 above 快进时长, then 缓存管理.
+                    // 快退时长 above 快进时长. 缓存管理 moved
+                    // to the folded 其他 card below.
                     VStack(alignment: .leading, spacing: 3) {
                         // Scott 2026-12-24: this switch is
                         // ONLY 退后台自动启动. Off never
@@ -1175,7 +1186,7 @@ struct SettingsTabView: View {
                                 // is left alone.
                                 PiPManager.shared.refreshAutoStartSetting()
                             }
-                        Text("关闭后退到后台不会自动开小窗；播放页更多选单里仍可手动启动。")
+                        Text("关闭后不自动开小窗；更多选单仍可手动启动。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .settingsExpandedRow()
@@ -1187,7 +1198,7 @@ struct SettingsTabView: View {
                             .onChange(of: pregenPiPEnabled) { _, on in
                                 PregenManager.shared.autoPiPToggleChanged(enabled: on)
                             }
-                        Text("关闭任务小窗后，切后台无法保持生成和下载持续。")
+                        Text("关闭后切后台会中断生成与下载。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .settingsExpandedRow()
@@ -1249,10 +1260,23 @@ struct SettingsTabView: View {
                                     selection: seekForwardBinding)
                         .settingsExpandedRow()
                         .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
-                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，连续双击累加。")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .padding(.leading, 42)
-                        .padding(.vertical, 6)
+                }
+            }
+
+            // Low-frequency card, folded by default:
+            // 缓存管理 + App 日志 behind one 其他 title
+            // (subtitle names both so they stay findable).
+            Section {
+                collapsibleHeader(title: "其他",
+                                  subtitle: "缓存管理、App 日志",
+                                  expanded: showOtherSettings,
+                                  systemName: "ellipsis.circle.fill") {
+                    withAnimation(reduceMotion ? nil : .default) {
+                        showOtherSettings.toggle()
+                    }
+                }
+
+                if showOtherSettings {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("缓存管理")
                             .font(.footnote.weight(.semibold))
@@ -1284,21 +1308,16 @@ struct SettingsTabView: View {
                     .font(.body)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .settingsExpandedRow()
-                }
-            }
-
-            Section {
-                Button { showAppLog = true } label: {
-                    HStack(spacing: 12) {
-                        SettingsGlyph(systemName: "doc.text.magnifyingglass")
-                        Text("App 日志").font(.headline).foregroundColor(.primary)
-                        Spacer()
-                        SettingsChevron()
+                    Button { showAppLog = true } label: {
+                        HStack(spacing: 12) {
+                            Text("App 日志").font(.body).foregroundColor(.primary)
+                            Spacer()
+                            SettingsChevron()
+                        }
+                        .settingsExpandedRow()
                     }
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
 
             Section {
@@ -1319,8 +1338,6 @@ struct SettingsTabView: View {
                             .textContentType(.URL)
                             .accessibilityLabel("源库服务器地址")
                             .padding(12).frame(minHeight: 44).background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12))
-                        Text("保存后立即重新加载资源库。")
-                            .font(.footnote).foregroundColor(.secondary)
                         HStack {
                             Button("清除") { draft = "" }
                                 .higTextTapTarget()
@@ -1341,7 +1358,7 @@ struct SettingsTabView: View {
                         Toggle("服务端音频抽取", isOn: $serverAudioExtractEnabled)
                             .font(.body)
                             .sensoryFeedback(.selection, trigger: serverAudioExtractEnabled)
-                        Text("生成字幕时由服务端抽取音频流；关闭后在本机抽取。")
+                        Text("关闭后改在本机抽取。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.leading, 42)
@@ -1350,7 +1367,7 @@ struct SettingsTabView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
                         if meName.isEmpty {
-                            Text("电脑开机并在资源库登录后显示账号。").font(.footnote).foregroundColor(.secondary)
+                            Text("登录资源库后显示。").font(.footnote).foregroundColor(.secondary)
                         } else {
                             Text("当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
                                 .font(.footnote).foregroundColor(.secondary)
@@ -1365,12 +1382,19 @@ struct SettingsTabView: View {
 
                     // 服务端媒体来源 (user 2026-12-21 设置分大类):
                     // 来源文件夹与重新扫描在服务端。
+                    settingsSubFoldHeader(title: "媒体来源",
+                                          expanded: showMediaSources) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showMediaSources.toggle()
+                        }
+                    }
+                    .padding(.leading, 42)
+                    if showMediaSources {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("媒体来源").font(.body.weight(.semibold))
                         if meRole != "user" {
                         Text("来源文件夹").font(.subheadline.weight(.semibold))
                         if sources.isEmpty {
-                            Text("登录后自动同步。").font(.footnote).foregroundColor(.secondary)
+                            Text("暂无来源文件夹。").font(.footnote).foregroundColor(.secondary)
                         }
                         ForEach(sources, id: \.self) { src in
                             HStack {
@@ -1409,15 +1433,23 @@ struct SettingsTabView: View {
                         if !rescanMsg.isEmpty { Text(rescanMsg).font(.footnote).foregroundColor(.secondary) }
                         }
                         if meRole == "user" {
-                            Text("来源文件夹由管理员在服务端管理。").font(.footnote).foregroundColor(.secondary)
+                            Text("由管理员管理。").font(.footnote).foregroundColor(.secondary)
                         }
                     }
                     .padding(.leading, 42)
                     .padding(.vertical, 6)
+                    }
 
                     if meRole != "user" {
+                    settingsSubFoldHeader(title: "数据备份",
+                                          expanded: showDataBackup) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showDataBackup.toggle()
+                        }
+                    }
+                    .padding(.leading, 42)
+                    if showDataBackup {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("数据备份").font(.body.weight(.semibold))
                         if !backupInfo.isEmpty {
                             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
                         }
@@ -1443,16 +1475,24 @@ struct SettingsTabView: View {
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                         }
-                        Text("含图片、评价、标签和封面。")
+                        Text("含图片、评价、标签、封面。")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.leading, 42)
                     .padding(.vertical, 6)
                     }
+                    }
 
+                    settingsSubFoldHeader(title: "如何用 Muse 操作",
+                                          expanded: showMuseGuide) {
+                        withAnimation(reduceMotion ? nil : .default) {
+                            showMuseGuide.toggle()
+                        }
+                    }
+                    .padding(.leading, 42)
+                    if showMuseGuide {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("如何用 Muse 操作").font(.body.weight(.semibold))
-                        Text("复制给你的 Muse 即可；尖括号换成你自己的。")
+                        Text("尖括号换成你自己的。")
                             .font(.footnote).foregroundColor(.secondary)
                         Button(guideCopied ? "已复制" : "复制说明") {
                             UIPasteboard.general.string = museGuideText
@@ -1471,6 +1511,7 @@ struct SettingsTabView: View {
                     }
                     .padding(.leading, 42)
                     .padding(.vertical, 6)
+                    }
                 }
             } header: {
                 Text("媒体服务器")
@@ -1920,11 +1961,12 @@ struct SettingsTabView: View {
         }
     }
 
-    /// Build 43 folded group row （字幕 / 播放 / 源库）: plain
-    /// SF glyph + title + subtitle + chevron as one native
-    /// List row; tapping expands the group's rows below it in
-    /// the same section, tapping again collapses. Starts
-    /// collapsed; callers animate with reduceMotion respected.
+    /// Build 43 folded group row （字幕 / 播放 / 其他 / 源库）:
+    /// plain SF glyph + title + optional subtitle + chevron
+    /// as one native List row; tapping expands the group's
+    /// rows below it in the same section, tapping again
+    /// collapses. Callers animate with reduceMotion
+    /// respected; an empty subtitle shows no second line.
     private func collapsibleHeader(
         title: String, subtitle: String, expanded: Bool,
         systemName: String = "",
@@ -1940,13 +1982,40 @@ struct SettingsTabView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).foregroundColor(.primary)
-                    Text(subtitle)
-                        .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer()
                 SettingsChevron(expanded: expanded)
             }
             .frame(minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(expanded ? "已展开" : "已收起")
+        .accessibilityHint(expanded ? "点按收起" : "点按展开")
+    }
+
+    /// Build 57 sub-fold row inside an expanded group
+    /// （源库里的媒体来源 / 数据备份 / 如何用 Muse 操作）:
+    /// semibold title + rotating chevron, tap to expand or
+    /// collapse in place; callers animate.
+    private func settingsSubFoldHeader(
+        title: String, expanded: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Text(title)
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                SettingsChevron(expanded: expanded)
+            }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
