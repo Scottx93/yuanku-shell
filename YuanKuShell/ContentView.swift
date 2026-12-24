@@ -19,18 +19,19 @@ import UIKit
 /// change a colour here, never per page. The web page
 /// itself is untouched (its CSS already carries these).
 enum AppTheme {
-    /// 资源库黄 exact CSS values (build 62 Scott「和资源库
-    /// 一致 你是不是调太亮了」): library index.html
-    /// --accent #f5b301 (actor tags .tags .tag background)
-    /// both themes; --accent-text #f5b301 dark / #96690a
-    /// light. Text/tab tint follows --accent-text exactly,
-    /// not brightened (#FFC400 preview / #F5B503 were off).
+    /// Accent (build 68 Scott 2026-12-25 Apple Watch
+    /// screenshot「夜间按苹果这个黄色」): dark is Apple
+    /// system orange-yellow #FF9F0A (the 编辑 tint),
+    /// synced with library index.html dark --accent /
+    /// --accent-text. Light (Scott 2026-12-25「浅色用现在
+    /// 这版夜间的黄色」): #f5b301, the previous night yellow,
+    /// synced with library light --accent / --accent-text.
     static let accent = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(red: 245/255, green: 179/255,
+            ? UIColor(red: 255/255, green: 159/255,
+                      blue: 10/255, alpha: 1)  // #FF9F0A
+            : UIColor(red: 245/255, green: 179/255,
                       blue: 1/255, alpha: 1)   // #f5b301
-            : UIColor(red: 150/255, green: 105/255,
-                      blue: 10/255, alpha: 1)  // #96690a
     })
     static func pageBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
@@ -54,7 +55,7 @@ enum AppTheme {
     /// page #101014 / card #1d1d24 / card2 #23232c /
     /// line #2b2b35 / text #f5f5f7 / muted #9c9ca8 /
     /// faint #8e8e9a / selection #3a3a46 / accent
-    /// #f5b301. Light values are the existing library
+    /// #FF9F0A (build 68). Light values are the existing library
     /// light palette, unchanged.
     static func primaryText(_ scheme: ColorScheme) -> Color {
         scheme == .dark
@@ -90,6 +91,22 @@ enum AppTheme {
                     blue: 70/255)   // #3a3a46
             : Color(white: 0.30)
     }
+    /// Build 68 (Scott 2026-12-25 「这个按钮选中色是反了？」):
+    /// one selected style everywhere in Settings -- deep-grey
+    /// pill (selection above) with accent label/icon:
+    /// dark Apple #FF9F0A, light 资源库黄 #f5b301 (build 68
+    /// Scott「夜间按苹果这个黄色」, light unchanged).
+    /// Before, 外观 capsule selected was tertiarySystemFill
+    /// (grey on light) while 界面方向 segmented selected was
+    /// white on a grey track, so the two read inverted.
+    /// Light #f5b301 matches the light accent (build 68).
+    static let selectionForeground = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 255/255, green: 159/255,
+                      blue: 10/255, alpha: 1)  // #FF9F0A
+            : UIColor(red: 245/255, green: 179/255,
+                      blue: 1/255, alpha: 1)   // #f5b301
+    })
     static func uiPageBackground(_ scheme: ColorScheme) -> UIColor {
         scheme == .dark
             ? UIColor(red: 16/255, green: 16/255,
@@ -236,9 +253,11 @@ private struct SettingsChevron: View {
 /// Build 57 refined segmented control (外观 / 界面方向 / 角色):
 /// official proportions instead of the stock segmented
 /// picker's oversized label -- 3pt track inset, 10pt inner
-/// radius inside a 13pt track, subheadline labels, semibold
-/// selected on a lifted pill with a hairline shadow, medium
-/// secondary unselected. 44pt tall overall.
+/// radius inside a 13pt track, subheadline labels, medium
+/// secondary unselected. 44pt tall overall. Build 68:
+/// selected = deep-grey pill + 资源库黄 label, same as the
+/// 外观 capsule (was white pill on grey track, inverted
+/// against the capsule's grey selected fill).
 private struct SettingsSegmentedControl: View {
     var options: [(value: String, label: String)]
     @Binding var selection: String
@@ -257,18 +276,16 @@ private struct SettingsSegmentedControl: View {
                 } label: {
                     Text(option.label)
                         .font(.subheadline.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .primary : .secondary)
+                        .foregroundStyle(selected
+                                         ? AppTheme.selectionForeground
+                                         : .secondary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background {
                             if selected {
                                 RoundedRectangle(cornerRadius: 10,
                                                  style: .continuous)
-                                    .fill(colorScheme == .dark
-                                          ? Color.white.opacity(0.22)
-                                          : Color.white)
-                                    .shadow(color: .black.opacity(0.10),
-                                            radius: 3, y: 1)
+                                    .fill(AppTheme.selection(colorScheme))
                             }
                         }
                         .contentShape(Rectangle())
@@ -1180,6 +1197,7 @@ struct SettingsTabView: View {
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var confirmClearPersistentImages = false
     @State private var sourceToRemove: String = ""
     @State private var confirmRemoveSource = false
@@ -1499,12 +1517,14 @@ VStack(alignment: .leading, spacing: 12) {
                         .font(.subheadline.weight(selected ? .semibold : .medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(selected ? .primary : .secondary)
+                .foregroundStyle(selected
+                                 ? AppTheme.selectionForeground
+                                 : .secondary)
                 .frame(maxWidth: .infinity, minHeight: 52)
                 .background {
                     if selected {
                         Capsule(style: .continuous)
-                            .fill(Color(.tertiarySystemFill))
+                            .fill(AppTheme.selection(colorScheme))
                     }
                 }
                 .contentShape(Rectangle())
