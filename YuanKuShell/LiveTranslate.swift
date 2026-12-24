@@ -8395,7 +8395,7 @@ struct LivePlayerView: View {
                             .accessibilityAddTraits(rating == star ? .isSelected : [])
                         }
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.bottom, 8)
                     Divider().padding(.horizontal, 20)
                     Button {

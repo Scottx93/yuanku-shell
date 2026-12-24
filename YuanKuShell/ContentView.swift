@@ -1034,26 +1034,11 @@ struct SettingsTabView: View {
                             .font(.footnote).foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
-                    // Build 56: separate 快进/快退 steps
-                    // (double-tap right/left + side buttons).
-                    Picker("快进时长", selection: seekForwardBinding) {
-                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
-                            Text("\(sec) 秒").tag(sec)
-                        }
-                    }
-                    .font(.body).higTextTapTarget()
-                    .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
-                    Picker("快退时长", selection: seekBackwardBinding) {
-                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
-                            Text("\(sec) 秒").tag(sec)
-                        }
-                    }
-                    .font(.body).higTextTapTarget()
-                    .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
-                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，连续双击累加。")
+                    Text("播放器按钮")
                         .font(.footnote).foregroundColor(.secondary)
-                    // 9 个按钮显隐开关折叠进「播放器按钮」子组，
-                    // 默认收起；交互与字幕/播放折叠组一致。
+                        .padding(.top, 10)
+                    // 按钮显隐开关折叠进「播放器按钮」子组，
+                    // 默认收起，无数量标签。
                     Button {
                         withAnimation(reduceMotion ? nil : .default) {
                             showPlayerButtonSettings.toggle()
@@ -1106,6 +1091,27 @@ struct SettingsTabView: View {
                         .font(.body).higTextTapTarget()
                         .sensoryFeedback(.selection, trigger: playerShowMore)
                     }
+                    // dd settings layout (Scott 2026-12-24):
+                    // grey group title, then 播放器按钮 fold,
+                    // 快退时长 above 快进时长, menu pickers.
+                    Picker("快退时长", selection: seekBackwardBinding) {
+                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
+                            Text("\(sec) 秒").tag(sec)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .font(.body).higTextTapTarget()
+                    .sensoryFeedback(.selection, trigger: playerSeekBackwardSeconds)
+                    Picker("快进时长", selection: seekForwardBinding) {
+                        ForEach([3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { sec in
+                            Text("\(sec) 秒").tag(sec)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .font(.body).higTextTapTarget()
+                    .sensoryFeedback(.selection, trigger: playerSeekForwardSeconds)
+                    Text("播放器双击右半屏按快进时长、左半屏按快退时长跳转，连续双击累加。")
+                        .font(.footnote).foregroundColor(.secondary)
                     Text("缓存管理").font(.subheadline.weight(.semibold))
                         .frame(minHeight: 44)
                     HStack(spacing: 12) {
