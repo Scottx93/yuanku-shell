@@ -16,6 +16,15 @@ import UIKit
 // 浮动态再下拉关闭。内容滚到顶部时在内容上同样可下拉缩回/
 // 关闭，滚动中途不触发。内容少的面板（报告问题/模型选择，
 // 及倍速/适配/更多选单）保持浮动一档。
+//
+// 全局规则（Scott 2026-12-24 13:17「这类点击后有选项的
+// 都要这样 点击后选项就浮现在手指范围内 需要大面积显示的
+// 另外处理」）：点按出选项的面板一律缩窄、靠触发按钮浮现
+// （trailingAnchored + anchorFrame：右边缘靠屏边、面板底边
+// 在触发按钮上方 8pt、scale 锚点朝向手指）；原生 Menu/
+// contextMenu 本就锚定按钮，保持不动。需要大面积的
+// （影片详情/选集长列表）浮动大面板 + 两档滑动放大，
+// 放大时宽度/边距插值到全屏，不破坏两档。
 
 extension View {
     /// 字幕面板同款毛玻璃样式（单一来源，勿各处复制参数）。
@@ -39,8 +48,22 @@ struct FloatingPanel<Content: View>: View {
     var title: String
     var closeLabel: String = "关闭"
     var maxWidth: CGFloat = 420
+    /// 浮动态宽度占屏宽比例（横屏由 maxWidth 封顶，
+    /// 不成横 slab）。大面积面板默认 0.92，手指范围
+    /// 小面板传 ~0.6-0.78。
+    var widthFraction: CGFloat = 0.92
     var maxHeightFraction: CGFloat = 0.72
     var bottomPadding: CGFloat = 76
+    /// 靠右边缘浮现（手指范围小面板）；false = 居中
+    /// 大面积面板。放大到全屏时右边距插值到 0。
+    var trailingAnchored: Bool = false
+    var trailingPadding: CGFloat = 12
+    /// 触发按钮的全局 frame：非零时面板底边浮在按钮
+    /// 上方 8pt（选项就在手指上方），不用固定底距。
+    var anchorFrame: CGRect = .zero
+    /// 浮现 scale 锚点（朝向触发按钮，bottomTrailing
+    /// 附近）；仅 trailingAnchored 时用。
+    var transitionAnchor: UnitPoint = .bottomTrailing
     var expandable: Bool = false
     var contentAtTop: Bool = true
     var onClose: () -> Void
@@ -97,7 +120,17 @@ struct FloatingPanel<Content: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottom) {
+            // 锚定触发按钮时底距由按钮位置推导（按钮上方
+            // 8pt），否则用固定 bottomPadding；钳制避免
+            // frame 过期（旋转/控件隐藏）时面板飞出屏外。
+            let anchoredBottom = anchorFrame == .zero
+                ? bottomPadding
+                : min(max(geo.frame(in: .global).maxY
+                              - anchorFrame.minY + 8,
+                          bottomPadding),
+                      geo.size.height * 0.35)
+            ZStack(alignment: trailingAnchored
+                    ? .bottomTrailing : .bottom) {
                 Color.black.opacity(0.25).ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
@@ -147,19 +180,28 @@ struct FloatingPanel<Content: View>: View {
                             140,
                             min(geo.size.height
                                     * lerp(maxHeightFraction, 0.92),
-                                geo.size.height - keyboardHeight - 120)))
+                                geo.size.height - keyboardHeight - 120,
+                                geo.size.height
+                                    - lerp(anchoredBottom, 0) - 72)))
                 }
-                .frame(width: lerp(min(maxWidth, geo.size.width * 0.92),
+                .frame(width: lerp(min(maxWidth,
+                                       geo.size.width * widthFraction),
                                    geo.size.width))
                 .floatingPanelStyle()
+                .padding(.trailing, trailingAnchored
+                         ? lerp(trailingPadding, 0) : 0)
                 .padding(.bottom, keyboardHeight > 0
-                         ? max(lerp(bottomPadding, 0),
+                         ? max(lerp(anchoredBottom, 0),
                                keyboardHeight
                                    - geo.safeAreaInsets.bottom + 12)
-                         : lerp(bottomPadding, 0))
+                         : lerp(anchoredBottom, 0))
                 .offset(y: pullDownExcess)
-                .transition(.move(edge: .bottom)
-                    .combined(with: .opacity))
+                .transition(trailingAnchored
+                    ? AnyTransition.scale(scale: 0.85,
+                                          anchor: transitionAnchor)
+                        .combined(with: .opacity)
+                    : AnyTransition.move(edge: .bottom)
+                        .combined(with: .opacity))
                 // 内容区下拉：仅内容滚到顶部时跟手缩回/关闭，
                 // 滚动中途不触发，避免与内容滚动冲突。
                 .simultaneousGesture(

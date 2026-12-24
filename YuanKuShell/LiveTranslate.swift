@@ -5506,6 +5506,12 @@ struct LivePlayerView: View {
     /// below the top bar (Scott 2026-12-24 「这个弹窗缩窄
     /// 由...浮动 靠边」).
     @State private var moreButtonFrame: CGRect = .zero
+    /// Bottom-bar 字幕/选集 button frames (global): their
+    /// panels float narrowed above the finger, right edge
+    /// at the screen edge (Scott 2026-12-24 13:14/13:17
+    /// 「缩窄靠右边 选项浮现在手指下/手指范围内」).
+    @State private var subtitleButtonFrame: CGRect = .zero
+    @State private var episodesButtonFrame: CGRect = .zero
     @State private var showTargetOptions = false
     @State private var translateGeneration = 0
     @Environment(\.dismiss) var dismiss
@@ -6337,6 +6343,9 @@ struct LivePlayerView: View {
                             }
                             .accessibilityLabel("AI字幕")
                             .accessibilityValue(subtitlesOnUI ? "已开启" : "已关闭")
+                            .onGeometryChange(for: CGRect.self) {
+                                $0.frame(in: .global)
+                            } action: { subtitleButtonFrame = $0 }
                             }
                             if playerShowEpisodes {
                             Button { tapHaptic(); withAnimation(chromeAnimation) { showSubtitleMenu = false; showMoreMenu = false; showEpisodes = true } } label: {
@@ -6347,6 +6356,9 @@ struct LivePlayerView: View {
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("选集")
+                            .onGeometryChange(for: CGRect.self) {
+                                $0.frame(in: .global)
+                            } action: { episodesButtonFrame = $0 }
                             }
                             if playerShowSpeed {
                             Menu {
@@ -7133,6 +7145,9 @@ struct LivePlayerView: View {
 
     private var episodesPanel: some View {
         FloatingPanel(title: "选集（\(items.count)）",
+                      maxWidth: 360, widthFraction: 0.72,
+                      trailingAnchored: true,
+                      anchorFrame: episodesButtonFrame,
                       expandable: true,
                       contentAtTop: episodesAtTop,
                       onClose: { showEpisodes = false }) {
@@ -7198,6 +7213,8 @@ struct LivePlayerView: View {
 
     private var reportPanel: some View {
         FloatingPanel(title: "报告播放问题", closeLabel: "取消",
+                      maxWidth: 400, widthFraction: 0.82,
+                      trailingAnchored: true,
                       onClose: { showReport = false }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -7247,6 +7264,9 @@ struct LivePlayerView: View {
 
     private var modelChoicePanel: some View {
         FloatingPanel(title: "选择字幕模型", closeLabel: "取消",
+                      maxWidth: 360, widthFraction: 0.72,
+                      trailingAnchored: true,
+                      anchorFrame: subtitleButtonFrame,
                       onClose: {
                           pregenManager.cancelModelChoice()
                       }) {
@@ -7823,7 +7843,32 @@ struct LivePlayerView: View {
 
     private var subtitlePanelOverlay: some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottom) {
+            // Scott 2026-12-24 13:14「这个要缩窄靠右边
+            // 效果是点击后选项浮现在手指下」+ 13:17 全局
+            // 规则：主页约屏宽 60%（横屏封顶 340 不成
+            // slab）、右边缘靠屏边 12pt、底边在「字幕」
+            // 按钮上方 8pt，scale 锚点落在按钮中心正
+            // 上方（bottomTrailing 附近朝向手指）。AI
+            // 字幕/字幕设定内容多，略宽（72%/78%，封顶
+            // 380/400）仍靠右锚字幕按钮，内部滚动。
+            let panelWidth: CGFloat = subtitlePanelPage == 0
+                ? min(340, geo.size.width * 0.60)
+                : subtitlePanelPage == 1
+                ? min(380, geo.size.width * 0.72)
+                : min(400, geo.size.width * 0.78)
+            let geoFrame = geo.frame(in: .global)
+            let panelBottom = subtitleButtonFrame == .zero
+                ? 76
+                : min(max(geoFrame.maxY
+                              - subtitleButtonFrame.minY + 8, 76),
+                      geo.size.height * 0.35)
+            let fingerX: CGFloat = subtitleButtonFrame == .zero
+                ? 0.85
+                : min(max((subtitleButtonFrame.midX
+                               - geoFrame.minX
+                               - (geo.size.width - 12 - panelWidth))
+                              / panelWidth, 0.3), 0.95)
+            ZStack(alignment: .bottomTrailing) {
                 Color.black.opacity(0.25).ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -7858,17 +7903,28 @@ struct LivePlayerView: View {
                         .padding(.horizontal, 20).padding(.top, 14)
                         if subtitlePanelPage == 1 {
                             subtitleMenu
-                                .frame(maxHeight: geo.size.height * 0.62)
+                                .frame(maxHeight: max(
+                                    180,
+                                    min(geo.size.height * 0.62,
+                                        geo.size.height
+                                            - panelBottom - 90)))
                         } else {
                             subtitleSettingsPage
-                                .frame(maxHeight: geo.size.height * 0.68)
+                                .frame(maxHeight: max(
+                                    180,
+                                    min(geo.size.height * 0.68,
+                                        geo.size.height
+                                            - panelBottom - 90)))
                         }
                     }
                 }
-                .frame(width: min(360, geo.size.width * 0.86))
+                .frame(width: panelWidth)
                 .floatingPanelStyle()
-                .padding(.bottom, 76)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .padding(.trailing, 12)
+                .padding(.bottom, panelBottom)
+                .transition(.scale(scale: 0.85,
+                                   anchor: UnitPoint(x: fingerX, y: 1))
+                    .combined(with: .opacity))
             }
         }
     }
@@ -7881,9 +7937,11 @@ struct LivePlayerView: View {
                 Image(systemName: icon)
                     .font(.body.weight(.semibold)).frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body)
+                    Text(title).font(.body).lineLimit(1)
                     Text(subtitle).font(.caption)
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 Spacer()
                 if chevron {
