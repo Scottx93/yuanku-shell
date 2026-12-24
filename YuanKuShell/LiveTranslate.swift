@@ -5314,16 +5314,16 @@ struct LivePlayerView: View {
     /// "+N秒"/"-N秒" + target time, fades in ~0.7s.
     /// Rapid repeats in one direction accumulate from
     /// the previous target; switching direction resets.
-    @State private var showRatingStars = false
     @State private var airPlayActive = false
+    @State private var showVideoDetail = false
     @State private var seekFeedbackForward = true
     @State private var seekFeedbackTotal = 0
     @State private var seekFeedbackTarget: Double = 0
     @State private var seekFeedbackSeq = 0
     @State private var seekFeedbackLastAt: Date? = nil
     private var aspectModeLabel: String {
-        ["适应画面", "填满画面", "拉伸填满", "双指缩放"]
-            [min(max(aspectMode, 0), 3)]
+        let labels = ["适应画面", "填满画面", "拉伸填满", "双指缩放"]
+        return labels[min(max(aspectMode, 0), 3)]
     }
     private var forcedAspectRatio: CGFloat? {
         switch aspectRatio {
@@ -6095,28 +6095,6 @@ struct LivePlayerView: View {
                             announce("画面适配：\(aspectModeLabel)")
                         }
                         }
-                        if PiPManager.shared.isSupported && videoPiPEnabled {
-                            // VLC mode: the AVPlayerLayer is not on
-                            // screen, so AVPlayer PiP has nothing to
-                            // float; VLCKit 4's own PiP controller
-                            // floats the VLC picture instead.
-                            Button {
-                                // While subtitles generate, the
-                                // top-bar PiP button also goes to
-                                // the generation PiP: pause the
-                                // video, no video PiP (user
-                                // 2026-12-21).
-                                if useVLC { vlcEngine.togglePiP() }
-                                else { PiPManager.shared.toggle() }
-                            } label: {
-                                Image(systemName: "pip.enter")
-                                    .font(.title2.weight(.semibold))
-                                    .frame(width: PlayerChrome.minTouchTarget,
-                                           height: PlayerChrome.minTouchTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("小窗播放")
-                        }
                         if playerShowMore {
                         Button { tapHaptic(); withAnimation(chromeAnimation) { showMoreMenu.toggle() } } label: {
                             Image(systemName: "ellipsis").font(.title2.weight(.semibold))
@@ -6437,6 +6415,49 @@ struct LivePlayerView: View {
                 onCancel: { pregenManager.cancelModelChoice() })
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showVideoDetail) {
+            NavigationStack {
+                List {
+                    LabeledContent("标题", value: item.title)
+                    if let studio = item.studio, !studio.isEmpty {
+                        LabeledContent("厂牌", value: studio)
+                    }
+                    if !item.actors.isEmpty {
+                        LabeledContent("演员",
+                                       value: item.actors.joined(separator: "、"))
+                    }
+                    if let region = item.region, !region.isEmpty {
+                        LabeledContent("地区", value: region)
+                    }
+                    if duration > 0 {
+                        LabeledContent("时长", value: fmt(duration))
+                    }
+                    if videoPixelSize.width > 0 {
+                        LabeledContent("分辨率", value:
+                            "\(Int(videoPixelSize.width))×\(Int(videoPixelSize.height))")
+                    }
+                    if rating > 0 {
+                        LabeledContent("评分", value: "\(rating) 星")
+                    }
+                    if let rel = item.rel, !rel.isEmpty {
+                        LabeledContent("路径", value: rel)
+                    } else if let path = item.smbPath, !path.isEmpty {
+                        LabeledContent("路径", value: path)
+                    } else {
+                        LabeledContent("文件", value: item.url.lastPathComponent)
+                    }
+                }
+                .navigationTitle("影片详情")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showVideoDetail = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showEpisodes) {
             NavigationStack {
@@ -7078,6 +7099,18 @@ struct LivePlayerView: View {
         }
         .buttonStyle(.plain)
     }
+    private var subtitleSizeModeLabel: String {
+        let labels = ["小", "中等", "大", "超大", "自定义"]
+        return labels[min(max(subtitleSizeMode, 0), 4)]
+    }
+    private var subtitleFontLabel: String {
+        switch subtitleFontDesign {
+        case "rounded": return "圆体"
+        case "monospaced": return "等宽"
+        case "serif": return "衬线"
+        default: return "系统预设"
+        }
+    }
     private var subtitleMainPage: some View {
         VStack(spacing: 0) {
             subtitlePanelRow(
@@ -7103,8 +7136,7 @@ struct LivePlayerView: View {
             Divider().padding(.horizontal, 20)
             subtitlePanelRow(
                 icon: "textformat.size", title: "字幕设定",
-                subtitle: ["小", "中等", "大", "超大", "自定义"]
-                    [min(max(subtitleSizeMode, 0), 4)]) {
+                subtitle: subtitleSizeModeLabel) {
                 withAnimation(chromeAnimation) { subtitlePanelPage = 2 }
             }
         }
@@ -7245,9 +7277,7 @@ struct LivePlayerView: View {
                     HStack {
                         Text("字体").foregroundColor(.primary)
                         Spacer()
-                        Text(["default": "系统预设", "rounded": "圆体",
-                              "monospaced": "等宽", "serif": "衬线"]
-                             [subtitleFontDesign] ?? "系统预设")
+                        Text(subtitleFontLabel)
                             .foregroundColor(.secondary)
                         Image(systemName: "chevron.right")
                             .font(.footnote.weight(.semibold))
@@ -8301,32 +8331,32 @@ struct LivePlayerView: View {
                             .accessibilityValue(airPlayActive
                                                 ? "已连接" : "未连接")
                         }
+                        if PiPManager.shared.isSupported && videoPiPEnabled {
                         Button {
                             tapHaptic()
                             withAnimation(chromeAnimation) {
-                                showRatingStars.toggle()
+                                showMoreMenu = false
                             }
+                            if useVLC { vlcEngine.togglePiP() }
+                            else { PiPManager.shared.toggle() }
                         } label: {
                             VStack(spacing: 6) {
-                                Image(systemName: rating > 0
-                                      ? "star.fill" : "star")
+                                Image(systemName: "pip.enter")
                                     .font(.title3.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Text("评分")
+                                Text("小窗")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.primary)
-                                Text(rating > 0 ? "\(rating) 星" : "未评分")
+                                Text("画中画")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
+                            .foregroundColor(.primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 84)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("评分")
-                        .accessibilityValue(rating > 0
-                                            ? "\(rating) 星" : "未评分")
+                        .accessibilityLabel("小窗播放")
+                        }
                     }
                     .padding(.top, 14).padding(.bottom, 6)
                     .onAppear { refreshAirPlayActive() }
@@ -8334,7 +8364,6 @@ struct LivePlayerView: View {
                         for: AVAudioSession.routeChangeNotification)) { _ in
                         refreshAirPlayActive()
                     }
-                    if showRatingStars {
                     HStack(spacing: 6) {
                         ForEach(1...5, id: \.self) { star in
                             Button {
@@ -8359,9 +8388,26 @@ struct LivePlayerView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, 8)
-                    .transition(.opacity)
-                    }
                     Divider().padding(.horizontal, 20)
+                    Button {
+                        tapHaptic()
+                        showVideoDetail = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "info.circle")
+                                .font(.body.weight(.semibold)).frame(width: 24)
+                            Text("影片详情").font(.body)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     if !pregenCues.isEmpty || !pregenTrackModel.isEmpty
                         || PregenSubtitleCache.hasLocalTrack(videoID: pregenVideoID) {
                         Button {
