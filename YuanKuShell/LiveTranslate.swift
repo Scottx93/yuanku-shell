@@ -5348,6 +5348,7 @@ struct LivePlayerView: View {
     @State private var detailError = ""
     @State private var detailSavedStudio: String? = nil
     @State private var detailSavedActors: [String]? = nil
+    @State private var detailCoverImage: UIImage? = nil
     @State private var seekFeedbackForward = true
     @State private var seekFeedbackTotal = 0
     @State private var seekFeedbackTarget: Double = 0
@@ -6275,7 +6276,7 @@ struct LivePlayerView: View {
                             .accessibilityValue(subtitlesOnUI ? "已开启" : "已关闭")
                             }
                             if playerShowEpisodes {
-                            Button { tapHaptic(); showEpisodes = true } label: {
+                            Button { tapHaptic(); withAnimation(chromeAnimation) { showSubtitleMenu = false; showMoreMenu = false; showEpisodes = true } } label: {
                                 Text("选集")
                                     .font(.body.weight(.semibold))
                                     .frame(minWidth: PlayerChrome.minTouchTarget,
@@ -6318,6 +6319,21 @@ struct LivePlayerView: View {
             if showMoreMenu {
                 moreMenuOverlay(topInset: topInset)
                     .transition(.opacity)
+            }
+            // Build 57: 选集/报告问题/影片详情/模型选择统一浮动
+            // 毛玻璃面板（同字幕设定），不再全屏 sheet；同一时间
+            // 只开一个，不叠层。
+            if showEpisodes {
+                episodesPanel
+            }
+            if showReport {
+                reportPanel
+            }
+            if showVideoDetail {
+                videoDetailPanel
+            }
+            if pregenManager.modelChoiceHost == .player {
+                modelChoicePanel
             }
         }
         }
@@ -6521,164 +6537,14 @@ struct LivePlayerView: View {
         } message: {
             Text("只删除当前视频在本机保存的全部预生成字幕（所有语言/模型），其他视频的本机字幕不受影响，也不影响服务端。")
         }
-        // Build 51 first-generation model choice (player host).
-        .sheet(isPresented: Binding(
-            get: { pregenManager.modelChoiceHost == .player },
-            set: { if !$0 { pregenManager.cancelModelChoice() } })) {
-            WhisperModelChoiceView(
-                initial: pregenManager.modelChoiceInitial,
-                onChoose: { pregenManager.confirmModelChoice($0) },
-                onCancel: { pregenManager.cancelModelChoice() })
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showVideoDetail) {
-            NavigationStack {
-                List {
-                    Section("影片信息") {
-                        LabeledContent("标题", value: item.title)
-                        if detailEditing {
-                            TextField("厂牌", text: $detailStudio)
-                            Picker("地区", selection: $detailRegion) {
-                                Text("亚洲").tag("asia")
-                                Text("欧美").tag("west")
-                            }
-                            TextField("演员（逗号分隔）",
-                                      text: $detailActors)
-                        } else {
-                            if let studio = detailSavedStudio ?? item.studio,
-                               !studio.isEmpty {
-                                LabeledContent("厂牌", value: studio)
-                            }
-                            if let actors = detailSavedActors
-                                ?? (item.actors.isEmpty ? nil : item.actors) {
-                                LabeledContent("演员", value:
-                                    actors.joined(separator: "、"))
-                            }
-                            if let region = item.region, !region.isEmpty {
-                                LabeledContent("地区", value: region)
-                            }
-                        }
-                        HStack {
-                            Text("评分")
-                            Spacer()
-                            ForEach(1...5, id: \.self) { star in
-                                Button {
-                                    tapHaptic(); setRating(star)
-                                } label: {
-                                    Image(systemName: star <= rating
-                                          ? "star.fill" : "star")
-                                        .foregroundColor(star <= rating
-                                                         ? .primary : .secondary)
-                                        .frame(width: 36, height: 36)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(star) 星")
-                            }
-                        }
-                        if !detailError.isEmpty {
-                            Text(detailError).font(.footnote)
-                                .foregroundColor(.red)
-                        }
-                        if item.rel == nil {
-                            Text("相册/文件来源没有服务端详情，厂牌与演员不可编辑。")
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                    }
-                    Section("文件属性（只读）") {
-                        if duration > 0 {
-                            LabeledContent("时长", value: fmt(duration))
-                        }
-                        if videoPixelSize.width > 0 {
-                            LabeledContent("分辨率", value:
-                                "\(Int(videoPixelSize.width))×\(Int(videoPixelSize.height))")
-                        }
-                        if let rel = item.rel, !rel.isEmpty {
-                            LabeledContent("路径", value: rel)
-                        } else if let path = item.smbPath, !path.isEmpty {
-                            LabeledContent("路径", value: path)
-                        } else {
-                            LabeledContent("文件",
-                                           value: item.url.lastPathComponent)
-                        }
-                    }
-                }
-                .navigationTitle("影片详情")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(detailEditing ? "取消" : "关闭") {
-                            if detailEditing {
-                                detailEditing = false; detailError = ""
-                            } else { showVideoDetail = false }
-                        }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        if detailEditing {
-                            Button(detailSaving ? "保存中…" : "保存") {
-                                saveVideoDetail()
-                            }
-                            .disabled(detailSaving)
-                        } else if item.rel != nil {
-                            Button("编辑") {
-                                detailStudio = item.studio ?? ""
-                                detailActors = item.actors
-                                    .joined(separator: ", ")
-                                detailRegion = item.region == "west"
-                                    ? "west" : "asia"
-                                detailError = ""
-                                detailEditing = true
-                            }
-                        }
-                    }
-                }
-            }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showEpisodes) {
-            NavigationStack {
-                List(Array(items.enumerated()), id: \.offset) { i, it in
-                    Button {
-                        showEpisodes = false
-                        if i != index { rememberCurrent(); index = i; load(it) }
-                    } label: {
-                        HStack {
-                            Text("\(i + 1)").foregroundColor(.secondary).frame(width: 36, alignment: .leading)
-                            Text(it.title).lineLimit(2)
-                                .foregroundColor(i == index ? .accentColor : .primary)
-                            if i == index { Spacer(); Image(systemName: "play.fill") }
-                        }
-                    }
-                }
-                .navigationTitle("选集（\(items.count)）")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showEpisodes = false }
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showReport) {
-            NavigationStack {
-                Form {
-                    Section("文件") { Text(item.smbPath ?? item.url.lastPathComponent).font(.footnote) }
-                    Section("问题") {
-                        Picker("类型", selection: $reportIssue) {
-                            ForEach(["无法播放","卡顿","无声音","画面损坏","无法拖动","字幕/翻译问题","其他"], id: \.self) { Text($0) }
-                        }
-                        TextField("补充说明（可选）", text: $reportNote)
-                    }
-                    if !reportStatus.isEmpty { Section { Text(reportStatus).font(.footnote) } }
-                    Section { Button("提交给 Edison 修复") { submitReport() } }
-                }
-                .navigationTitle("报告播放问题")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showReport = false }
-                    }
-                }
+        // Build 57: model choice / detail / episodes / report are
+        // floating panels in the overlay above, not sheets.
+        // Opening model choice closes the subtitle/more menus so
+        // panels never stack.
+        .onChange(of: pregenManager.modelChoiceHost) { _, host in
+            if host == .player {
+                showSubtitleMenu = false
+                showMoreMenu = false
             }
         }
         #if canImport(Translation)
@@ -7196,6 +7062,324 @@ struct LivePlayerView: View {
     /// recognition languages), 字幕设定 = style panel.
     /// No 搜寻字幕 row: 源库 has no online subtitle search.
     @ViewBuilder
+    // MARK: - Build 57 floating panels (选集/报告/详情/模型)
+    // 同字幕设定浮动毛玻璃，替代全屏 sheet；详情/选集两档
+    // （上拉全屏、下拉缩回），报告/模型浮动一档。
+
+    @State private var episodesAtTop = true
+    @State private var detailAtTop = true
+
+    private var episodesPanel: some View {
+        FloatingPanel(title: "选集（\(items.count)）",
+                      expandable: true,
+                      contentAtTop: episodesAtTop,
+                      onClose: { showEpisodes = false }) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()),
+                                id: \.offset) { i, it in
+                            Button {
+                                tapHaptic()
+                                withAnimation(chromeAnimation) {
+                                    showEpisodes = false
+                                }
+                                if i != index {
+                                    rememberCurrent()
+                                    index = i; load(it)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text("\(i + 1)")
+                                        .foregroundColor(.secondary)
+                                        .monospacedDigit()
+                                        .frame(width: 36,
+                                               alignment: .leading)
+                                    Text(it.title).lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .foregroundColor(
+                                            i == index ? .accentColor
+                                                       : .primary)
+                                    Spacer()
+                                    if i == index {
+                                        Image(systemName: "play.fill")
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                                .frame(minHeight: 52)
+                                .background(i == index
+                                    ? Color.accentColor.opacity(0.14)
+                                    : Color.clear)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(i)
+                            .accessibilityAddTraits(
+                                i == index ? .isSelected : [])
+                            if i < items.count - 1 {
+                                Divider().padding(.leading, 68)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+                .onScrollGeometryChange(for: Bool.self) {
+                    $0.contentOffset.y <= 1
+                } action: { _, atTop in
+                    episodesAtTop = atTop
+                }
+                .onAppear { proxy.scrollTo(index, anchor: .center) }
+            }
+        }
+    }
+
+    private var reportPanel: some View {
+        FloatingPanel(title: "报告播放问题", closeLabel: "取消",
+                      onClose: { showReport = false }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("文件").font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(item.smbPath
+                             ?? item.url.lastPathComponent)
+                            .font(.footnote)
+                    }
+                    HStack {
+                        Text("类型")
+                        Spacer()
+                        Picker("", selection: $reportIssue) {
+                            ForEach(["无法播放", "卡顿", "无声音",
+                                     "画面损坏", "无法拖动",
+                                     "字幕/翻译问题", "其他"],
+                                    id: \.self) { Text($0) }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityLabel("类型")
+                    }
+                    TextField("补充说明（可选）", text: $reportNote)
+                        .padding(12)
+                        .background(Color.secondary.opacity(0.12),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12))
+                    if !reportStatus.isEmpty {
+                        Text(reportStatus).font(.footnote)
+                    }
+                    Button {
+                        tapHaptic(); submitReport()
+                    } label: {
+                        Text("提交给 Edison 修复")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity,
+                                   minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    private var modelChoicePanel: some View {
+        FloatingPanel(title: "选择字幕模型", closeLabel: "取消",
+                      onClose: {
+                          pregenManager.cancelModelChoice()
+                      }) {
+            WhisperModelChoiceView(
+                initial: pregenManager.modelChoiceInitial,
+                onChoose: { pregenManager.confirmModelChoice($0) },
+                onCancel: { pregenManager.cancelModelChoice() },
+                embedded: true)
+        }
+    }
+
+    /// 影片详情浮动面板：封面（服务端封面走 PersistentImageCache
+    /// 本地缓存，缺失时按需拉取；相册/文件来源无服务端封面则
+    /// 不显示封面区）/标题/评分/厂牌地区演员（可编辑，保存走
+    /// 原有 /api/video/edit）/文件属性，整页可滚动，两档展开。
+    /// 点外/关闭回播放；编辑中关闭保留草稿，重开继续编辑。
+    private var videoDetailPanel: some View {
+        FloatingPanel(title: "影片详情",
+                      expandable: true,
+                      contentAtTop: detailAtTop,
+                      onClose: { showVideoDetail = false }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let cover = detailCoverImage {
+                        Image(uiImage: cover)
+                            .resizable().scaledToFill()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 200)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 16))
+                            .accessibilityHidden(true)
+                    } else if item.rel != nil {
+                        RoundedRectangle(cornerRadius: 16)
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(height: 200)
+                            .overlay {
+                                Image(systemName: "photo")
+                                    .font(.title)
+                                    .foregroundColor(.secondary)
+                            }
+                            .accessibilityHidden(true)
+                    }
+                    Text(item.title).font(.headline)
+                    HStack {
+                        Text("评分")
+                        Spacer()
+                        ForEach(1...5, id: \.self) { star in
+                            Button {
+                                tapHaptic(); setRating(star)
+                            } label: {
+                                Image(systemName: star <= rating
+                                      ? "star.fill" : "star")
+                                    .foregroundColor(star <= rating
+                                                     ? .primary
+                                                     : .secondary)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(star) 星")
+                        }
+                    }
+                    Divider()
+                    Text("影片信息").font(.caption)
+                        .foregroundColor(.secondary)
+                    if detailEditing {
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField("厂牌", text: $detailStudio)
+                                .padding(12)
+                                .background(
+                                    Color.secondary.opacity(0.12),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12))
+                            Picker("地区", selection: $detailRegion) {
+                                Text("亚洲").tag("asia")
+                                Text("欧美").tag("west")
+                            }
+                            .pickerStyle(.segmented)
+                            TextField("演员（逗号分隔）",
+                                      text: $detailActors)
+                                .padding(12)
+                                .background(
+                                    Color.secondary.opacity(0.12),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 12))
+                            HStack(spacing: 12) {
+                                Button("取消") {
+                                    detailEditing = false
+                                    detailError = ""
+                                }
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 44)
+                                .buttonStyle(.bordered)
+                                Button(detailSaving ? "保存中…"
+                                                    : "保存") {
+                                    saveVideoDetail()
+                                }
+                                .frame(maxWidth: .infinity,
+                                       minHeight: 44)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(detailSaving)
+                            }
+                        }
+                    } else {
+                        if let studio = detailSavedStudio
+                            ?? item.studio, !studio.isEmpty {
+                            LabeledContent("厂牌", value: studio)
+                        }
+                        if let actors = detailSavedActors
+                            ?? (item.actors.isEmpty
+                                ? nil : item.actors) {
+                            LabeledContent("演员", value: actors
+                                .joined(separator: "、"))
+                        }
+                        if let region = item.region,
+                           !region.isEmpty {
+                            LabeledContent("地区", value: region)
+                        }
+                        if item.rel != nil {
+                            Button {
+                                tapHaptic()
+                                detailStudio = item.studio ?? ""
+                                detailActors = item.actors
+                                    .joined(separator: ", ")
+                                detailRegion = item.region == "west"
+                                    ? "west" : "asia"
+                                detailError = ""
+                                detailEditing = true
+                            } label: {
+                                Text("编辑")
+                                    .frame(maxWidth: .infinity,
+                                           minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Text("相册/文件来源没有服务端详情，厂牌与演员不可编辑。")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if !detailError.isEmpty {
+                        Text(detailError).font(.footnote)
+                            .foregroundColor(.red)
+                    }
+                    Divider()
+                    Text("文件属性（只读）").font(.caption)
+                        .foregroundColor(.secondary)
+                    if duration > 0 {
+                        LabeledContent("时长", value: fmt(duration))
+                    }
+                    if videoPixelSize.width > 0 {
+                        LabeledContent("分辨率", value:
+                            "\(Int(videoPixelSize.width))×\(Int(videoPixelSize.height))")
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.rel != nil || item.smbPath != nil
+                             ? "路径" : "文件")
+                            .foregroundColor(.secondary)
+                        Text(item.rel ?? item.smbPath
+                             ?? item.url.lastPathComponent)
+                            .font(.footnote)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) {
+                $0.contentOffset.y <= 1
+            } action: { _, atTop in
+                detailAtTop = atTop
+            }
+            .task(id: item.rel) { await loadDetailCover() }
+        }
+    }
+
+    /// 详情封面：先读 PersistentImageCache 本地缓存（与列表
+    /// 封面同一来源），未缓存则按需拉取一次；无 rel（相册/
+    /// 文件/SMB）无服务端封面，直接不显示。
+    private func loadDetailCover() async {
+        detailCoverImage = nil
+        guard let rel = item.rel else { return }
+        if let url = PersistentImageCache.shared
+            .cachedCoverURL(rel: rel),
+           let image = UIImage(contentsOfFile: url.path) {
+            detailCoverImage = image
+            return
+        }
+        if let url = await PersistentImageCache.shared
+            .ensureCoverCached(rel: rel),
+           let image = UIImage(contentsOfFile: url.path) {
+            detailCoverImage = image
+        }
+    }
+
     private var subtitlePanelOverlay: some View {
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
@@ -7241,11 +7425,7 @@ struct LivePlayerView: View {
                     }
                 }
                 .frame(width: min(360, geo.size.width * 0.86))
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: 28))
-                .overlay(RoundedRectangle(cornerRadius: 28)
-                    .stroke(.white.opacity(0.18)))
-                .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+                .floatingPanelStyle()
                 .padding(.bottom, 76)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -8591,7 +8771,10 @@ struct LivePlayerView: View {
                     Divider().padding(.horizontal, 20)
                     Button {
                         tapHaptic()
-                        showVideoDetail = true
+                        withAnimation(chromeAnimation) {
+                            showMoreMenu = false
+                            showVideoDetail = true
+                        }
                     } label: {
                         HStack(spacing: 14) {
                             Image(systemName: "info.circle")
@@ -8612,8 +8795,8 @@ struct LivePlayerView: View {
                         tapHaptic()
                         withAnimation(chromeAnimation) {
                             showMoreMenu = false
+                            showReport = true
                         }
-                        showReport = true
                     } label: {
                         HStack(spacing: 14) {
                             Image(systemName: "exclamationmark.bubble")
@@ -8633,11 +8816,7 @@ struct LivePlayerView: View {
                 }
                 .padding(.bottom, 10)
                 .frame(width: min(340, geo.size.width * 0.62))
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: 28))
-                .overlay(RoundedRectangle(cornerRadius: 28)
-                    .stroke(.white.opacity(0.18)))
-                .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+                .floatingPanelStyle()
                 .padding(.trailing, 12)
                 .padding(.top, topInset + 64)
             }
