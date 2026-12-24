@@ -1114,7 +1114,7 @@ struct PregenSubtitleManageView: View {
                     Button(role: .destructive) {
                         confirmBatchDelete = true
                     } label: {
-                        Label("删除", systemImage: "trash")
+                        Label("删除", systemImage: "trash").foregroundStyle(.red)
                             .higTouchTarget()
                     }
                     .disabled(selected.isEmpty)

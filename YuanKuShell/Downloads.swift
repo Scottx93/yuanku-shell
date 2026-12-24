@@ -667,7 +667,7 @@ struct FilesTabView: View {
                                 Button(role: .destructive) {
                                     pendingFolderRemove = folder
                                 } label: {
-                                    Label("移除", systemImage: "trash")
+                                    Label("移除", systemImage: "trash").foregroundStyle(.red)
                                 }
                             }
                         }
@@ -770,14 +770,14 @@ struct DownloadedVideosView: View {
                             Button(role: .destructive) {
                                 pendingDelete = record
                             } label: {
-                                Label("删除本机文件", systemImage: "trash")
+                                Label("删除本机文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                         .contextMenu {
                             Button(role: .destructive) {
                                 pendingDelete = record
                             } label: {
-                                Label("删除本机文件", systemImage: "trash")
+                                Label("删除本机文件", systemImage: "trash").foregroundStyle(.red)
                             }
                         }
                     }
@@ -840,6 +840,8 @@ struct PhotosBrowserView: View {
     @State private var assets: [PHAsset] = []
     @State private var loadingID: String?
     @State private var errorText = ""
+    @State private var changeObserver: PhotosChangeObserver?
+    @Environment(\.scenePhase) private var scenePhase
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
     // no remove/restore; album shows all system videos.
 
@@ -854,6 +856,20 @@ struct PhotosBrowserView: View {
                         Text(status == .limited
                              ? "当前是受限访问，只显示你允许的照片。可在系统设置里改为完整访问。"
                              : "相册里暂时没有可播放的视频。")
+                    } actions: {
+                        Button("刷新相册") {
+                            AppLog.write("photos", "manual refresh")
+                            reload()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                        if status == .limited {
+                            Button("添加更多可访问照片") {
+                                presentLimitedLibraryPicker()
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minHeight: 44)
+                        }
                     }
                 } else {
                     ScrollView {
@@ -871,9 +887,34 @@ struct PhotosBrowserView: View {
                                         delete(asset)
                                     } label: {
                                         Label("删除原视频",
-                                              systemImage: "trash")
+                                              systemImage: "trash").foregroundStyle(.red)
                                     }
                                 }
+                            }
+                            if status == .limited {
+                                // Build 65 (Scott 2026-12-24:
+                                // 「而且可以选择更多」): like
+                                // WeChat's limited-access grid,
+                                // a trailing tile opens the
+                                // system picker to grant more
+                                // photos without full access.
+                                Button {
+                                    presentLimitedLibraryPicker()
+                                } label: {
+                                    VStack(spacing: 8) {
+                                        Image(systemName: "plus")
+                                            .font(.title2)
+                                        Text("添加更多\n可访问照片")
+                                            .font(.footnote)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                    .foregroundStyle(.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .background(Color(.tertiarySystemFill))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("添加更多可访问照片")
                             }
                         }
                         .padding(3)
@@ -899,6 +940,18 @@ struct PhotosBrowserView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .toolbar {
+            if status == .limited {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        presentLimitedLibraryPicker()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("添加更多可访问照片")
+                }
+            }
+        }
         .navigationTitle("相册")
         .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
@@ -921,9 +974,52 @@ struct PhotosBrowserView: View {
                 AppLog.write("photos", "authorization=\(status.rawValue)")
             }
             UserDefaults.standard.removeObject(forKey: "yuanku.hiddenPhotoAssets.v1")
+            // Build 65: observe library changes so videos added
+            // to Photos while this page is open (incl. from the
+            // empty state after deleting all) appear without
+            // leaving/re-entering. Previously no observer and
+            // empty state had no refresh -> added videos never
+            // showed ("添加失败", no log).
+            if changeObserver == nil {
+                let obs = PhotosChangeObserver { reload() }
+                changeObserver = obs
+                PHPhotoLibrary.shared().register(obs)
+                AppLog.write("photos", "change observer registered")
+            }
             reload()
         }
+        .onDisappear {
+            if let changeObserver {
+                PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
+                self.changeObserver = nil
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { reload() }
+        }
         .refreshable { reload() }
+    }
+
+    /// Build 65: limited access -- let the user grant
+    /// more photos via the system limited-library picker
+    /// (WeChat-style 「添加更多可访问照片」) instead of
+    /// forcing full access in Settings. Newly granted
+    /// assets arrive through PhotosChangeObserver.
+    private func presentLimitedLibraryPicker() {
+        guard status == .limited else { return }
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        guard let top else {
+            AppLog.write("photos", "limited picker no presenter")
+            return
+        }
+        AppLog.write("photos", "present limited library picker")
+        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: top)
     }
 
     private func reload() {
@@ -1004,6 +1100,17 @@ struct PhotosBrowserView: View {
                 }
             }
         }
+    }
+}
+
+/// Reloads the album grid when the system photo library
+/// changes (add/delete from Photos or in-app).
+final class PhotosChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
+    private let onChange: () -> Void
+    init(onChange: @escaping () -> Void) { self.onChange = onChange }
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        AppLog.write("photos", "library changed, reloading")
+        Task { @MainActor in onChange() }
     }
 }
 

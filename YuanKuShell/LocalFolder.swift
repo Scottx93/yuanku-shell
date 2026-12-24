@@ -159,7 +159,7 @@ struct LocalFolderTabView: View {
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
                             Button(role: .destructive) { showRemove = true } label: {
-                                Label("从文件里移除", systemImage: "trash")
+                                Label("从文件里移除", systemImage: "trash").foregroundStyle(.red)
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")

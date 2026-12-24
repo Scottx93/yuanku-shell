@@ -874,7 +874,7 @@ struct SMBTabView: View {
                                         Label("连接测试", systemImage: "bolt.horizontal.circle")
                                     }
                                     Button(role: .destructive) { pendingDelete = server } label: {
-                                        Label("删除", systemImage: "trash")
+                                        Label("删除", systemImage: "trash").foregroundStyle(.red)
                                     }
                                 }
                             }
@@ -1460,7 +1460,7 @@ struct SMBBrowseView: View {
         Button(role: .destructive) {
             deleteEntry = entry
         } label: {
-            Label("删除", systemImage: "trash")
+            Label("删除", systemImage: "trash").foregroundStyle(.red)
         }
     }
 
@@ -1829,7 +1829,7 @@ struct SMBSettingsView: View {
                             Label("连接测试", systemImage: "bolt.horizontal.circle")
                         }
                         Button(role: .destructive) { pendingDelete = server } label: {
-                            Label("删除", systemImage: "trash")
+                            Label("删除", systemImage: "trash").foregroundStyle(.red)
                         }
                     }
                 }
