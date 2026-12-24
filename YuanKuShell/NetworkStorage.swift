@@ -44,15 +44,15 @@ struct AddStorageView: View {
                                  folderStore.folders.isEmpty
                                      ? "相册 / 文件 App / 本机文件夹"
                                      : "相册 / 文件 / 已添加 \(folderStore.folders.count) 个文件夹") {
-                            badge(bg: .blue) {
-                                Image(systemName: "iphone").font(.title3).foregroundStyle(.white)
+                            badge(bg: AppTheme.accent) {
+                                Image(systemName: "iphone").font(.title3).foregroundStyle(.black)
                             }
                         }
                     }
                     NavigationLink { WiFiTransferView(onPlay: play) } label: {
                         mediaRow("Wi-Fi 传输", "浏览器上传到本机") {
-                            badge(bg: .blue) {
-                                Image(systemName: "wifi").font(.title3).foregroundStyle(.white)
+                            badge(bg: AppTheme.accent) {
+                                Image(systemName: "wifi").font(.title3).foregroundStyle(.black)
                             }
                         }
                     }

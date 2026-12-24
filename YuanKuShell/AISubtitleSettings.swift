@@ -319,7 +319,7 @@ struct AISubtitleSettingsView: View {
                                               ? "checkmark.circle.fill" : "circle")
                                             .font(.title3)
                                             .foregroundStyle(whisperModelRaw == model.rawValue
-                                                             ? Color.accentColor : Color.secondary)
+                                                             ? AppTheme.accent : Color.secondary)
                                             .higTouchTarget()
                                     }
                                     .accessibilityLabel("选择 \(model.displayName) 模型")
@@ -538,7 +538,7 @@ struct AISubtitleSettingsView: View {
                                 .accessibilityHidden(true)
                         } else if enabled {
                             Image(systemName: "checkmark.circle")
-                                .foregroundStyle(Color.accentColor).font(.title3)
+                                .foregroundStyle(AppTheme.accent).font(.title3)
                                 .accessibilityHidden(true)
                         }
                     }
@@ -583,7 +583,7 @@ struct AISubtitleSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14)
-            .stroke(enabled ? Color.accentColor : Color.primary.opacity(0.08),
+            .stroke(enabled ? AppTheme.accent : Color.primary.opacity(0.08),
                     lineWidth: enabled ? 1.5 : 1))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: enabled)
     }
@@ -807,7 +807,7 @@ struct WhisperModelChoiceView: View {
                                       ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
                                     .foregroundStyle(picked == model
-                                                     ? Color.accentColor
+                                                     ? AppTheme.accent
                                                      : Color.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(model.displayName)
@@ -945,7 +945,7 @@ struct PregenSubtitleManageView: View {
                                 .foregroundStyle(.primary)
                         } icon: {
                             Image(systemName: "archivebox")
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(AppTheme.accent)
                         }
                     }
                     .tint(.primary)
@@ -958,7 +958,7 @@ struct PregenSubtitleManageView: View {
                             .foregroundStyle(.primary)
                     } icon: {
                         Image(systemName: "square.and.arrow.down")
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(AppTheme.accent)
                     }
                 }
                 .tint(.primary)
@@ -1180,7 +1180,7 @@ struct PregenSubtitleManageView: View {
                       ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(selected.contains(entry.key)
-                                     ? Color.accentColor : Color.secondary)
+                                     ? AppTheme.accent : Color.secondary)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {

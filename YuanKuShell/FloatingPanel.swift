@@ -27,7 +27,7 @@ import UIKit
 
 /// 字幕面板同款毛玻璃样式（单一来源，勿各处复制参数）。
 /// Build 57 底色统一（Scott 2026-12-24）：毛玻璃之上
-/// 染资源库页面底色（--bg #111318 夜间 / #f4f5f7
+/// 染资源库页面底色（--bg #101014 夜间 / #f4f5f7
 /// 浅色），浮动态保留一点透光层次，展开全屏
 /// （expandedProgress=1）时实色，与资源库主页底色
 /// 完全一致，不再是系统 material 的灰。
@@ -56,7 +56,9 @@ private struct FloatingPanelStyle: ViewModifier {
             // （Scott 2026-12-24「色彩超范围了」）。
             .clipShape(RoundedRectangle(cornerRadius: radius))
             .overlay(RoundedRectangle(cornerRadius: radius)
-                .stroke(.white.opacity(0.18)))
+                .stroke(colorScheme == .dark
+                        ? AppTheme.line(.dark)
+                        : .white.opacity(0.18)))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
     }
 }
@@ -65,7 +67,12 @@ extension Color {
     /// 选中/高亮行（Scott 2026-12-24 14:21「蓝色配色
     /// 不好看 改成更深的灰色凸显」）：深灰底 + 白字，
     /// 不用蓝色；深浅模式一致凸显。
-    static let panelSelection = Color(white: 0.30)
+    static let panelSelection = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 58/255, green: 58/255,
+                      blue: 70/255, alpha: 1)  // #3a3a46 预览选中段
+            : UIColor(white: 0.30, alpha: 1)
+    })
 }
 
 extension View {
@@ -133,7 +140,7 @@ struct FloatingPanel<Content: View>: View {
     private let expandTravel: CGFloat = 260
 
     private var panelAnimation: Animation? {
-        reduceMotion ? nil : .spring(response: 0.38,
+        reduceMotion ? nil : .spring(response: 0.28,
                                     dampingFraction: 0.9)
     }
 
@@ -319,7 +326,7 @@ struct FloatingPanel<Content: View>: View {
                 .offset(y: pullDownExcess)
                 .transition(trailingAnchored || topAnchored
                     ? AnyTransition.scale(
-                        scale: 0.85,
+                        scale: 0.92,
                         anchor: topAnchored
                             ? UnitPoint(x: transitionAnchor.x, y: 0)
                             : transitionAnchor)

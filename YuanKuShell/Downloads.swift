@@ -748,10 +748,10 @@ struct DownloadedVideosView: View {
                                             videoID: "rel:" + record.rel) {
                                             Text("字幕")
                                                 .font(.caption2.weight(.bold))
-                                                .foregroundStyle(.white)
+                                                .foregroundStyle(.black)
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
-                                                .background(Color.blue,
+                                                .background(AppTheme.accent,
                                                             in: RoundedRectangle(cornerRadius: 4))
                                         }
                                     }
@@ -1283,7 +1283,7 @@ struct DownloadTasksSection: View {
         case .completed: return .green
         case .failed: return .orange
         case .paused: return .orange
-        default: return .accentColor
+        default: return AppTheme.accent
         }
     }
     private func stateText(_ record: DownloadRecord) -> String {

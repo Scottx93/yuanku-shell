@@ -10,35 +10,90 @@ import UIKit
 /// App-wide page colours (build 57, Scott 2026-12-24
 /// 「夜间背景色和资源库夜间底色一致」+「浅色也做颜色
 /// 一致」): every native page sits on the 资源库 web
-/// page's own --bg -- #111318 dark / #f4f5f7 light --
+/// page's own --bg -- #101014 dark / #f4f5f7 light --
 /// instead of each surface's system shade (grouped
 /// black, sheet grey, material tint all differed).
 /// Cards keep a discernible step using the web --card
-/// (#1c1f26 / #ffffff) and --card2 (#242833 / #eceef2),
+/// (#1d1d24 / #ffffff) and --card2 (#23232c / #eceef2),
 /// so hierarchy survives the unification. Single source:
 /// change a colour here, never per page. The web page
 /// itself is untouched (its CSS already carries these).
 enum AppTheme {
+    /// 资源库黄 exact CSS values (build 62 Scott「和资源库
+    /// 一致 你是不是调太亮了」): library index.html
+    /// --accent #f5b301 (actor tags .tags .tag background)
+    /// both themes; --accent-text #f5b301 dark / #96690a
+    /// light. Text/tab tint follows --accent-text exactly,
+    /// not brightened (#FFC400 preview / #F5B503 were off).
+    static let accent = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 245/255, green: 179/255,
+                      blue: 1/255, alpha: 1)   // #f5b301
+            : UIColor(red: 150/255, green: 105/255,
+                      blue: 10/255, alpha: 1)  // #96690a
+    })
     static func pageBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.067, green: 0.075, blue: 0.094)  // #111318
+            ? Color(red: 16/255, green: 16/255, blue: 20/255)  // #101014
             : Color(red: 0.957, green: 0.961, blue: 0.969)  // #f4f5f7
     }
     static func cardBackground(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.110, green: 0.122, blue: 0.149)  // #1c1f26
+            ? Color(red: 29/255, green: 29/255, blue: 36/255)  // #1d1d24
             : Color.white                                   // #ffffff
     }
     static func cardSecondaryBackground(
         _ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.141, green: 0.157, blue: 0.200)  // #242833
+            ? Color(red: 35/255, green: 35/255, blue: 44/255)  // #23232c
             : Color(red: 0.925, green: 0.933, blue: 0.949)  // #eceef2
+    }
+    /// Preview-page night palette (build 62 Scott
+    /// 2026-12-24 「这个页面的配色做全局夜间配色」),
+    /// reconciled with 资源库 dark CSS and unified:
+    /// page #101014 / card #1d1d24 / card2 #23232c /
+    /// line #2b2b35 / text #f5f5f7 / muted #9c9ca8 /
+    /// faint #8e8e9a / selection #3a3a46 / accent
+    /// #f5b301. Light values are the existing library
+    /// light palette, unchanged.
+    static func primaryText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 245/255, green: 245/255,
+                    blue: 247/255)  // #f5f5f7
+            : Color(red: 23/255, green: 26/255,
+                    blue: 32/255)   // #171a20
+    }
+    static func mutedText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 156/255, green: 156/255,
+                    blue: 168/255)  // #9c9ca8
+            : Color(red: 95/255, green: 104/255,
+                    blue: 120/255)  // #5f6878
+    }
+    static func faintText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 142/255, green: 142/255,
+                    blue: 154/255)  // #8e8e9a
+            : Color(red: 95/255, green: 104/255,
+                    blue: 120/255)  // #5f6878
+    }
+    static func line(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 43/255, green: 43/255,
+                    blue: 53/255)   // #2b2b35
+            : Color(red: 217/255, green: 221/255,
+                    blue: 229/255)  // #d9dde5
+    }
+    static func selection(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 58/255, green: 58/255,
+                    blue: 70/255)   // #3a3a46
+            : Color(white: 0.30)
     }
     static func uiPageBackground(_ scheme: ColorScheme) -> UIColor {
         scheme == .dark
-            ? UIColor(red: 0.067, green: 0.075, blue: 0.094,
-                      alpha: 1)
+            ? UIColor(red: 16/255, green: 16/255,
+                      blue: 20/255, alpha: 1)  // #101014
             : UIColor(red: 0.957, green: 0.961, blue: 0.969,
                       alpha: 1)
     }
@@ -85,7 +140,10 @@ private struct YuankuBarBackground: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(AppTheme.pageBackground(colorScheme))
-            .overlay(alignment: .top) { Divider() }
+            .overlay(alignment: .top) {
+                Rectangle().fill(AppTheme.line(colorScheme))
+                    .frame(height: 0.5)
+            }
     }
 }
 
@@ -362,7 +420,7 @@ struct ContentView: View {
             || host.hasPrefix("172.31.") || host.hasSuffix(".local")
     }
     @State private var showAddStorage = false
-    /// Page background (#f4f5f7 light / #111318 dark, matching web --bg)
+    /// Page background (#f4f5f7 light / #101014 dark, matching web --bg)
     /// fills the whole screen incl. status-bar area: no colour split.
     private var pageBg: Color {
         AppTheme.pageBackground(webTheme == "dark" ? .dark : .light)
@@ -705,7 +763,7 @@ struct GenerationTasksView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Image(systemName: "captions.bubble.fill")
-                                    .foregroundColor(.accentColor)
+                                    .foregroundColor(AppTheme.accent)
                                 Text(pregenManager.batchActive
                                      ? pregenManager.batchLabel : "生成字幕中")
                                     .font(.subheadline.weight(.semibold))
@@ -849,7 +907,7 @@ struct GenerationTasksView: View {
                             if rec.status == "失败" {
                                 Button("重做") { pregenManager.redoFailed(rec) }
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.accentColor)
+                                    .foregroundColor(AppTheme.accent)
                                     .higTextTapTarget()
                                 .buttonStyle(.borderless)
                                     .accessibilityLabel("重做，\(rec.title)")
@@ -1002,6 +1060,7 @@ struct SettingsTabView: View {
     @State private var backupInfo: String = "最近备份：电脑开机后读取"
     @State private var backupName: String = ""
     @State private var backupDownloadURL: URL?
+    @State private var showBackupMover = false
     @State private var showLicenses = false
     // Easter egg: tap the version footer 4 times in a row.
     @State private var versionTapCount = 0
@@ -1792,37 +1851,29 @@ VStack(alignment: .leading, spacing: 0) {
         if !backupInfo.isEmpty {
             Text(backupInfo).font(.footnote).foregroundColor(.secondary)
         }
-        // Build 60: two buttons in one List row misrouted taps
-        // (tapping 下载备份 started a new backup). Separate rows,
-        // borderless style, own tap areas. Semantics: 下载备份 only
-        // downloads the existing latest file; 备份到本地 generates
-        // a new backup then downloads it.
-        Button("备份到本地（生成新备份并下载）") { Task { await backup() } }
+        // Build 62 (Scott 2026-12-24): exactly three actions.
+        // 备份 only generates on the server; 下载 only downloads
+        // the latest backup; 恢复 only restores a chosen zip.
+        // No chained download/import after generating a backup.
+        Button("备份") { Task { await backup() } }
             .disabled(backupProgress != nil)
             .buttonStyle(.borderless)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
-        Button("下载备份（已有最近备份）") { Task { await downloadBackup() } }
+        Button("下载") { Task { await downloadBackup() } }
             .disabled(backupName.isEmpty || backupProgress != nil)
             .buttonStyle(.borderless)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
-        Button("导入备份（选本地 zip 恢复到服务端）") { showBackupImporter = true }
+        Button("恢复") { showBackupImporter = true }
             .disabled(backupProgress != nil)
             .buttonStyle(.borderless)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
-        if let backupDownloadURL {
-            ShareLink(item: backupDownloadURL) { Text("分享备份") }
-                .buttonStyle(.borderless)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-                .accessibilityLabel("分享备份文件")
-        }
         if let backupProgress {
             VStack(alignment: .leading, spacing: 4) {
                 ProgressView(value: backupProgress, total: 1.0)
-                    .tint(.accentColor)
+                    .tint(AppTheme.accent)
                 Text("\(backupStage) \(Int(backupProgress * 100))%")
                     .font(.footnote).foregroundColor(.secondary)
             }
@@ -1837,10 +1888,20 @@ VStack(alignment: .leading, spacing: 0) {
             confirmImportBackup = true
         }
     }
-    .confirmationDialog("导入备份会覆盖服务端现有评分、标签、评价、封面和照片，导入前服务端会自动留一份当前数据。确认导入？",
+    .fileMover(isPresented: $showBackupMover,
+               file: backupDownloadURL) { result in
+        switch result {
+        case .success:
+            status = "下载完成"
+            backupDownloadURL = nil
+        case .failure:
+            status = "下载未保存，可重新点「下载」"
+        }
+    }
+    .confirmationDialog("恢复会覆盖服务端现有评分、标签、评价、封面和照片，恢复前服务端会自动留一份当前数据。确认恢复？",
                         isPresented: $confirmImportBackup, titleVisibility: .visible) {
-        Button("确认导入", role: .destructive) {
-            if let url = pendingImportURL { Task { await importBackup(url) } }
+        Button("确认恢复", role: .destructive) {
+            if let url = pendingImportURL { Task { await restoreBackup(url) } }
             pendingImportURL = nil
         }
         Button("取消", role: .cancel) { pendingImportURL = nil }
@@ -1852,19 +1913,27 @@ VStack(alignment: .leading, spacing: 0) {
     }
 
     // Build 59 (Scott 2026-12-24 去掉隐私保护): 账号/用户管理归媒体服务器, Muse 说明归关于源库。
+    // Build 62 (Scott 2026-12-24): 标题行与蓝色入口行去重 -- 只留一行,
+    // 标题 + 当前账号副标 + chevron, 整行点按跳转。
     @ViewBuilder private var accountSettingsContent: some View {
-    VStack(alignment: .leading, spacing: 10) {
-        Text(meRole == "admin" ? "用户管理" : "账号").font(.body.weight(.semibold))
-        if meName.isEmpty {
-            Text("登录资源库后显示。").font(.footnote).foregroundColor(.secondary)
-        } else {
-            Text("当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
-                .font(.footnote).foregroundColor(.secondary)
-            Button(meRole == "admin" ? "用户管理 ›" : "账号设置 ›") { showUserMgmt = true }
-                .font(.body.weight(.semibold))
-                .higTextTapTarget()
+    Button {
+        if !meName.isEmpty { showUserMgmt = true }
+    } label: {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(meRole == "admin" ? "用户管理" : "账号设置")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(meName.isEmpty ? "登录资源库后显示。" : "当前账号：\(meName)（\(meRole == "admin" ? "管理员" : "普通用户")）\(meExpiryText.isEmpty ? "" : " · " + meExpiryText)")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Spacer()
+            if !meName.isEmpty { SettingsChevron() }
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
     .padding(.leading, 42)
     .padding(.vertical, 6)
 
@@ -2621,11 +2690,11 @@ HStack(spacing: 6) {
         }
     }
 
-    private func finishBackupProgress(ok: Bool) async {
+    private func finishBackupProgress(ok: Bool, stage: String = "备份完成") async {
         backupProgress = ok ? 1.0 : nil
         if ok {
-            backupStageBase = "备份完成"
-            backupStage = "备份完成"
+            backupStageBase = stage
+            backupStage = stage
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             backupProgress = nil
         }
@@ -2669,7 +2738,7 @@ HStack(spacing: 6) {
         return dict
     }
 
-    /// 备份到本地 (v6.8): native URLSession with hard timeouts instead
+    /// 备份 (v6.8): native URLSession with hard timeouts instead
     /// of the WKWebView JS fetch (no timeout -> infinite 90% when the
     /// network switched / server busy). Pre-checks the
     /// server, POSTs with 45s timeout, and if the response is lost
@@ -2695,9 +2764,9 @@ HStack(spacing: 6) {
             status = "备份完成：" + formatted.replacingOccurrences(of: "最近备份：", with: "")
             AppLog.write("backup", "done \(backupName)")
             ticker.cancel()
-            // Build 60: 备份到本地 = generate + download.
-            backupProgress = nil
-            await downloadBackup()
+            // Build 62: generating a backup stops here. It does
+            // not download or restore/import anything automatically.
+            await finishBackupProgress(ok: true, stage: "备份完成")
         }
         // Pre-check + record previous backup name (8s, fail fast).
         var previousName = backupName
@@ -2749,18 +2818,18 @@ HStack(spacing: 6) {
     }
 
     /// Download latest backup zip to this phone (cookies from the
-    /// logged-in web view), then offer ShareLink to save it.
+    /// logged-in web view), then offer the system save-location picker.
     private func downloadBackup() async {
         guard backupProgress == nil else { return }
         guard !backupName.isEmpty, let base = URL(string: serverURL),
               var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
-            status = "下载备份失败：还没有备份，先点「备份到本地」"; return
+            status = "下载失败：还没有备份，先点「备份」"; return
         }
         // Protocol 0.1 §2/§8.4: query values percent-encoded.
         comps.path = "/api/backup/download"
         comps.queryItems = [URLQueryItem(name: "name", value: backupName)]
         guard let url = comps.url else {
-            status = "下载备份失败：服务器地址无效"; return
+            status = "下载失败：服务器地址无效"; return
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 60
@@ -2770,14 +2839,14 @@ HStack(spacing: 6) {
            !cookies.isEmpty {
             req.setValue(cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
         }
-        let ticker = startBackupTicker(stage: "下载备份中…")
+        let ticker = startBackupTicker(stage: "下载中…")
         defer { ticker.cancel() }
         do {
             let (tmp, resp) = try await URLSession.shared.download(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
                 ticker.cancel(); backupProgress = nil
-                status = "下载备份失败：" + (code == 401 ? "未登录或授权已过期"
+                status = "下载失败：" + (code == 401 ? "未登录或授权已过期"
                     : code == 403 ? "需要管理员权限"
                     : code == 503 ? "功能更新中，稍等一下再试"
                     : code == 404 ? "备份文件不存在，先重新备份"
@@ -2789,33 +2858,32 @@ HStack(spacing: 6) {
             try FileManager.default.moveItem(at: tmp, to: dest)
             backupDownloadURL = dest
             let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
-            status = "备份已下载到手机（\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))），点「分享备份」保存"
+            status = "下载完成（\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))），请选择保存位置"
             AppLog.write("backup", "downloaded \(backupName) bytes=\(size)")
             ticker.cancel()
-            backupStageBase = "下载完成"
-            backupStage = "下载完成"
-            await finishBackupProgress(ok: true)
+            backupProgress = nil
+            showBackupMover = true
         } catch {
             ticker.cancel(); backupProgress = nil
-            status = "下载备份失败：" + error.localizedDescription
+            status = "下载失败：" + error.localizedDescription
         }
     }
 
-    /// Build 60: import a local backup zip, restore server-side.
+    /// Build 60/62: restore a chosen local backup zip server-side.
     /// Server validates + snapshots current data first; only data
     /// files are restored, never server.py / index.html.
-    private func importBackup(_ fileURL: URL) async {
+    private func restoreBackup(_ fileURL: URL) async {
         guard backupProgress == nil else { return }
         let scoped = fileURL.startAccessingSecurityScopedResource()
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
-            status = "导入备份失败：读不到所选文件"; return
+            status = "恢复失败：读不到所选文件"; return
         }
         guard var req = await backupRequest("api/backup/import", method: "POST", timeout: 180) else {
-            status = "导入备份失败：服务器地址无效"; return
+            status = "恢复失败：服务器地址无效"; return
         }
         req.setValue("application/zip", forHTTPHeaderField: "Content-Type")
-        let ticker = startBackupTicker(stage: "导入备份中…")
+        let ticker = startBackupTicker(stage: "恢复中…")
         defer { ticker.cancel() }
         do {
             let (respData, resp) = try await URLSession.shared.upload(for: req, from: data)
@@ -2823,18 +2891,17 @@ HStack(spacing: 6) {
             let dict = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
             guard code == 200, (dict?["ok"] as? Bool) == true else {
                 ticker.cancel(); backupProgress = nil
-                status = "导入备份失败：" + ((dict?["error"] as? String) ?? "服务器返回 \(code)")
+                status = "恢复失败：" + ((dict?["error"] as? String) ?? "服务器返回 \(code)")
                 return
             }
             let n = (dict?["restored"] as? NSNumber)?.intValue ?? 0
-            status = "导入备份完成：恢复 \(n) 个文件，刷新资源库查看"
+            status = "恢复完成：恢复 \(n) 个文件，刷新资源库查看"
             AppLog.write("backup", "imported \(fileURL.lastPathComponent) files=\(n)")
             ticker.cancel()
-            backupStageBase = "导入完成"; backupStage = "导入完成"
-            await finishBackupProgress(ok: true)
+            await finishBackupProgress(ok: true, stage: "恢复完成")
         } catch {
             ticker.cancel(); backupProgress = nil
-            status = "导入备份失败：" + error.localizedDescription
+            status = "恢复失败：" + error.localizedDescription
         }
     }
 
@@ -3018,7 +3085,7 @@ struct WebView: UIViewRepresentable {
           };
           window.__yuankuSetTheme('\(webTheme)');
           var css = '#settingsBtn{display:none !important;}'
-            + 'html{background:#111318;}'
+            + 'html{background:#101014;}'
             + 'html[data-theme="light"]{background:#f4f5f7;}';
           function inject(){
             if (document.getElementById('yuanku-shell-hide-settings')) return;
@@ -3679,7 +3746,7 @@ struct WebView: UIViewRepresentable {
         return wv
     }
     /// Preset every surface behind/around the page to the
-    /// themed page background (#111318 dark / #f4f5f7 light)
+    /// themed page background (#101014 dark / #f4f5f7 light)
     /// so loading, tab switches and overscroll never flash
     /// white. isOpaque=false lets the container's pageBg show
     /// through until the page paints.
