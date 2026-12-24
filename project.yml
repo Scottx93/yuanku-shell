@@ -53,7 +53,7 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "53"
+        CFBundleVersion: "54"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

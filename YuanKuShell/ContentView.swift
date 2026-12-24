@@ -817,6 +817,7 @@ struct SettingsTabView: View {
     @State private var showSubtitleSettings = false
     @State private var showPlaybackSettings = false
     @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+    @AppStorage("interfaceOrientationMode") private var interfaceOrientationMode: String = "portrait"
     @AppStorage("defaultTranslateEnabled") private var defaultTranslateEnabled: Bool = true
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
     @AppStorage("aiSubtitleLanguages") private var aiSubtitleLanguages: String = "en,ja,ko,zh"
@@ -893,6 +894,20 @@ struct SettingsTabView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(minHeight: 44)
+                    HStack(spacing: 12) {
+                        SettingsGlyph(systemName: "rotate.right")
+                        Text("界面方向").font(.headline)
+                    }
+                    Picker("界面方向", selection: $interfaceOrientationMode) {
+                        Text("自动旋转").tag("gravity")
+                        Text("竖屏").tag("portrait")
+                        Text("横屏").tag("landscape")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(minHeight: 44)
+                    .onChange(of: interfaceOrientationMode) { _, _ in
+                        OrientationManager.settingChanged()
+                    }
                 }
                 .padding(.vertical, 4)
 

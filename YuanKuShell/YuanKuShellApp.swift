@@ -3,7 +3,47 @@ import UIKit
 
 /// Build 49: background URLSession relaunch events for
 /// downloads that finished while the app was killed.
+/// Build 54: interface orientation. Settings govern the whole
+/// app (gravity / portrait / landscape, default portrait); the
+/// player's rotate button overrides only while playing, and
+/// leaving playback restores the setting (portrait by default).
+enum OrientationManager {
+    static var playerOverride: UIInterfaceOrientationMask?
+    static var setting: String {
+        UserDefaults.standard.string(forKey: "interfaceOrientationMode") ?? "portrait"
+    }
+    static var settingMask: UIInterfaceOrientationMask {
+        switch setting {
+        case "gravity": return [.portrait, .landscapeLeft, .landscapeRight]
+        case "landscape": return .landscape
+        default: return .portrait
+        }
+    }
+    static var mask: UIInterfaceOrientationMask { playerOverride ?? settingMask }
+    @MainActor static func apply(request: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .first(where: { $0 is UIWindowScene }) as? UIWindowScene else { return }
+        scene.keyWindow?.rootViewController?
+            .setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: request)) { _ in }
+    }
+    @MainActor static func setPlayerOverride(_ mask: UIInterfaceOrientationMask?) {
+        playerOverride = mask
+        // Exit (nil) returns to portrait unless settings lock
+        // landscape; gravity may rotate again afterwards.
+        apply(request: mask ?? (setting == "landscape" ? .landscapeRight : .portrait))
+    }
+    @MainActor static func settingChanged() {
+        guard playerOverride == nil else { return }
+        apply(request: setting == "landscape" ? .landscapeRight : .portrait)
+    }
+}
+
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask { OrientationManager.mask }
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,

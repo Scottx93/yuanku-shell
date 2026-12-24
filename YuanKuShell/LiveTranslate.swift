@@ -3,6 +3,8 @@ import UIKit
 import AVFoundation
 import AVKit
 import MediaToolbox
+import CoreMedia
+import VLCKit
 import Speech
 #if canImport(Translation)
 import Translation
@@ -2600,6 +2602,18 @@ final class PregenPiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
         controller.delegate = self
         controller.requiresLinearPlayback = true
+        // Build 54 (Scott 2026-12-24): no system timeline
+        // bar on the task window -- the dummy loop's 2s
+        // duration is not task progress (that is burned
+        // into the card). requiresLinearPlayback only
+        // hides skip buttons; the timeline + play/pause
+        // overlay still shows. controlsStyle 1 hides
+        // timeline/play/pause/skip, keeps close/restore.
+        // Guarded: if a future iOS drops the key, skip
+        // silently instead of crashing on KVC.
+        if controller.responds(to: NSSelectorFromString("setControlsStyle:")) {
+            controller.setValue(1, forKey: "controlsStyle")
+        }
         // The whole point of the dummy player: a genuinely
         // playing AVPlayerLayer floats automatically on
         // backgrounding, like any video app.
@@ -5189,6 +5203,25 @@ struct LivePlayerView: View {
     @State private var previewSeekWork: DispatchWorkItem?
     @State private var speed: Float = 1
     @State private var resolution = ""
+    /// Build 54 dd-style playback info toast (Scott's dd
+    /// screenshot): on playback start (open / episode
+    /// switch) a translucent card at the top-right shows
+    /// left "720P SDR" / "H.264 8-bit · 3.0 Mbps", right
+    /// "AAC" / "2.0", plus a gold 高精字幕 line when a
+    /// Medium track exists, then fades out on its own.
+    /// Fields that cannot be probed are omitted, never
+    /// guessed. Pure overlay, never intercepts touches.
+    @State private var infoToastPending = false
+    @State private var infoToastLabel = ""
+    @State private var infoToastDynamicRange = ""
+    @State private var infoToastVideoCodec = ""
+    @State private var infoToastBitDepth = 0
+    @State private var infoToastMbps = 0.0
+    @State private var infoToastAudioCodec = ""
+    @State private var infoToastAudioChannels = 0
+    @State private var infoToastHighSubtitle = false
+    @State private var infoToastVisible = false
+    @State private var infoToastSeq = 0
     @State private var rating = 0
     // Default translation ON, language follows video region
     // (west = English, asia = Japanese). Manual off lasts for this
@@ -5578,6 +5611,53 @@ struct LivePlayerView: View {
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
             }
+            if infoToastVisible {
+                VStack {
+                    HStack(alignment: .top, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(infoToastDynamicRange.isEmpty
+                                 ? infoToastLabel
+                                 : "\(infoToastLabel) \(infoToastDynamicRange)")
+                                .font(.headline.weight(.semibold))
+                                .foregroundColor(.white)
+                            if !infoToastVideoDetail.isEmpty {
+                                Text(infoToastVideoDetail)
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.75))
+                            }
+                            if infoToastHighSubtitle {
+                                Text("高精字幕")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(Color(red: 1, green: 0.84, blue: 0.35))
+                            }
+                        }
+                        if !infoToastAudioCodec.isEmpty {
+                            Divider().frame(width: 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(infoToastAudioCodec)
+                                    .font(.headline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                if !infoToastChannelLabel.isEmpty {
+                                    Text(infoToastChannelLabel)
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.75))
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.black.opacity(0.55),
+                                in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18)
+                        .stroke(.white.opacity(0.25)))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, 16)
+                .padding(.top, topInset + 64)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
             if showControls {
                 VStack(spacing: 0) {
                     // Top bar: X  title  resolution  rotate  AirPlay  ...
@@ -5604,7 +5684,7 @@ struct LivePlayerView: View {
                                        height: PlayerChrome.minTouchTarget)
                                 .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("旋转画面")
+                        .accessibilityLabel("横竖屏切换")
                         if PiPManager.shared.isSupported && videoPiPEnabled {
                             // VLC mode: the AVPlayerLayer is not on
                             // screen, so AVPlayer PiP has nothing to
@@ -5784,7 +5864,7 @@ struct LivePlayerView: View {
                 }
             }
         }
-        .onDisappear { PregenManager.shared.setPlaybackActive(false); waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
+        .onDisappear { OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }
             if controller.originalIsFinal {
@@ -7252,6 +7332,15 @@ struct LivePlayerView: View {
             // muted AVPlayer cannot load (4K), its duration stayed
             // 0 and the UI showed 00:00 / -00:00.
             if vlcDuration.isFinite, vlcDuration > 0 { duration = vlcDuration }
+            // Build 54 info toast: VLC knows the real picture
+            // size for every source (SMB / VLC-only formats
+            // included, where AVAsset cannot read tracks).
+            if infoToastPending || infoToastVisible {
+                collectVLCInfoToast(engine?.player.media)
+            }
+            if infoToastPending, let size = engine?.player.videoSize {
+                showInfoToast(pixelSize: size)
+            }
             guard engine?.avUnsupported == true, !scrubbing,
                   !vlcFallbackToAV else { return }
             if vlcTime.isFinite { current = vlcTime }
@@ -7320,6 +7409,7 @@ struct LivePlayerView: View {
         if useVLC {
             vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item))
         }
+        armInfoToast()
         loadResolution(item.url)
         schedulePrecache()
         if loadLocalPregenIfExists() {
@@ -7364,6 +7454,7 @@ struct LivePlayerView: View {
             player?.volume = 0
             vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it))
         }
+        armInfoToast()
         loadResolution(it.url)
         schedulePrecache()
         pregenCues = []; pregenTrackModel = ""
@@ -7664,20 +7755,216 @@ struct LivePlayerView: View {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
         }
     }
-    private func close() { PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func close() { OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    /// Build 54: toggles the playback screen between portrait
+    /// and landscape only; exit restores the settings
+    /// orientation (portrait by default).
     private func rotate() {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        let target: UIInterfaceOrientationMask =
-            scene.interfaceOrientation.isPortrait ? .landscapeRight : .portrait
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        guard let scene = UIApplication.shared.connectedScenes
+            .first(where: { $0 is UIWindowScene }) as? UIWindowScene else { return }
+        OrientationManager.setPlayerOverride(
+            scene.interfaceOrientation.isPortrait ? .landscapeRight : .portrait)
     }
     private func loadResolution(_ u: URL) {
+        // In VLC mode the AVPlayerItem is an empty placeholder
+        // and SMB items carry a yuanku-smb:// URL: AVAsset can
+        // read neither. Those sources get their size from
+        // VLC's videoSize in onClock instead; AVAsset covers
+        // the AVPlayer fallback / plain http / local files.
+        guard u.scheme == "http" || u.scheme == "https" || u.isFileURL else { return }
         Task {
-            let asset = player?.currentItem?.asset ?? AVURLAsset(url: u)
-            if let track = try? await asset.loadTracks(withMediaType: .video).first,
-               let size = try? await track.load(.naturalSize) {
-                let h = Int(min(abs(size.width), abs(size.height)))
-                if h > 0 { await MainActor.run { resolution = "\(h)P" } }
+            let asset = AVURLAsset(url: u)
+            let video = try? await asset.loadTracks(withMediaType: .video).first
+            let audio = try? await asset.loadTracks(withMediaType: .audio).first
+            var size: CGSize?
+            var vCodec = "", range = "", aCodec = ""
+            var bits = 0, channels = 0
+            var mbps = 0.0
+            if let video {
+                if let natural = try? await video.load(.naturalSize),
+                   let transform = try? await video.load(.preferredTransform) {
+                    let display = natural.applying(transform)
+                    size = CGSize(width: abs(display.width),
+                                  height: abs(display.height))
+                }
+                if let rate = try? await video.load(.estimatedDataRate),
+                   rate > 0 { mbps = Double(rate) / 1_000_000 }
+                if let desc = (try? await video.load(.formatDescriptions))?.first {
+                    vCodec = Self.codecLabel(CMFormatDescriptionGetMediaSubType(desc))
+                    if let ext = CMFormatDescriptionGetExtensions(desc)
+                        as? [String: Any] {
+                        if let b = ext[kCMFormatDescriptionExtension_BitsPerComponent as String]
+                            as? NSNumber { bits = b.intValue }
+                        let transfer = ext[kCMFormatDescriptionExtension_TransferFunction as String]
+                            as? String ?? ""
+                        let primaries = ext[kCMFormatDescriptionExtension_ColorPrimaries as String]
+                            as? String ?? ""
+                        if transfer.contains("2084") || transfer.contains("HLG")
+                            || transfer.contains("2100") {
+                            range = "HDR"
+                        } else if !transfer.isEmpty || !primaries.isEmpty {
+                            range = "SDR"
+                        }
+                    }
+                }
+            }
+            if let audio,
+               let desc = (try? await audio.load(.formatDescriptions))?.first {
+                aCodec = Self.codecLabel(CMFormatDescriptionGetMediaSubType(desc))
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                    channels = Int(asbd.pointee.mChannelsPerFrame)
+                }
+            }
+            await MainActor.run {
+                // A slow probe for the previous episode must
+                // not label the current one.
+                guard item.url == u else { return }
+                if infoToastVideoCodec.isEmpty { infoToastVideoCodec = vCodec }
+                if infoToastDynamicRange.isEmpty { infoToastDynamicRange = range }
+                if infoToastBitDepth == 0 { infoToastBitDepth = bits }
+                if mbps > 0 { infoToastMbps = mbps } // AV bits/sec is definitive
+                if infoToastAudioCodec.isEmpty { infoToastAudioCodec = aCodec }
+                if infoToastAudioChannels == 0 { infoToastAudioChannels = channels }
+                if let size {
+                    let h = Int(min(size.width, size.height))
+                    if h > 0 { resolution = "\(h)P" }
+                    showInfoToast(pixelSize: size)
+                }
+            }
+        }
+    }
+    /// Build 54: arm the dd-style info toast for this video;
+    /// it fires once, as soon as a pixel size is known.
+    private var infoToastVideoDetail: String {
+        var parts: [String] = []
+        if !infoToastVideoCodec.isEmpty {
+            parts.append(infoToastBitDepth > 0
+                ? "\(infoToastVideoCodec) \(infoToastBitDepth)-bit"
+                : infoToastVideoCodec)
+        } else if infoToastBitDepth > 0 {
+            parts.append("\(infoToastBitDepth)-bit")
+        }
+        if infoToastMbps > 0 {
+            parts.append(String(format: "%.1f Mbps", infoToastMbps))
+        }
+        return parts.joined(separator: " · ")
+    }
+    private var infoToastChannelLabel: String {
+        switch infoToastAudioChannels {
+        case 1: return "1.0"
+        case 2: return "2.0"
+        case 6: return "5.1"
+        case 8: return "7.1"
+        case 0: return ""
+        default: return "\(infoToastAudioChannels)ch"
+        }
+    }
+    /// FourCC -> dd-style codec label; unknown printable
+    /// FourCCs are shown uppercased, never invented names.
+    private static func codecLabel(_ fourCC: FourCharCode) -> String {
+        let bytes: [UInt8] = [UInt8((fourCC >> 24) & 0xff),
+                              UInt8((fourCC >> 16) & 0xff),
+                              UInt8((fourCC >> 8) & 0xff),
+                              UInt8(fourCC & 0xff)]
+        let decoded = String(bytes: bytes, encoding: .ascii) ?? ""
+        // CoreMedia FourCharCodes are big-endian ('avc1');
+        // libvlc fourccs are little-endian, so the same
+        // codec arrives byte-reversed from VLC tracks.
+        let reversed = String(decoded.reversed())
+        let known: Set<String> = ["avc1","avc3","h264","x264","hev1","hvc1",
+            "hevc","h265","x265","dvh1","dvhe","vp09","vp08","av01","mp4v",
+            "mp4a","ac-3","ec-3","eac3","dtsc","dtsh","dtsl","dtse",
+            "opus","flac","alac","samr"]
+        let raw = known.contains(decoded.lowercased()) ? decoded : reversed
+        switch raw.lowercased() {
+        case "avc1", "avc3", "h264", "x264": return "H.264"
+        case "hev1", "hvc1", "hevc", "h265", "x265": return "H.265"
+        case "dvh1", "dvhe": return "Dolby Vision"
+        case "vp09", "vp9 ": return "VP9"
+        case "vp08": return "VP8"
+        case "av01": return "AV1"
+        case "mp4v": return "MPEG-4"
+        case "mp4a", "aac ", "mp4s": return "AAC"
+        case "ac-3", "ac3 ": return "AC-3"
+        case "ec-3", "eac3": return "E-AC-3"
+        case "dts ", "dtsc", "dtsh", "dtsl", "dtse": return "DTS"
+        case "mp3 ", ".mp3": return "MP3"
+        case "opus": return "Opus"
+        case "flac": return "FLAC"
+        case "alac": return "ALAC"
+        case "samr": return "AMR"
+        default:
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            return trimmed.allSatisfy { $0.isASCII && !$0.isWhitespace }
+                && !trimmed.isEmpty ? trimmed.uppercased() : ""
+        }
+    }
+    /// VLC track info covers SMB / VLC-only formats where
+    /// AVAsset cannot read tracks. libvlc track bitrate is
+    /// bytes/second; AVAsset's Mbps (bits/sec, definitive)
+    /// overwrites it whenever the AV probe lands.
+    private func collectVLCInfoToast(_ media: VLCMedia?) {
+        guard let tracks = media?.tracksInformation as? [[String: Any]]
+        else { return }
+        for track in tracks {
+            let type = track[VLCMediaTracksInformationType] as? String ?? ""
+            let fourCC = (track[VLCMediaTracksInformationCodec] as? NSNumber)?
+                .uint32Value ?? 0
+            if type == VLCMediaTracksInformationTypeVideo {
+                if infoToastVideoCodec.isEmpty, fourCC != 0 {
+                    infoToastVideoCodec = Self.codecLabel(fourCC)
+                }
+                if infoToastMbps == 0,
+                   let rate = (track[VLCMediaTracksInformationBitrate]
+                               as? NSNumber)?.doubleValue, rate > 0 {
+                    infoToastMbps = rate * 8 / 1_000_000
+                }
+            } else if type == VLCMediaTracksInformationTypeAudio {
+                if infoToastAudioCodec.isEmpty, fourCC != 0 {
+                    infoToastAudioCodec = Self.codecLabel(fourCC)
+                }
+                if infoToastAudioChannels == 0,
+                   let ch = (track[VLCMediaTracksInformationAudioChannelsNumber]
+                             as? NSNumber)?.intValue, ch > 0 {
+                    infoToastAudioChannels = ch
+                }
+            }
+        }
+    }
+    private func armInfoToast() {
+        infoToastPending = true
+        infoToastVisible = false
+        infoToastLabel = ""
+        infoToastDynamicRange = ""
+        infoToastVideoCodec = ""
+        infoToastBitDepth = 0
+        infoToastMbps = 0
+        infoToastAudioCodec = ""
+        infoToastAudioChannels = 0
+        infoToastHighSubtitle = false
+        infoToastSeq += 1
+    }
+    private func showInfoToast(pixelSize size: CGSize) {
+        guard infoToastPending, size.width > 0, size.height > 0 else { return }
+        infoToastPending = false
+        let w = Int(size.width.rounded()), h = Int(size.height.rounded())
+        infoToastLabel = min(w, h) >= 2160 ? "4K" : "\(min(w, h))P"
+        // 高精 = a Medium track exists for this video, loaded
+        // or not (same check as the gold list badge).
+        infoToastHighSubtitle = pregenTrackModel == "medium"
+            || PregenSubtitleCache.hasHighPrecisionTrack(
+                videoID: pregenVideoID,
+                index: PregenSubtitleCache.localIndex())
+        if resolution.isEmpty { resolution = "\(min(w, h))P" }
+        infoToastSeq += 1
+        let seq = infoToastSeq
+        withAnimation(chromeAnimation) { infoToastVisible = true }
+        AppLog.write("player", "info toast \(infoToastLabel) \(infoToastDynamicRange) \(infoToastVideoDetail) audio=\(infoToastAudioCodec) \(infoToastChannelLabel) highSubtitle=\(infoToastHighSubtitle) name=\(item.title)")
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run {
+                guard infoToastSeq == seq else { return }
+                withAnimation(chromeAnimation) { infoToastVisible = false }
             }
         }
     }
