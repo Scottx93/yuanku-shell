@@ -8173,24 +8173,24 @@ struct LivePlayerView: View {
         guard let tracks = media?.tracksInformation as? [[String: Any]]
         else { return }
         for track in tracks {
-            let type = track[VLCMediaTracksInformationType] as? String ?? ""
-            let fourCC = (track[VLCMediaTracksInformationCodec] as? NSNumber)?
+            let type = track["type"] as? String ?? ""
+            let fourCC = (track["codec"] as? NSNumber)?
                 .uint32Value ?? 0
-            if type == VLCMediaTracksInformationTypeVideo {
+            if type == "video" {
                 if infoToastVideoCodec.isEmpty, fourCC != 0 {
                     infoToastVideoCodec = Self.codecLabel(fourCC)
                 }
                 if infoToastMbps == 0,
-                   let rate = (track[VLCMediaTracksInformationBitrate]
+                   let rate = (track["bitrate"]
                                as? NSNumber)?.doubleValue, rate > 0 {
                     infoToastMbps = rate * 8 / 1_000_000
                 }
-            } else if type == VLCMediaTracksInformationTypeAudio {
+            } else if type == "audio" {
                 if infoToastAudioCodec.isEmpty, fourCC != 0 {
                     infoToastAudioCodec = Self.codecLabel(fourCC)
                 }
                 if infoToastAudioChannels == 0,
-                   let ch = (track[VLCMediaTracksInformationAudioChannelsNumber]
+                   let ch = (track["channelsNumber"]
                              as? NSNumber)?.intValue, ch > 0 {
                     infoToastAudioChannels = ch
                 }
