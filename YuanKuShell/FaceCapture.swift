@@ -20,9 +20,6 @@ import Vision
 /// between people.
 struct FaceQualityScore {
     var sharpness: Double = 0
-    /// Composite quality breakdown (build 73); the
-    /// auto-pick ranks by quality.total.
-    var quality: FaceQualityScore = .zero
     var frontal: Double = 0
     var eyesOpen: Double = 0
     var completeness: Double = 0
@@ -46,6 +43,9 @@ struct DetectedFaceCrop: Identifiable {
     /// (build 72): higher is clearer. A quality score
     /// only; it is not a face print or identity feature.
     var sharpness: Double = 0
+    /// Composite quality breakdown (build 73); the
+    /// auto-pick ranks by quality.total.
+    var quality: FaceQualityScore = .zero
     /// Seconds from the paused moment this face's frame
     /// was grabbed at (0 = the paused frame itself).
     var frameOffset: Double = 0
@@ -131,7 +131,7 @@ enum FaceCaptureProcessor {
                 return $0.area > $1.area
             }
             return scored.enumerated().compactMap {
-                index, entry in
+                index, entry -> DetectedFaceCrop? in
                 guard let crop = squareCrop(
                     image: image, faceBox: entry.box),
                       let jpeg = crop.jpegData(
@@ -878,15 +878,7 @@ struct FaceCapturePanel: View {
                                         .frame(width: 64, height: 64)
                                         .clipShape(Circle())
                                         .overlay(Circle().stroke(
-                                            !useCenterCrop
-                                                && selectedCrop?.id
-                                                    == face.id
-                                                ? Color(
-                                                    red: 0.96,
-                                                    green: 0.71,
-                                                    blue: 0.01)
-                                                : Color.secondary
-                                                    .opacity(0.35),
+                                            faceRingColor(face),
                                             lineWidth: 3))
                                     Text("人脸 \(index + 1)")
                                         .font(.caption)
@@ -904,6 +896,14 @@ struct FaceCapturePanel: View {
                 }
             }
         }
+    }
+
+    private func faceRingColor(
+        _ face: DetectedFaceCrop) -> Color {
+        if !useCenterCrop && selectedCrop?.id == face.id {
+            return Color(red: 0.96, green: 0.71, blue: 0.01)
+        }
+        return Color.secondary.opacity(0.35)
     }
 
     private func cropPreview(
