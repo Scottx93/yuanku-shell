@@ -1177,6 +1177,7 @@ private enum KnownHiddenAssets {
 private struct AlbumPressModifier: ViewModifier {
     var onTap: () -> Void
     var onLongPress: (() -> Void)?
+    @State private var suppressTapUntil = Date.distantPast
 
     func body(content: Content) -> some View {
         content
@@ -3241,8 +3242,8 @@ struct PhotosBrowserView: View {
                     $0.type == .fullSizeVideo
                 } ?? resources.first
                 stems[asset.localIdentifier] =
-                    resource?.originalFilename.map {
-                        ($0 as NSString)
+                    resource.map {
+                        ($0.originalFilename as NSString)
                             .deletingPathExtension
                     } ?? ""
             }
