@@ -1182,8 +1182,45 @@ private enum AlbumAssetCache {
 /// shared session: re-entering paints the exact last
 /// grids/counts/expansion synchronously, reload only
 /// replaces grids whose ID order actually changed.
+/// Playback gate (Scott 2026-12-26 相册按需加载):
+/// while the player is up, album thumbnail / remark /
+/// reload work pauses so it cannot compete with
+/// picture + subtitle audio for CPU/IO/connections.
+enum AlbumWorkGate {
+    private static let lock = NSLock()
+    private static var pausedFlag = false
+    static var paused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pausedFlag
+    }
+    static func setPaused(_ v: Bool) {
+        lock.lock(); pausedFlag = v; lock.unlock()
+        AppLog.write("photos", "album work paused=\(v)")
+    }
+}
+
 private final class AlbumSession: ObservableObject {
     static let shared = AlbumSession()
+    /// On-demand album (Scott 2026-12-26): leaving
+    /// 相册 releases grids + thumbnail caches instead
+    /// of keep-alive residency; re-entry reloads.
+    /// Counts persist (numbers only) for first paint.
+    func release() {
+        assets = []; hiddenAssets = []
+        addedDocs = []; vaultItems = []
+        unresolvedHiddenIDs = []
+        hasLoaded = false; loading = false
+        displayLimit = 120; hiddenDisplayLimit = 120
+        AlbumAssetCache.visible = []
+        AlbumAssetCache.hidden = []
+        AlbumAssetCache.addedDocs = []
+        AlbumAssetCache.vaultItems = []
+        AlbumAssetCache.stems = [:]
+        AlbumAssetCache.hasLoaded = false
+        PhotoAssetCell.clearThumbnailCache()
+        AddedVideoThumbnail.clearThumbnailCache()
+        AppLog.write("photos", "album session released (on-demand)")
+    }
     @Published var status: PHAuthorizationStatus =
         PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var assets: [PHAsset] = AlbumAssetCache.visible
@@ -2094,6 +2131,9 @@ struct PhotosBrowserView: View {
                 PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
                 self.changeObserver = nil
             }
+            // On-demand: free grids/thumbs on leave.
+            session.release()
+            fileRemarks = [:]
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active { reload(); refreshAddedDocs(); refreshVaultItems() }
@@ -3806,6 +3846,7 @@ struct PhotosBrowserView: View {
     }
 
     private func reload() {
+        guard !AlbumWorkGate.paused else { return }
         guard status == .authorized || status == .limited else {
             albumLoading = false
             return
@@ -4396,12 +4437,14 @@ struct PhotosBrowserView: View {
     /// (first page) + vault + added docs, background.
     /// File metadata wins over the 源库 record.
     private func refreshFileRemarks() {
+        guard !AlbumWorkGate.paused else { return }
         let page = Array(assets.prefix(24))  // lazy: visible page only
         let vault = vaultItems
         let docs = addedDocs
         Task {
             var found: [String: String] = [:]
             for asset in page {
+                if AlbumWorkGate.paused { return }
                 if let remark = await VideoRemarkMetadata
                     .read(asset: asset) {
                     found[asset.localIdentifier] = remark
@@ -4946,6 +4989,10 @@ private struct AddedVideoThumbnail: View {
     }()
     private static let durationCache =
         NSCache<NSString, NSNumber>()
+    static func clearThumbnailCache() {
+        cache.removeAllObjects()
+        durationCache.removeAllObjects()
+    }
 
     private var cacheKey: String {
         let v = try? url.resourceValues(
@@ -5116,6 +5163,9 @@ private struct PhotoAssetCell: View {
     static func evictThumbnail(id: String) {
         cache.removeObject(forKey: id as NSString)
     }
+    static func clearThumbnailCache() {
+        cache.removeAllObjects()
+    }
 
     var body: some View {
         // Build 56 fix: the cell size must come from the
@@ -5176,6 +5226,7 @@ private struct PhotoAssetCell: View {
         } ?? "相册视频，时长 \(durationText)")
         .accessibilityHint("点按播放带实时翻译，长按备注、移动到、设置分类或删除")
         .task(id: asset.localIdentifier) {
+            guard !AlbumWorkGate.paused else { return }
             let key = asset.localIdentifier as NSString
             if let cached = Self.cache.object(forKey: key) {
                 thumb = cached

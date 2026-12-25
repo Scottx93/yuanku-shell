@@ -639,6 +639,8 @@ struct ContentView: View {
         }
         .fullScreenCover(item: Binding(get: { playerURL.map { IdentifiedURL(url: $0) } }, set: { playerURL = $0?.url })) { item in
             LivePlayerView(url: item.url, playlist: playlist, bridge: bridge)
+                .onAppear { AlbumWorkGate.setPaused(true) }
+                .onDisappear { AlbumWorkGate.setPaused(false) }
         }
         .sheet(isPresented: $showAddStorage) {
             AddStorageView { url, list in playlist = list; playerURL = url }

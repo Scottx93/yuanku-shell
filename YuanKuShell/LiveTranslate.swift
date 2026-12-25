@@ -2193,7 +2193,7 @@ final class TapBox {
         guard pacingTimer == nil, !pacingQueue.isEmpty else { return }
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.schedule(deadline: .now() + 0.05, repeating: 0.05) // tighter release: lag/recovery target (83 benchmark)
         timer.setEventHandler { [weak self] in self?.releasePaced() }
         pacingTimer = timer
         timer.resume()
