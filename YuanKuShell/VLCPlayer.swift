@@ -1237,7 +1237,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if let fifo = soutFIFO {
                     media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
                 }
-                if startTime > 1 {
+                // Transcode URLs carry startSec + output_ts_offset
+                // already; :start-time would seek the live TS
+                // pipe a second time (same guard as reloadPicture).
+                if startTime > 1,
+                   !url.path.contains("/api/transcode") {
                     media.addOption(":start-time=\(Int(startTime))")
                 }
                 return media

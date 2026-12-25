@@ -206,6 +206,22 @@ final class RemoteAdaptive {
             "mode=\(Self.mode) tier=\(t.key) \(metricsText())")
     }
 
+    /// Quality tier the measured throughput supports, same
+    /// thresholds as the nettest suggestion (~20% headroom):
+    /// >=6 original / >=4.8 1080 / >=3 720 / >=1.3 480 /
+    /// else 360. nil when nothing measured yet. Used by
+    /// the player 自动码率 before any speed test exists.
+    var suggestedQualityKey: String? {
+        lock.lock(); defer { lock.unlock() }
+        guard throughputMbps > 0 else { return nil }
+        switch throughputMbps {
+        case 6...: return "original"
+        case 4.8...: return "1080"
+        case 3...: return "720"
+        case 1.3...: return "480"
+        default: return "360"
+        }
+    }
     var currentTier: NetTier {
         lock.lock(); defer { lock.unlock() }
         return tier

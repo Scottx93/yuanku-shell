@@ -552,12 +552,16 @@ final class DownloadManager: NSObject, ObservableObject {
                 url: videoURL, resolvingAgainstBaseURL: false)
         else { return }
         comps.path = "/api/thumb"
-        comps.queryItems = [
-            URLQueryItem(name: "type", value: "cover"),
-            URLQueryItem(name: "rel", value: record.rel),
-            URLQueryItem(name: "w", value:
-                "\(RemoteAdaptive.shared.params.coverThumbWidth)"),
-        ]
+        // Strict rel encoding: queryItems leaves '&' raw and
+        // truncates filenames containing it (see LiveTranslate
+        // encodedRelQuery, build 75 transcode 404).
+        var relAllowed = CharacterSet.alphanumerics
+        relAllowed.insert(charactersIn: "-._~/")
+        let encodedRel = record.rel.addingPercentEncoding(
+            withAllowedCharacters: relAllowed) ?? record.rel
+        comps.percentEncodedQuery =
+            "type=cover&rel=\(encodedRel)"
+            + "&w=\(RemoteAdaptive.shared.params.coverThumbWidth)"
         guard let thumbURL = comps.url else { return }
         var request = URLRequest(url: thumbURL)
         request.setValue("low", forHTTPHeaderField: "X-Yuanku-Priority")
@@ -956,6 +960,10 @@ struct PhotosBrowserView: View {
     @State private var addedDocs: [URL] = []
     @State private var statusSeq = 0
     @State private var pendingDeleteAdded: URL?
+    // Build 76: rename + transfer-to-server from the
+    // added-list long-press menu.
+    @State private var pendingRenameAdded: URL?
+    @State private var renameDraft = ""
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -992,6 +1000,22 @@ struct PhotosBrowserView: View {
         // page -- the toolbar "+" at top right. No
         // empty-state add button, no grid trailing + tile,
         // no added-list trailing + row.
+        .alert("重命名", isPresented: Binding(
+            get: { pendingRenameAdded != nil },
+            set: { if !$0 { pendingRenameAdded = nil } })) {
+            TextField("新名称", text: $renameDraft)
+            Button("保存") {
+                if let doc = pendingRenameAdded {
+                    renameAdded(doc, to: renameDraft)
+                }
+                pendingRenameAdded = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingRenameAdded = nil
+            }
+        } message: {
+            Text("保留原扩展名，只改源库里的文件。")
+        }
         .navigationTitle("相册")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -1204,10 +1228,17 @@ struct PhotosBrowserView: View {
                         .tint(.orange)
                     }
                     .contextMenu {
-                        Text(doc.lastPathComponent)
-                        if let size = LocalFilesView
-                            .fileSizeText(doc) {
-                            Text("大小：\(size)")
+                        // Build 76 (Scott): no filename in
+                        // this menu; rename added;
+                        // delete icon red like its text.
+                        Button {
+                            renameDraft = doc
+                                .deletingPathExtension()
+                                .lastPathComponent
+                            pendingRenameAdded = doc
+                        } label: {
+                            Label("重命名",
+                                  systemImage: "pencil")
                         }
                         Divider()
                         Button(role: .destructive) {
@@ -1217,29 +1248,11 @@ struct PhotosBrowserView: View {
                                   systemImage: "trash")
                                 .foregroundStyle(.red)
                         }
+                        .tint(.red)
                     } preview: {
-                        VStack(alignment: .leading, spacing: 0) {
-                            AddedVideoThumbnail(url: doc,
-                                                aspect: 16.0 / 9.0)
-                                .frame(width: 320, height: 180)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(doc.lastPathComponent)
-                                    .font(.subheadline
-                                        .weight(.semibold))
-                                    .fixedSize(horizontal: false,
-                                               vertical: true)
-                                if let size = LocalFilesView
-                                    .fileSizeText(doc) {
-                                    Text("大小：\(size)")
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(12)
-                            .frame(width: 320, alignment: .leading)
-                        }
-                        .frame(width: 320)
-                        .background(Color(.systemBackground))
+                        AddedVideoThumbnail(url: doc,
+                                            aspect: 16.0 / 9.0)
+                            .frame(width: 320, height: 180)
                     }
                 }
             } header: {
@@ -1277,6 +1290,37 @@ struct PhotosBrowserView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if seq == statusSeq { errorText = "" }
+        }
+        refreshAddedDocs()
+    }
+
+
+    /// Build 76 rename: local Documents file only,
+    /// extension preserved, no overwrite.
+    private func renameAdded(_ doc: URL, to raw: String) {
+        let stem = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        guard !stem.isEmpty else { return }
+        let ext = doc.pathExtension
+        let dest = doc.deletingLastPathComponent()
+            .appendingPathComponent(
+                ext.isEmpty ? stem : "\(stem).\(ext)")
+        guard dest != doc else { return }
+        guard !FileManager.default.fileExists(atPath: dest.path)
+        else {
+            errorText = "已有同名文件，未改名"
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: doc, to: dest)
+            LocalFilesView.unhideDoc(doc)
+            errorText = "已重命名"
+            AppLog.write("photos", "added renamed")
+        } catch {
+            errorText = "重命名失败"
+            AppLog.write("photos", "added rename failed")
         }
         refreshAddedDocs()
     }
