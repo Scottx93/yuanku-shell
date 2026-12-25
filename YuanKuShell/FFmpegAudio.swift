@@ -505,6 +505,117 @@ final class SMBByteSource: MediaByteSource {
     }
 }
 
+/// Sequential HTTP stream source (build 81): GET /api/audio
+/// ?rel=&startSec= -- server-side extraction, 32kbps mono AAC
+/// ADTS starting exactly at startSec. No Range, no seeking:
+/// a seek is a NEW request at the new startSec (engine
+/// restarts the pipeline). This replaces opening the original
+/// file over the slow remote link for transcode playback,
+/// where AVI head+tail index reads took 71s before first PCM
+/// (log 2026-12-25 15:54, audio=false/energy=false, no
+/// subtitles at all while HLS picture played fine).
+final class StreamByteSource: NSObject, MediaByteSource,
+    URLSessionDataDelegate {
+    private let cond = NSCondition()
+    private var buffer = Data()
+    private var finished = false
+    private var cancelledFlag = false
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+    private var suspended = false
+    var length: Int64 { -1 }
+
+    init(url: URL, headers: [String: String]) {
+        super.init()
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("playback", forHTTPHeaderField: "X-Yuanku-Priority")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.waitsForConnectivity = false
+        let session = URLSession(configuration: cfg, delegate: self,
+                                 delegateQueue: nil)
+        self.session = session
+        let task = session.dataTask(with: req)
+        task.priority = 0.9
+        self.task = task
+        task.resume()
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code != 200 {
+            AppLog.write("player", "ffmpeg audio stream http=\(code)")
+            cond.lock(); finished = true; cond.broadcast(); cond.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession,
+                    dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        cond.lock()
+        if !cancelledFlag { buffer.append(data) }
+        // Server extracts faster than realtime; cap the RAM
+        // buffer (~8min of 32kbps) and suspend the task --
+        // TCP backpressure slows the server ffmpeg instead.
+        let over = buffer.count > 2 * 1024 * 1024
+        cond.broadcast()
+        cond.unlock()
+        if over, !suspended {
+            suspended = true
+            task?.suspend()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        cond.lock(); finished = true; cond.broadcast(); cond.unlock()
+    }
+
+    func readAt(offset: Int64, count: Int) -> Data? {
+        // Sequential only: offset is the AVIO position, which
+        // advances monotonically for a raw ADTS stream. A
+        // backward seek cannot be served; returning nil reads
+        // as EOF to the demuxer, and the engine restarts the
+        // stream at the seek target instead.
+        cond.lock()
+        let deadline = Date().addingTimeInterval(35)
+        while buffer.isEmpty, !finished, !cancelledFlag {
+            if !cond.wait(until: deadline) { break }
+        }
+        if cancelledFlag || buffer.isEmpty {
+            cond.unlock()
+            return nil
+        }
+        let take = min(count, buffer.count)
+        let out = Data(buffer.prefix(take))
+        buffer.removeFirst(take)
+        let under = buffer.count < 512 * 1024
+        cond.unlock()
+        if under, suspended {
+            suspended = false
+            task?.resume()
+        }
+        return out
+    }
+
+    func cancel() {
+        cond.lock()
+        cancelledFlag = true
+        cond.broadcast()
+        cond.unlock()
+        task?.cancel()
+        session?.invalidateAndCancel()
+    }
+}
+
 // MARK: - FFmpeg audio pipeline
 
 final class FFmpegAudioPipeline {
@@ -546,12 +657,16 @@ final class FFmpegAudioPipeline {
     /// the caller should use the sout fallback instead.
     func start(url: URL, headers: [String: String],
                startTime: Double, smb: SMBMediaDescriptor? = nil,
+               streamStartSec: Double? = nil,
                ready: @escaping (Bool) -> Void) {
         stateLock.lock()
         generation += 1
         let gen = generation
         stopped = false
-        pendingSeek = startTime > 1 ? startTime : nil
+        // Stream mode: startSec is baked into the request URL,
+        // the stream begins at the target -- no in-file seek.
+        pendingSeek = (streamStartSec == nil && startTime > 1)
+            ? startTime : nil
         stateLock.unlock()
         queue.async { [weak self] in
             guard let self, !self.isStopped(gen: gen) else {
@@ -559,7 +674,8 @@ final class FFmpegAudioPipeline {
                 return
             }
             self.run(url: url, headers: headers, gen: gen,
-                     smb: smb, ready: ready)
+                     smb: smb, streamStartSec: streamStartSec,
+                     ready: ready)
         }
     }
 
@@ -591,8 +707,12 @@ final class FFmpegAudioPipeline {
 
     private func makeSource(url: URL,
                             headers: [String: String],
-                            smb: SMBMediaDescriptor? = nil)
+                            smb: SMBMediaDescriptor? = nil,
+                            streamStartSec: Double? = nil)
         -> MediaByteSource? {
+        if streamStartSec != nil {
+            return StreamByteSource(url: url, headers: headers)
+        }
         // SMB: descriptor handed over directly (config/share/
         // path/size from the playlist item), never re-parsed
         // from the smb:// URL VLC received.
@@ -611,8 +731,11 @@ final class FFmpegAudioPipeline {
 
     private func run(url: URL, headers: [String: String], gen: Int,
                      smb: SMBMediaDescriptor? = nil,
+                     streamStartSec: Double? = nil,
                      ready: @escaping (Bool) -> Void) {
-        guard let source = makeSource(url: url, headers: headers, smb: smb) else {
+        guard let source = makeSource(url: url, headers: headers,
+                                      smb: smb,
+                                      streamStartSec: streamStartSec) else {
             AppLog.write("player", "ffmpeg audio open failed no-source scheme=\(url.scheme ?? "?") file=\(url.lastPathComponent)")
             ready(false)
             return
@@ -723,7 +846,7 @@ final class FFmpegAudioPipeline {
         let startOffset = stream.pointee.start_time != Int64.min
             ? Double(stream.pointee.start_time) * tb : 0
         AppLog.write("player",
-            "ffmpeg audio open ok codec=\(codecpar.pointee.codec_id.rawValue) rate=\(codecCtx.pointee.sample_rate) channels=\(codecCtx.pointee.ch_layout.nb_channels) file=\(url.lastPathComponent)")
+            "ffmpeg audio open ok codec=\(codecpar.pointee.codec_id.rawValue) rate=\(codecCtx.pointee.sample_rate) channels=\(codecCtx.pointee.ch_layout.nb_channels) file=\(url.lastPathComponent)\(streamStartSec.map { " streamStartSec=\(String(format: "%.1f", $0))" } ?? "")")
         if isStopped(gen: gen) {
             AppLog.write("player", "ffmpeg audio stale open dropped gen=\(gen) file=\(url.lastPathComponent)")
             var c: UnsafeMutablePointer<AVCodecContext>? = codecCtx
@@ -805,7 +928,8 @@ final class FFmpegAudioPipeline {
                     _ = avcodec_send_packet(codecCtx, nil)
                     var noDiscard: Double? = nil
                     drain(codecCtx: codecCtx, frame: frame!, tb: tb,
-                          startOffset: startOffset, swr: &swr,
+                          startOffset: startOffset,
+                          ptsOffset: streamStartSec ?? 0, swr: &swr,
                           outLayout: &outLayout,
                           accum: &pcmAccum, startPTS: &pcmStartPTS,
                           discardBefore: &noDiscard)
@@ -823,7 +947,8 @@ final class FFmpegAudioPipeline {
                 continue
             }
             drain(codecCtx: codecCtx, frame: frame!, tb: tb,
-                  startOffset: startOffset, swr: &swr,
+                  startOffset: startOffset,
+                  ptsOffset: streamStartSec ?? 0, swr: &swr,
                   outLayout: &outLayout,
                   accum: &pcmAccum, startPTS: &pcmStartPTS,
                   discardBefore: &discardBefore)
@@ -836,6 +961,7 @@ final class FFmpegAudioPipeline {
     private func drain(codecCtx: UnsafeMutablePointer<AVCodecContext>,
                        frame: UnsafeMutablePointer<AVFrame>,
                        tb: Double, startOffset: Double,
+                       ptsOffset: Double = 0,
                        swr: inout OpaquePointer?,
                        outLayout: inout AVChannelLayout,
                        accum: inout Data, startPTS: inout Double?,
@@ -846,8 +972,12 @@ final class FFmpegAudioPipeline {
             let ptsRaw = frame.pointee.best_effort_timestamp != Int64.min
                 ? frame.pointee.best_effort_timestamp
                 : frame.pointee.pts
+            // Stream mode: ADTS timestamps start at 0 for a
+            // segment extracted at startSec; ptsOffset puts
+            // them back on the video timeline (protocol 0.3:
+            // 字幕时间加 startSec 还原).
             let framePTS = ptsRaw != Int64.min && tb > 0
-                ? Double(ptsRaw) * tb - startOffset : nil
+                ? Double(ptsRaw) * tb - startOffset + ptsOffset : nil
             if swr == nil {
                 var inLayout = frame.pointee.ch_layout
                 var newSwr: OpaquePointer?

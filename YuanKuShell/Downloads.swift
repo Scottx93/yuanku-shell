@@ -4,6 +4,7 @@ import PhotosUI
 import AVFoundation
 import WebKit
 import CryptoKit
+import LocalAuthentication
 
 // Build 49 (Scott 2026-12-24): video downloads (single + batch),
 // unified 文件 tab, Photos entry. Code only this round -- Scott
@@ -979,6 +980,15 @@ struct PhotosBrowserView: View {
     // added list was empty); added list shows first,
     // grid behind its collapse header.
     @State private var albumGridExpanded = false
+    // Build 81 (Scott 2026-12-25 「相册能访问隐藏相册吗」
+    // 「增加」): hidden smart album, full access only,
+    // collapsed entry below the album grid; optional
+    // Face ID lock before expanding.
+    @State private var hiddenAssets: [PHAsset] = []
+    @State private var hiddenExpanded = false
+    @State private var hiddenUnlocked = false
+    @AppStorage("yuanku.hiddenAlbumFaceIDLock")
+    private var hiddenFaceIDLock = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -991,6 +1001,12 @@ struct PhotosBrowserView: View {
             addedSection
             if showAlbumContent {
                 albumContent
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+            if status == .authorized {
+                hiddenSection
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -1134,6 +1150,8 @@ struct PhotosBrowserView: View {
             refreshAddedDocs()
         }
         .onDisappear {
+            hiddenExpanded = false
+            hiddenUnlocked = false
             if let changeObserver {
                 PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
                 self.changeObserver = nil
@@ -1264,6 +1282,139 @@ struct PhotosBrowserView: View {
         default:
             ProgressView("正在连接相册…")
                 .frame(maxWidth: .infinity, minHeight: 340)
+        }
+    }
+
+    /// Build 81: hidden album (smartAlbumAllHidden),
+    /// full access only -- limited access cannot see it
+    /// and the system picker never shows it. Collapsed
+    /// by default; optional Face ID lock gates expand.
+    /// Cells reuse PhotoAssetCell: tap plays, long-press
+    /// red delete-original menu, same as the album grid.
+    @ViewBuilder
+    private var hiddenSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    toggleHidden()
+                } label: {
+                    HStack {
+                        Image(systemName: "eye.slash")
+                            .font(.subheadline.weight(.semibold))
+                        Text("隐藏相册（\(hiddenAssets.count)）")
+                            .font(.headline)
+                        Spacer()
+                        Image(systemName: hiddenExpanded
+                              ? "chevron.up" : "chevron.down")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    toggleHiddenLock()
+                } label: {
+                    Image(systemName: hiddenFaceIDLock
+                          ? "lock.fill" : "lock.open")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(hiddenFaceIDLock
+                    ? "关闭隐藏相册 Face ID 锁"
+                    : "开启隐藏相册 Face ID 锁")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            if !hiddenExpanded {
+                Text(hiddenFaceIDLock
+                     ? "已开启 Face ID 锁，点开验证后浏览隐藏相册视频。"
+                     : "点开浏览隐藏相册视频；点锁图标可开启 Face ID 锁。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            } else if hiddenAssets.isEmpty {
+                Text("隐藏相册里没有视频。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3),
+                                    GridItem(.flexible(), spacing: 3)],
+                          spacing: 3) {
+                    ForEach(hiddenAssets, id: \.localIdentifier) { asset in
+                        PhotoAssetCell(asset: asset,
+                                       loading: loadingID == asset.localIdentifier,
+                                       onTap: { play(asset) },
+                                       onLongPress: {
+                                           menuAsset = asset
+                                       })
+                    }
+                }
+                .padding(3)
+            }
+        }
+    }
+
+    private func toggleHidden() {
+        if hiddenExpanded {
+            hiddenExpanded = false
+            return
+        }
+        if hiddenFaceIDLock && !hiddenUnlocked {
+            authenticateHidden { ok in
+                if ok {
+                    hiddenUnlocked = true
+                    hiddenExpanded = true
+                }
+            }
+        } else {
+            hiddenExpanded = true
+        }
+    }
+
+    private func toggleHiddenLock() {
+        if hiddenFaceIDLock {
+            // Turning the lock off requires auth first.
+            if hiddenUnlocked {
+                hiddenFaceIDLock = false
+            } else {
+                authenticateHidden { ok in
+                    if ok {
+                        hiddenUnlocked = true
+                        hiddenFaceIDLock = false
+                    }
+                }
+            }
+        } else {
+            hiddenFaceIDLock = true
+            hiddenExpanded = false
+            hiddenUnlocked = false
+            AppLog.write("photos", "hidden faceid lock on")
+        }
+    }
+
+    private func authenticateHidden(
+        _ done: @escaping (Bool) -> Void) {
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(
+            .deviceOwnerAuthentication, error: &err) else {
+            errorText = "此设备无法使用 Face ID / 密码验证"
+            done(false)
+            return
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication,
+                           localizedReason: "解锁隐藏相册") {
+            ok, _ in
+            Task { @MainActor in
+                AppLog.write("photos",
+                    "hidden auth ok=\(ok)")
+                if !ok { errorText = "验证未通过" }
+                done(ok)
+            }
         }
     }
 
@@ -1502,11 +1653,37 @@ struct PhotosBrowserView: View {
             var out: [PHAsset] = []
             out.reserveCapacity(result.count)
             result.enumerateObjects { asset, _, _ in out.append(asset) }
+            // Build 81: hidden album videos (full access
+            // only; main fetch excludes hidden by default).
+            var hidden: [PHAsset] = []
+            if PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                == .authorized {
+                let cols = PHAssetCollection.fetchAssetCollections(
+                    with: .smartAlbum,
+                    subtype: .smartAlbumAllHidden, options: nil)
+                if let col = cols.firstObject {
+                    let ho = PHFetchOptions()
+                    ho.includeHiddenAssets = true
+                    ho.predicate = NSPredicate(
+                        format: "mediaType == %d",
+                        PHAssetMediaType.video.rawValue)
+                    ho.sortDescriptors = [
+                        NSSortDescriptor(key: "creationDate",
+                                         ascending: false)
+                    ]
+                    let hr = PHAsset.fetchAssets(in: col, options: ho)
+                    hidden.reserveCapacity(hr.count)
+                    hr.enumerateObjects { asset, _, _ in
+                        hidden.append(asset)
+                    }
+                }
+            }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             await MainActor.run {
                 assets = out
+                hiddenAssets = hidden
                 AppLog.write("photos",
-                             "videos=\(out.count) fetchMs=\(ms)")
+                    "videos=\(out.count) hidden=\(hidden.count) fetchMs=\(ms)")
             }
         }
     }

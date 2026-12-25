@@ -53,7 +53,7 @@ targets:
       properties:
         CFBundleDisplayName: 源库
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "80"
+        CFBundleVersion: "81"
         CFBundleName: 源库
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -91,6 +91,7 @@ targets:
                 - srt
                 - vtt
         NSPhotoLibraryUsageDescription: 浏览和播放相册里的视频
+        NSFaceIDUsageDescription: 解锁隐藏相册
         # Build 68: suppress iOS automatic limited-access
         # alert (选取更多照片/保留目前所选范围) shown when
         # the grid accesses the library under limited

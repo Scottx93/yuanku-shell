@@ -65,6 +65,11 @@ final class LiveTranslateController: ObservableObject {
     @Published var audioReceived = false
     @Published var speechDetected = false
     private var autoRetried = false
+    /// Build 81: startup checks that found no PCM yet
+    /// (FFmpeg still opening / stream still connecting).
+    /// Rechecked instead of one-shot timing out, so the
+    /// ready-waiting state still lands when audio arrives.
+    private var startupAudioWaits = 0
     /// Auto self-correction: audio energy present but no result
     /// for >12s -> restart analyzer/tap. Unlimited (user: keep
     /// subtitles alive mid-video), but each restart tears down
@@ -382,6 +387,36 @@ final class LiveTranslateController: ObservableObject {
                     return
                 }
                 if !self.audioReceived {
+                    // Build 81: no PCM yet is the FFmpeg
+                    // open / audio-stream connect still in
+                    // flight (71s on a remote AVI, log
+                    // 2026-12-25 15:54), NOT a dead
+                    // recognizer -- restarting the analyzer
+                    // cannot fix it and the one-shot check
+                    // then never re-ran, so subtitles stayed
+                    // absent with no recovery. Wait and
+                    // recheck (10s x 9) until PCM lands;
+                    // energy/result flow then proceeds as
+                    // build 33. Only after ~90s with still
+                    // no audio fall through to the retry
+                    // hint below.
+                    self.startupAudioWaits += 1
+                    AppLog.write("subtitle", "startup waiting for audio wait=\(self.startupAudioWaits) energy=\(self.audioEnergyDetected)")
+                    if self.startupAudioWaits <= 9 {
+                        self.startupStage = "等待字幕音频…"
+                        let gen2 = self.generation
+                        Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: 10_000_000_000)
+                            await MainActor.run {
+                                guard let self, self.enabled,
+                                      self.generation == gen2,
+                                      self.original.isEmpty
+                                else { return }
+                                self.beginStartupWait()
+                            }
+                        }
+                        return
+                    }
                     self.startupStage = "未收到音频（视频未播放或音轨未接入）"
                 } else if !self.isReady {
                     self.startupStage = self.startupStage.isEmpty
@@ -819,7 +854,7 @@ final class LiveTranslateController: ObservableObject {
         }
         guard !enabled else { return }
         generation += 1
-        if !autoRecoverRestart { autoRecoverCount = 0; consecutiveAutoRecovers = 0; lastAutoRecoverAt = .distantPast; autoRetried = false }
+        if !autoRecoverRestart { autoRecoverCount = 0; consecutiveAutoRecovers = 0; lastAutoRecoverAt = .distantPast; autoRetried = false; startupAudioWaits = 0 }
         startedAt = Date()
         firstAudioAt = nil
         originalAudioEnd = -1
@@ -6079,6 +6114,28 @@ struct LivePlayerView: View {
     private var transcodeActive: Bool {
         effectiveQuality != "original" && isServerItem(item)
     }
+    /// Build 81: subtitle-audio stream template for
+    /// transcode playback. Server extracts 32kbps mono AAC
+    /// starting at __STARTSEC__ (protocol 0.3 /api/audio);
+    /// the engine substitutes the seek target and restarts
+    /// the stream on seek. Replaces FFmpeg opening the
+    /// original AVI over the slow link, which took 71s
+    /// before first PCM (log 2026-12-25 15:54: picture
+    /// playing, audio=false, energy=false, no subtitles).
+    /// Original tier / SMB / local keep the build-33
+    /// original-file pipeline untouched.
+    private func audioStreamTemplate(for it: PlaylistItem,
+                                     quality: String) -> String? {
+        guard quality != "original", isServerItem(it),
+              let rel = it.rel,
+              var comp = URLComponents(
+                url: it.url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        comp.path = "/api/audio"
+        comp.percentEncodedQuery =
+            "rel=\(encodedRelQuery(rel))&startSec=__STARTSEC__"
+        return comp.string
+    }
     /// Picture URL for a quality at a start position.
     /// Original = the file itself; tiers = server HLS
     /// transcode (protocol 0.5, VOD playlist + on-demand
@@ -6127,12 +6184,15 @@ struct LivePlayerView: View {
         if quality == "original" {
             vlcEngine.reloadPicture(url: vlcURL(for: item),
                                     startTime: current,
-                                    playing: playing)
+                                    playing: playing,
+                                    audioStreamTemplate: nil)
         } else {
             vlcEngine.reloadPicture(
                 url: pictureURL(for: item, quality: quality,
                                 startSec: current),
-                startTime: current, playing: playing)
+                startTime: current, playing: playing,
+                audioStreamTemplate: audioStreamTemplate(
+                    for: item, quality: quality))
             fetchTranscodeDuration()
         }
     }
@@ -11379,7 +11439,7 @@ struct LivePlayerView: View {
         // recognizer work; FFmpeg + recognition follow in the
         // background and subtitles catch up.
         if useVLC {
-            vlcEngine.sync(url: pictureURL(for: item, quality: effectiveQuality, startSec: 0), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item))
+            vlcEngine.sync(url: pictureURL(for: item, quality: effectiveQuality, startSec: 0), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item), audioStreamTemplate: audioStreamTemplate(for: item, quality: effectiveQuality))
             if transcodeActive { fetchTranscodeDuration() }
             maybeStartAutoNetTest()
         }
@@ -11427,7 +11487,7 @@ struct LivePlayerView: View {
             player?.pause() // single engine: AVPlayer never streams
             player?.isMuted = true
             player?.volume = 0
-            vlcEngine.sync(url: pictureURL(for: it, quality: effectiveQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it))
+            vlcEngine.sync(url: pictureURL(for: it, quality: effectiveQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it), audioStreamTemplate: audioStreamTemplate(for: it, quality: effectiveQuality))
             if transcodeActive { fetchTranscodeDuration() }
             maybeStartAutoNetTest()
         }

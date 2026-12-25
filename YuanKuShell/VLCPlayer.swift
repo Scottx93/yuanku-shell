@@ -248,6 +248,26 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// meanwhile were dropped, so audio started at 0
     /// against a picture at 2820 (same log).
     private var latestFFmpegSeekTarget: Double?
+    /// Build 81: server audio-stream template
+    /// ("/api/audio?rel=...&startSec=__STARTSEC__") for
+    /// transcode playback. Non-nil = subtitle audio comes
+    /// from server extraction at the seek target instead of
+    /// opening the original file over the slow link (71s
+    /// open, no PCM, log 2026-12-25 15:54). A seek restarts
+    /// the stream at the new startSec (debounced).
+    private var audioStreamTemplate: String?
+    private var restartSubtitleAudio: ((Double) -> Void)?
+    private var audioStreamRestartWork: DispatchWorkItem?
+    private func scheduleAudioStreamRestart(to seconds: Double) {
+        audioStreamRestartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.fallbackStopped else { return }
+            self.restartSubtitleAudio?(seconds)
+        }
+        audioStreamRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4,
+                                      execute: work)
+    }
     /// First raw clock seen inside the current expected
     /// window, and whether it has moved >1.5s from there.
     /// Grace expiry may only accept the real clock once it
@@ -497,7 +517,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// on the original timeline whatever quality plays.
     func sync(url: URL, time: Double, playing: Bool, rate: Float,
               smb: SMBMediaDescriptor? = nil,
-              audioURL: URL? = nil) {
+              audioURL: URL? = nil,
+              audioStreamTemplate: String? = nil) {
         if fallbackStopped {
             // Same video: fallback owns it, never restart VLC.
             // New video: explicit sync re-enters VLC mode.
@@ -529,6 +550,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             subtitleAudioBox.buffering = true
             seekTarget = nil; seekStage = 0
             latestFFmpegSeekTarget = max(time, 0)
+            self.audioStreamTemplate = audioStreamTemplate
+            restartSubtitleAudio = nil
+            audioStreamRestartWork?.cancel()
             // Resume/start position: authorized once, in
             // this load window only (build 42).
             jumpCorrections = []
@@ -568,7 +592,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// inside the original file exactly like a normal seek,
     /// so recognition/PTS handling is the build-33 path.
     func reloadPicture(url: URL, startTime: Double,
-                       playing: Bool) {
+                       playing: Bool,
+                       audioStreamTemplate: String? = nil) {
         guard !fallbackStopped else { return }
         let seconds = max(startTime, 0.5)
         pendingTime = seconds
@@ -619,7 +644,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if playing { player.play() } else { player.pause() }
         // Always: pendingSeek survives FFmpeg still opening.
         latestFFmpegSeekTarget = seconds
-        ffmpegAudio.seek(to: seconds)
+        if audioStreamTemplate != self.audioStreamTemplate {
+            // Mode change (original <-> transcode tier):
+            // restart subtitle audio in the new mode at the
+            // current position. Same template (tier->tier)
+            // keeps the running stream untouched.
+            self.audioStreamTemplate = audioStreamTemplate
+            scheduleAudioStreamRestart(to: seconds)
+        } else if audioStreamTemplate == nil {
+            ffmpegAudio.seek(to: seconds)
+        }
         AppLog.write("player",
             "vlc reload picture t=\(String(format: "%.1f", seconds)) quality-switch/seek transcode")
     }
@@ -690,7 +724,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // av_seek_frame on its own thread); it does not wait
         // for the picture to land.
         latestFFmpegSeekTarget = max(seconds, 0)
-        ffmpegAudio.seek(to: max(seconds, 0))
+        if audioStreamTemplate != nil {
+            // Stream mode: no in-file seek exists; restart
+            // server extraction at the target (debounced so
+            // scrub-release + ABR reload don't double-fire).
+            scheduleAudioStreamRestart(to: max(seconds, 0))
+        } else {
+            ffmpegAudio.seek(to: max(seconds, 0))
+        }
         lastSeekAt = Date()
         AppLog.write("player", "vlc seek target=\(String(format: "%.1f", seconds)) state=\(Self.stateName(player.state))")
     }
@@ -1387,10 +1428,24 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             var startFFmpeg: ((Int) -> Void)!
             startFFmpeg = { [weak self] attempt in
                 guard let self else { return }
+                let target = self.latestFFmpegSeekTarget ?? startAt
+                var streamURL: URL?
+                if let template = self.audioStreamTemplate {
+                    streamURL = URL(string: template.replacingOccurrences(
+                        of: "__STARTSEC__",
+                        with: String(format: "%.1f", max(target, 0))))
+                }
+                if let streamURL {
+                    AppLog.write("player",
+                        "ffmpeg audio stream startSec=\(String(format: "%.1f", target)) attempt=\(attempt)")
+                }
                 self.ffmpegAudio.start(
-                    url: audioURL ?? url, headers: headers,
-                    startTime: self.latestFFmpegSeekTarget ?? startAt,
-                    smb: self.pendingSMB) { [weak self] ok in
+                    url: streamURL ?? audioURL ?? url,
+                    headers: headers,
+                    startTime: target,
+                    smb: streamURL == nil ? self.pendingSMB : nil,
+                    streamStartSec: streamURL == nil ? nil : target
+                ) { [weak self] ok in
                     Task { @MainActor in
                         guard let self, self.currentURL == url,
                               !self.fallbackStopped else { return }
@@ -1479,6 +1534,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", Double(self.player.time.intValue) / 1000))")
                     }
                 }
+            }
+            // Build 81: seek/mode-change restarts subtitle
+            // audio through the same start path (fresh stream
+            // at the target, or original file when back on
+            // the original tier). Generation bump inside
+            // ffmpegAudio.start cancels the old stream.
+            self.restartSubtitleAudio = { [weak self] target in
+                guard let self, self.currentURL == url,
+                      !self.fallbackStopped else { return }
+                self.latestFFmpegSeekTarget = max(target, 0)
+                self.ffmpegActive = false
+                startFFmpeg(0)
             }
             // Build 50 gate: do not feed the recognizer
             // until the picture is truly playing. FFmpeg
