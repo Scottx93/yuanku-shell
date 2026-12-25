@@ -5273,6 +5273,13 @@ private struct FaceCapturePayload: Decodable {
     let actors: [String]
     let actorCandidates: [FaceActorCandidate]
 }
+private struct FaceFrameFetchItem: Decodable {
+    let t: Double
+    let ok: Bool
+    let b64: String?
+    let error: String?
+}
+
 private struct FaceCaptureSaveResult: Decodable {
     let ok: Bool
     let actors: [String]?
@@ -5564,8 +5571,8 @@ struct LivePlayerView: View {
     /// changes; saving reuses /api/video/edit +
     /// /api/photo + userdata photoOverrides.
     @State private var showFaceCapture = false
-    @State private var faceFrameImage: UIImage? = nil
-    @State private var faceCrops: [DetectedFaceCrop] = []
+    @State private var faceFrameCandidates:
+        [FaceFrameCandidate] = []
     @State private var faceCandidates:
         [FaceActorCandidate] = []
     @State private var faceCurrentActors: [String] = []
@@ -6689,8 +6696,7 @@ struct LivePlayerView: View {
             }
             if showFaceCapture {
                 FaceCapturePanel(
-                    frame: faceFrameImage,
-                    faces: faceCrops,
+                    frames: faceFrameCandidates,
                     candidates: faceCandidates,
                     currentActors: faceCurrentActors,
                     defaultRegion: item.region ?? "asia",
@@ -12012,8 +12018,7 @@ struct LivePlayerView: View {
         faceCaptureSeq += 1
         let seq = faceCaptureSeq
         let time = max(0, current)
-        faceFrameImage = nil
-        faceCrops = []
+        faceFrameCandidates = []
         faceCandidates = []
         faceCurrentActors = item.actors
         faceMessage = ""
@@ -12067,52 +12072,134 @@ struct LivePlayerView: View {
                 faceCandidates = payload.actorCandidates
                 faceCurrentActors = payload.actors
 
+                // Build 72 auto-clearest: grab candidate
+                // frames around the paused moment through
+                // the existing /api/cover/frame preview
+                // endpoint (no server change), detect +
+                // sharpness-score every face on device,
+                // and let the panel pre-select the
+                // sharpest. 13 points, +-3s; times are
+                // clamped/deduped here, fetches run 4-way
+                // parallel in the page.
+                let offsets = [-3.0, -2.4, -1.8, -1.2,
+                               -0.8, -0.4, 0.0, 0.4, 0.8,
+                               1.2, 1.8, 2.4, 3.0]
+                var seenTimes = Set<Int>()
+                var candidateTimes: [Double] = []
+                for offset in offsets {
+                    var t = max(0, time + offset)
+                    if duration > 1 {
+                        t = min(t, max(0, duration - 0.5))
+                    }
+                    let key = Int((t * 100).rounded())
+                    if seenTimes.insert(key).inserted {
+                        candidateTimes.append(t)
+                    }
+                }
+                let timesCsv = candidateTimes
+                    .map { String(format: "%.2f", $0) }
+                    .joined(separator: ",")
                 let frameJS = """
-                const r = await fetch(
-                  '/api/cover/frame?rel='
-                    + encodeURIComponent(rel) + '&t=' + t);
-                if (!r.ok) {
-                  const j = await r.json().catch(() => ({}));
-                  return 'error ' + ((j && j.error) || r.status);
+                const times = timesCsv.split(',')
+                  .map(x => parseFloat(x));
+                const results = new Array(times.length);
+                let next = 0;
+                async function worker() {
+                  while (next < times.length) {
+                    const i = next++;
+                    const t = times[i];
+                    try {
+                      const r = await fetch(
+                        '/api/cover/frame?rel='
+                          + encodeURIComponent(rel)
+                          + '&t=' + t);
+                      if (!r.ok) {
+                        const j = await r.json()
+                          .catch(() => ({}));
+                        results[i] = {t: t, ok: false,
+                          error: String(
+                            (j && j.error) || r.status)};
+                        continue;
+                      }
+                      const buf = new Uint8Array(
+                        await r.arrayBuffer());
+                      let bin = '';
+                      for (let k = 0; k < buf.length;
+                           k += 8192) {
+                        bin += String.fromCharCode.apply(
+                          null, buf.subarray(k, k + 8192));
+                      }
+                      results[i] = {t: t, ok: true,
+                        b64: btoa(bin)};
+                    } catch (e) {
+                      results[i] = {t: t, ok: false,
+                        error: String(e)};
+                    }
+                  }
                 }
-                const buf = new Uint8Array(
-                  await r.arrayBuffer());
-                let bin = '';
-                for (let i = 0; i < buf.length; i += 8192) {
-                  bin += String.fromCharCode.apply(
-                    null, buf.subarray(i, i + 8192));
-                }
-                return 'ok ' + btoa(bin);
+                await Promise.all([worker(), worker(),
+                                   worker(), worker()]);
+                return JSON.stringify(results);
                 """
                 let out = try await bridge.eval(
                     frameJS,
-                    arguments: ["rel": rel, "t": time])
+                    arguments: ["rel": rel,
+                                "timesCsv": timesCsv])
                 guard seq == faceCaptureSeq,
                       showFaceCapture else { return }
-                guard out.hasPrefix("ok "),
-                      let data = Data(base64Encoded:
-                        String(out.dropFirst(3))),
-                      let image = UIImage(data: data)
-                else {
+                let fetched = out.data(using: .utf8).flatMap {
+                    try? JSONDecoder().decode(
+                        [FaceFrameFetchItem].self, from: $0)
+                } ?? []
+                var candidates: [FaceFrameCandidate] = []
+                var firstError = ""
+                for (index, item) in fetched.enumerated() {
+                    guard item.ok, let b64 = item.b64,
+                          let data = Data(base64Encoded: b64),
+                          let image = UIImage(data: data)
+                    else {
+                        if firstError.isEmpty {
+                            firstError = item.error ?? ""
+                        }
+                        continue
+                    }
+                    let offset = item.t - time
+                    let crops = (try? await FaceCaptureProcessor
+                        .detectFaces(
+                            in: image, frameOffset: offset,
+                            idBase: index * 100)) ?? []
+                    guard seq == faceCaptureSeq,
+                          showFaceCapture else { return }
+                    candidates.append(FaceFrameCandidate(
+                        id: index, offset: offset,
+                        time: item.t, image: image,
+                        faces: crops))
+                }
+                guard !candidates.isEmpty else {
                     faceLoading = false
-                    faceMessage = out.hasPrefix("error ")
-                        ? "取当前帧失败：\(String(out.dropFirst(6)))"
-                        : "取当前帧失败，请换一个暂停位置再试。"
+                    faceMessage = firstError.isEmpty
+                        ? "取当前帧失败，请换一个暂停位置再试。"
+                        : "取当前帧失败：\(firstError)"
                     return
                 }
-                faceFrameImage = image
-                let crops = try await FaceCaptureProcessor
-                    .detectFaces(in: image)
-                guard seq == faceCaptureSeq,
-                      showFaceCapture else { return }
-                faceCrops = crops
+                faceFrameCandidates = candidates
                 faceLoading = false
-                faceMessage = crops.isEmpty
-                    ? "这一帧没有检测到人脸。"
-                    : "检测到 \(crops.count) 张人脸，请选择要绑定的那张。"
+                let faceTotal = candidates
+                    .reduce(0) { $0 + $1.faces.count }
+                let best = candidates
+                    .filter { !$0.faces.isEmpty }
+                    .max { $0.bestSharpness
+                        < $1.bestSharpness }
+                if let best {
+                    faceMessage =
+                        "已在暂停点 ±3 秒的 \(candidates.count) 帧里自动选最清晰帧（\(best.offsetLabel)），可手动切换候选帧。"
+                } else {
+                    faceMessage =
+                        "暂停点 ±3 秒的 \(candidates.count) 帧里都没有检测到人脸。"
+                }
                 AppLog.write(
                     "player",
-                    "face capture detected=\(crops.count) t=\(time) rel=\(rel)")
+                    "face capture frames=\(candidates.count) faces=\(faceTotal) bestOffset=\(best?.offset ?? -999) bestScore=\(best?.bestSharpness ?? 0) t=\(time) rel=\(rel)")
             } catch {
                 guard seq == faceCaptureSeq else { return }
                 faceLoading = false
