@@ -341,6 +341,14 @@ final class LiveTranslateController: ObservableObject {
                     let now = Date()
                     let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
                     guard let sinceResult = self.noResultElapsed else { return false }
+                    // Build 82: before the first result, energy
+                    // without detected speech gets the startup
+                    // ~20s grace (quiet intro), so the 12s stall
+                    // watchdog must not pre-empt it.
+                    if self.lastResultAt == .distantPast,
+                       !self.speechDetected, sinceResult < 20 {
+                        return false
+                    }
                     return energyRecent && sinceResult > 12
                 }
                 if shouldRecover {
@@ -390,12 +398,39 @@ final class LiveTranslateController: ObservableObject {
                 AppLog.write("subtitle", "startup check ready=\(self.isReady) audio=\(self.audioReceived) speech=\(self.speechDetected) stage=\(self.startupStage)")
                 if self.isReady && self.audioReceived && !self.speechDetected {
                     if self.audioEnergyDetected {
-                        // Audio energy is present but the analyzer
-                        // produced nothing in 8s: pipeline is stuck
-                        // (seen after pregeneration / stale prepared
-                        // analyzer), not silence. Restart (unlimited,
-                        // exponential-cooldown-paced: the first retry
-                        // is prompt, repeats back off to 60s).
+                        // Build 82 (Scott 2026-12-25 17:05 log):
+                        // energy without detected speech may just
+                        // be a quiet/music intro (13s before the
+                        // first speech), not a stuck pipeline.
+                        // Wait until ~20s of actual audio before
+                        // judging; speech-detected-but-no-result
+                        // keeps the fast ~8s recovery below.
+                        let elapsed = self.noResultElapsed ?? 0
+                        if elapsed < 20 {
+                            AppLog.write("subtitle", "startup waiting for speech elapsedSec=\(String(format: "%.1f", elapsed))")
+                            let gen2 = self.generation
+                            let remain = 20 - elapsed
+                            Task { [weak self] in
+                                try? await Task.sleep(nanoseconds: UInt64(remain * 1_000_000_000))
+                                await MainActor.run {
+                                    guard let self, self.enabled,
+                                          self.generation == gen2,
+                                          self.original.isEmpty,
+                                          !self.probingLanguage,
+                                          self.isReady, self.audioReceived,
+                                          !self.speechDetected,
+                                          self.audioEnergyDetected
+                                    else { return }
+                                    self.autoRecover(reason: "startup-no-result")
+                                }
+                            }
+                            return
+                        }
+                        // ~20s of audio energy, still no speech
+                        // or result: pipeline is stuck (seen
+                        // after pregeneration / stale prepared
+                        // analyzer). Restart (unlimited,
+                        // exponential-cooldown-paced).
                         self.autoRecover(reason: "startup-no-result")
                         return
                     }
