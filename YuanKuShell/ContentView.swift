@@ -3095,8 +3095,18 @@ struct ServerSettingsView: View {
 struct IdentifiedURL: Identifiable { let url: URL; var id: String { url.absoluteString } }
 
 struct PlaylistItem: Identifiable, Equatable {
-    let url: URL
+    // var (not let): album playlist items start as
+    // yuanku-photo:// placeholders and the player
+    // backfills the resolved file URL on first open.
+    var url: URL
     var title: String
+    /// Build 82 album swipe: PHAsset localIdentifier
+    /// for album-grid items. Non-nil + yuanku-photo://
+    /// url = not yet resolved; the player lazily
+    /// requestAVAssets it on switch instead of the
+    /// grid resolving hundreds of iCloud originals
+    /// up front.
+    var photoAssetID: String? = nil
     /// "asia" / "west" from the web page (actor/studio classification
     /// first, folder fallback); drives default translation language.
     var region: String? = nil

@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import PhotosUI
+import Photos
 import AVFoundation
 import AVKit
 import MediaToolbox
@@ -98,6 +99,22 @@ final class LiveTranslateController: ObservableObject {
     private var lastResultAt = Date.distantPast
     private var lastEnergyAt = Date.distantPast
     private var startedAt = Date.distantPast
+    /// Elapsed no-result time for stall/stream-ended recovery.
+    /// Once a result exists it runs from that result; before
+    /// the first result it runs from the first PCM buffer, so
+    /// picture-gate / audio-connect waiting before any audio
+    /// cannot consume the no-result budget (build 81 log
+    /// 2026-12-25 16:48: 5.7s gate wait + 8.1s audio was
+    /// counted as 15.2s and stall-recovered early). nil while
+    /// no audio has arrived: no-result recovery must not fire
+    /// yet (startup waiting-for-audio owns that phase).
+    private var noResultElapsed: TimeInterval? {
+        if lastResultAt != .distantPast {
+            return Date().timeIntervalSince(lastResultAt)
+        }
+        guard let firstAudioAt else { return nil }
+        return Date().timeIntervalSince(firstAudioAt)
+    }
     private var stallWatchdogTask: Task<Void, Never>?
     @Published var audioEnergyDetected = false
     private weak var lastPlayer: AVPlayer?
@@ -269,7 +286,9 @@ final class LiveTranslateController: ObservableObject {
                     guard self.enabled, self.generation == gen else { return }
                     if !hardError {
                         let now = Date()
-                        let sinceResult = now.timeIntervalSince(max(self.lastResultAt, self.startedAt))
+                        // -1 = no audio yet: never revalidate
+                        // into a no-result recovery.
+                        let sinceResult = self.noResultElapsed ?? -1
                         let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
                         guard sinceResult > 12, energyRecent else {
                             AppLog.write("subtitle", "auto-recover deferred cancelled reason=\(reason) sinceResultSec=\(String(format: "%.1f", sinceResult)) energyRecent=\(energyRecent)")
@@ -285,7 +304,7 @@ final class LiveTranslateController: ObservableObject {
         autoRecoverCount += 1
         consecutiveAutoRecovers += 1
         let lang = sourceLang
-        AppLog.write("subtitle", "auto-recover reason=\(reason) count=\(autoRecoverCount) consecutive=\(consecutiveAutoRecovers) nextCooldownSec=\(Int(autoRecoverCooldown)) lang=\(lang) ready=\(isReady) audio=\(audioReceived) energy=\(audioEnergyDetected) speech=\(speechDetected) sinceResultMs=\(Int(Date().timeIntervalSince(max(lastResultAt, startedAt)) * 1000))")
+        AppLog.write("subtitle", "auto-recover reason=\(reason) count=\(autoRecoverCount) consecutive=\(consecutiveAutoRecovers) nextCooldownSec=\(Int(autoRecoverCooldown)) lang=\(lang) ready=\(isReady) audio=\(audioReceived) energy=\(audioEnergyDetected) speech=\(speechDetected) sinceResultMs=\(noResultElapsed.map { Int($0 * 1000) } ?? -1)")
         stop()
         // Keep buffering VLC audio during the restart pause so
         // speech in the gap is replayed, not lost.
@@ -321,8 +340,8 @@ final class LiveTranslateController: ObservableObject {
                           self.audioEnergyDetected else { return false }
                     let now = Date()
                     let energyRecent = now.timeIntervalSince(self.lastEnergyAt) < 6
-                    let reference = max(self.lastResultAt, self.startedAt)
-                    return energyRecent && now.timeIntervalSince(reference) > 12
+                    guard let sinceResult = self.noResultElapsed else { return false }
+                    return energyRecent && sinceResult > 12
                 }
                 if shouldRecover {
                     await MainActor.run { self?.autoRecover(reason: "stall-no-result") }
@@ -1523,7 +1542,9 @@ final class LiveTranslateController: ObservableObject {
                         try? await Task.sleep(nanoseconds: 8_000_000_000)
                         await MainActor.run {
                             guard let self, self.enabled, self.generation == gen else { return }
-                            let sinceResult = Date().timeIntervalSince(max(self.lastResultAt, self.startedAt))
+                            // -1 = no audio yet: stream-ended
+                            // alone must not recover before PCM.
+                            let sinceResult = self.noResultElapsed ?? -1
                             let energyRecent = Date().timeIntervalSince(self.lastEnergyAt) < 6
                             if sinceResult > 10 && energyRecent {
                                 self.autoRecover(reason: "analyzer-stream-ended-delayed")
@@ -5419,6 +5440,17 @@ struct LivePlayerView: View {
     var playlist: [PlaylistItem] = []
     var bridge: WebBridge? = nil
     @State private var index = 0
+    // Build 82 album swipe: album-grid neighbours
+    // arrive as yuanku-photo:// placeholders (only
+    // the tapped asset was resolved in the grid).
+    // Switching onto one lazily requestAVAssets it;
+    // resolved URLs backfill here so swiping back
+    // is instant. Generation + target index guard
+    // rapid swipes: only the last target loads.
+    @State private var photoResolvedURLs: [String: URL] = [:]
+    @State private var photoResolveGeneration = 0
+    @State private var photoResolvingIndex: Int? = nil
+    @State private var photoRequestID: PHImageRequestID? = nil
     @State private var showReport = false
     @State private var reportIssue = "无法播放"
     @State private var reportNote = ""
@@ -6028,7 +6060,27 @@ struct LivePlayerView: View {
     @State private var warmTranslationLang: String? = nil
 
     private var items: [PlaylistItem] {
-        playlist.isEmpty ? [PlaylistItem(url: url, title: url.lastPathComponent)] : playlist
+        let base = playlist.isEmpty
+            ? [PlaylistItem(url: url, title: url.lastPathComponent)]
+            : playlist
+        guard !photoResolvedURLs.isEmpty else { return base }
+        return base.map { it in
+            guard let id = it.photoAssetID,
+                  let resolved = photoResolvedURLs[id],
+                  it.url.scheme == "yuanku-photo"
+            else { return it }
+            var copy = it
+            copy.url = resolved
+            return copy
+        }
+    }
+    /// Album item whose real file URL is not known
+    /// yet; never hand its placeholder to VLC,
+    /// FFmpeg, precache or resolution probes.
+    private func isPhotoPlaceholder(
+        _ it: PlaylistItem) -> Bool {
+        it.photoAssetID != nil
+            && it.url.scheme == "yuanku-photo"
     }
     private var item: PlaylistItem { items[min(max(index, 0), items.count - 1)] }
     private func fmt(_ s: Double) -> String {
@@ -6671,6 +6723,26 @@ struct LivePlayerView: View {
                         .padding(.horizontal, 24).padding(.bottom, bottomInset + PlayerChrome.errorBottom)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
+            }
+            if photoResolvingIndex != nil {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.white)
+                            .scaleEffect(0.85)
+                        Text("正在打开相册视频…")
+                            .font(.footnote)
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(.black.opacity(PlayerChrome.overlayOpacity), in: Capsule())
+                    .padding(.bottom, bottomInset + PlayerChrome.errorBottom)
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+                .allowsHitTesting(false)
             }
             if infoToastVisible {
                 // Build 56 fix: Divider has no intrinsic height,
@@ -8141,6 +8213,11 @@ struct LivePlayerView: View {
                             showVideoDetail = true
                         }
                     }
+                    // 报告问题 posts to the server repair
+                    // queue keyed by rel; album/local/SMB
+                    // items have no rel, so the row is
+                    // hidden rather than faking a submit.
+                    if item.rel != nil {
                     optionRow(icon: "exclamationmark.bubble",
                               title: "报告问题",
                               chevron: true) {
@@ -8148,6 +8225,7 @@ struct LivePlayerView: View {
                         withAnimation(chromeAnimation) {
                             showReport = true
                         }
+                    }
                     }
                 }
                 .padding(.bottom, 8)
@@ -8293,8 +8371,11 @@ struct LivePlayerView: View {
                             tapHaptic()
                             closeOptionPanel()
                             if i != index {
-                                rememberCurrent()
-                                index = i; load(it)
+                                switchTo(i)
+                            } else if isPhotoPlaceholder(it),
+                                      photoResolvingIndex == nil {
+                                // Retry a failed album open.
+                                switchTo(i, force: true)
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -8835,7 +8916,9 @@ struct LivePlayerView: View {
                                  ? "路径" : "文件")
                                 .foregroundColor(.secondary)
                             Text(item.rel ?? item.smbPath
-                                 ?? item.url.lastPathComponent)
+                                 ?? (item.photoAssetID != nil
+                                     ? item.title
+                                     : item.url.lastPathComponent))
                                 .font(.footnote)
                                 .lineLimit(nil)
                                 .fixedSize(horizontal: false,
@@ -10995,6 +11078,13 @@ struct LivePlayerView: View {
     }
     private var pregenVideoID: String {
         if let rel = item.rel { return "rel:" + rel }
+        // Album items: stable localIdentifier key --
+        // the resolved Photos file URL can change
+        // between opens, the placeholder must never
+        // key a subtitle track.
+        if let id = item.photoAssetID {
+            return "photo:" + id
+        }
         if let id = item.smbServerID, let share = item.smbShare, let path = item.smbPath {
             return "smb:\(id.uuidString)|\(share)|\(path)"
         }
@@ -11043,6 +11133,10 @@ struct LivePlayerView: View {
     /// When the track lands, completedRevision loads it here if
     /// this video is still open.
     private func startPregen(hold: Bool, force: Bool) {
+        if isPhotoPlaceholder(item) {
+            waitHint = "正在打开相册视频，稍后再生成字幕"
+            return
+        }
         // Never generate against the filename guess while the
         // audio probe has not locked the language yet.
         if controller.probingLanguage {
@@ -11458,6 +11552,14 @@ struct LivePlayerView: View {
         loadRating()
     }
     private func load(_ it: PlaylistItem) {
+        // Album placeholder: resolve first, load after.
+        // switchTo normally routes these, this guards
+        // any other caller from feeding yuanku-photo://
+        // to VLC/FFmpeg.
+        if isPhotoPlaceholder(it) {
+            resolvePhotoItem(at: index)
+            return
+        }
         // Manual language override ends on swipe/episode change;
         // manual off stays off for the whole player session.
         // Audio-probe lock is per-video too: next video re-probes.
@@ -11516,11 +11618,18 @@ struct LivePlayerView: View {
         // fetching in VLC mode; warm-up below still runs.
         if cache.isEnabled && !useVLC {
             var keep: Set<URL> = [item.url]
-            if items.indices.contains(index + 1) {
+            // Album placeholders are not files: never
+            // precache a yuanku-photo:// URL (and do
+            // not let it evict a resolved neighbour's
+            // stop position). Resolved neighbours map
+            // to real URLs in items and warm normally.
+            if items.indices.contains(index + 1),
+               !isPhotoPlaceholder(items[index + 1]) {
                 keep.insert(items[index + 1].url)
                 cache.prepareNext(url: items[index + 1].url)
             }
-            if items.indices.contains(index - 1) {
+            if items.indices.contains(index - 1),
+               !isPhotoPlaceholder(items[index - 1]) {
                 keep.insert(items[index - 1].url)
                 cache.preparePrevious(url: items[index - 1].url, duration: duration)
             }
@@ -12115,11 +12224,116 @@ struct LivePlayerView: View {
     private func step(_ delta: Int) {
         let next = index + delta
         guard items.indices.contains(next) else { return }
-        rememberCurrent()
-        index = next; load(items[next])
+        switchTo(next)
+    }
+    /// One switch path for swipe / 下一集 / 选集, album
+    /// and library alike. Real items load at once;
+    /// album placeholders resolve lazily with a
+    /// loading pill. Rapid switches: generation
+    /// bumps and the previous PhotoKit request is
+    /// cancelled, so only the last target loads --
+    /// a stale completion only backfills its URL.
+    private func switchTo(_ target: Int,
+                          force: Bool = false) {
+        guard items.indices.contains(target) else { return }
+        guard force || target != index else { return }
+        if photoResolvingIndex == nil {
+            rememberCurrent()
+        }
+        index = target
+        photoResolveGeneration += 1
+        if let rid = photoRequestID {
+            PHImageManager.default()
+                .cancelImageRequest(rid)
+            photoRequestID = nil
+        }
+        let it = items[target]
+        if isPhotoPlaceholder(it) {
+            resolvePhotoItem(at: target)
+        } else {
+            photoResolvingIndex = nil
+            load(it)
+        }
+    }
+    private func resolvePhotoItem(at target: Int) {
+        guard items.indices.contains(target) else { return }
+        let it = items[target]
+        guard let assetID = it.photoAssetID else { return }
+        photoResolveGeneration += 1
+        let generation = photoResolveGeneration
+        photoResolvingIndex = target
+        playbackError = ""
+        // Stop the previous video: index/title already
+        // point at the target, so its picture, sound
+        // and subtitles must not keep running under
+        // the new title while the original downloads.
+        if controller.enabled { controller.stop() }
+        controller.clearSubtitles()
+        lastSent = ""
+        player?.pause()
+        vlcEngine.stop()
+        isPlaying = false
+        current = 0; scrubValue = 0; duration = 0
+        showControls = true
+        AppLog.write("player",
+            "photo resolve start index=\(target)/\(items.count)")
+        guard let asset = PHAsset.fetchAssets(
+            withLocalIdentifiers: [assetID],
+            options: nil).firstObject else {
+            photoResolvingIndex = nil
+            playbackError =
+                "相册视频打开失败：找不到这个视频，可上下滑动切换其他视频"
+            AppLog.write("player", "photo resolve missing asset")
+            return
+        }
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        photoRequestID = PHImageManager.default()
+            .requestAVAsset(forVideo: asset,
+                            options: options) {
+                avAsset, _, info in
+                Task { @MainActor in
+                    let isCurrent =
+                        generation == photoResolveGeneration
+                        && index == target
+                    if let urlAsset = avAsset as? AVURLAsset {
+                        // Backfill even when stale, so
+                        // swiping back later is instant;
+                        // only the current target loads.
+                        photoResolvedURLs[assetID] =
+                            urlAsset.url
+                        guard isCurrent else {
+                            AppLog.write("player",
+                                "photo resolve stale dropped index=\(target)")
+                            return
+                        }
+                        photoRequestID = nil
+                        photoResolvingIndex = nil
+                        AppLog.write("player",
+                            "photo resolve ok index=\(target)/\(items.count)")
+                        load(items[target])
+                    } else {
+                        guard isCurrent else { return }
+                        photoRequestID = nil
+                        photoResolvingIndex = nil
+                        isPlaying = false
+                        let err = info?[PHImageErrorKey]
+                            as? Error
+                        playbackError = "相册视频打开失败"
+                            + (err.map {
+                                "：\($0.localizedDescription)"
+                              } ?? "")
+                            + "，可上下滑动切换其他视频"
+                        AppLog.write("player",
+                            "photo resolve failed index=\(target)")
+                    }
+                }
+            }
     }
     private func rememberCurrent() {
-        guard let player else { return }
+        guard let player,
+              !isPhotoPlaceholder(item) else { return }
         PlayerPrecacheManager.shared.remember(
             item: player.currentItem, url: item.url,
             position: useVLC ? current : player.currentTime().seconds)
@@ -12131,6 +12345,9 @@ struct LivePlayerView: View {
         pregenManager.enterPiP()
     }
     private func togglePlay() {
+        // Album original still resolving: nothing to
+        // play/pause yet, load() starts it on arrival.
+        guard photoResolvingIndex == nil else { return }
         guard let player else { return }
         if waitingForSubtitles {
             AppLog.write("subtitle", "wait released: manual play")
@@ -12151,7 +12368,7 @@ struct LivePlayerView: View {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
         }
     }
-    private func close() { OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func close() { photoResolveGeneration += 1; if let rid = photoRequestID { PHImageManager.default().cancelImageRequest(rid); photoRequestID = nil }; photoResolvingIndex = nil; OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
     private func loadResolution(_ u: URL) {
         // In VLC mode the AVPlayerItem is an empty placeholder
         // and SMB items carry a yuanku-smb:// URL: AVAsset can
@@ -12389,8 +12606,27 @@ struct LivePlayerView: View {
         else { return nil }
         return "\(id.uuidString)|\(share)|\(path)"
     }
+    /// Album/local rating key: photo items by
+    /// localIdentifier, plain files by path. Stored
+    /// in UserDefaults like SMB ratings, so the
+    /// more-panel stars are real for non-server
+    /// items instead of resetting on every open.
+    private var localRatingKey: String? {
+        if let id = item.photoAssetID {
+            return "photo:" + id
+        }
+        if item.url.isFileURL {
+            return "file:" + item.url.path
+        }
+        return nil
+    }
     private func loadRating() {
         rating = 0
+        if let key = localRatingKey {
+            let dict = UserDefaults.standard.dictionary(forKey: "localVideoRatings") as? [String: Int] ?? [:]
+            rating = dict[key] ?? 0
+            return
+        }
         if let key = smbRatingKey {
             let dict = UserDefaults.standard.dictionary(forKey: "smbVideoRatings") as? [String: Int] ?? [:]
             rating = dict[key] ?? 0
@@ -12416,6 +12652,12 @@ struct LivePlayerView: View {
         // Tap the same star again to clear, matching the web page.
         let value = (rating == star) ? 0 : star
         rating = value
+        if let key = localRatingKey {
+            var dict = UserDefaults.standard.dictionary(forKey: "localVideoRatings") as? [String: Int] ?? [:]
+            if value == 0 { dict.removeValue(forKey: key) } else { dict[key] = value }
+            UserDefaults.standard.set(dict, forKey: "localVideoRatings")
+            return
+        }
         if let key = smbRatingKey {
             var dict = UserDefaults.standard.dictionary(forKey: "smbVideoRatings") as? [String: Int] ?? [:]
             if value == 0 { dict.removeValue(forKey: key) } else { dict[key] = value }

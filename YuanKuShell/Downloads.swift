@@ -924,6 +924,201 @@ struct DownloadedVideosView: View {
 
 // MARK: - 相册 (build 49: permission only when entered)
 
+/// Build 82 (Scott 2026-12-25 「长按增加重命名
+/// 和移动到隐藏」): PhotoKit cannot rename a system
+/// Photos original, and replacing it with an exported
+/// copy would be destructive. Rename therefore stores
+/// a 源库-only display name keyed by localIdentifier.
+private enum AlbumAssetDisplayNames {
+    static let defaultsKey = "yuanku.albumAssetNames"
+    // Assets the user explicitly renamed. A name
+    // record can also exist only to carry the
+    // category watermark below; those must not show
+    // a grid label. Records predating this set were
+    // all explicit renames, so first load migrates
+    // every existing key into the set.
+    static let explicitKey =
+        "yuanku.albumAssetExplicitNames.v1"
+    // Assets whose original-filename watermark the
+    // user manually cleared (设置分类清空 / 移动到
+    // 未分类 / 删除分类后无关系). Without this the
+    // unchangeable original filename would resurrect
+    // the category on the next reload.
+    static let suppressedKey =
+        "yuanku.albumWatermarkSuppressed.v1"
+
+    static func load() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: defaultsKey)
+            as? [String: String] ?? [:]
+    }
+
+    static func save(_ names: [String: String]) {
+        if names.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: defaultsKey)
+        } else {
+            UserDefaults.standard.set(names, forKey: defaultsKey)
+        }
+    }
+
+    static func loadExplicit() -> Set<String> {
+        if let stored = UserDefaults.standard
+            .array(forKey: explicitKey) as? [String] {
+            return Set(stored)
+        }
+        let migrated = Set(load().keys)
+        saveExplicit(migrated)
+        return migrated
+    }
+
+    static func saveExplicit(_ ids: Set<String>) {
+        UserDefaults.standard.set(Array(ids),
+                                  forKey: explicitKey)
+    }
+
+    static func loadSuppressed() -> Set<String> {
+        Set(UserDefaults.standard
+            .array(forKey: suppressedKey) as? [String] ?? [])
+    }
+
+    static func saveSuppressed(_ ids: Set<String>) {
+        if ids.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: suppressedKey)
+        } else {
+            UserDefaults.standard.set(Array(ids),
+                                      forKey: suppressedKey)
+        }
+    }
+
+    // Build 82 filename watermark (Scott 2026-12-25
+    // 「加前缀水印 yky+分类名？」): PhotoKit cannot
+    // rename a system original, so the watermark
+    // lives in the 源库 display-name record:
+    //   yky+分类名+基础名
+    //   yky+分类一+yky+分类二+基础名
+    // Category names encode % as %25 first, then
+    // + as %2B, so parsing on + is unambiguous.
+    static func encodeCategory(_ name: String) -> String {
+        name.replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "+", with: "%2B")
+    }
+
+    static func decodeCategory(_ encoded: String) -> String {
+        var out = ""
+        var rest = Substring(encoded)
+        while let pct = rest.firstIndex(of: "%") {
+            out += rest[..<pct]
+            let tail = rest[pct...]
+            if tail.hasPrefix("%25") {
+                out += "%"
+                rest = tail.dropFirst(3)
+            } else if tail.hasPrefix("%2B") {
+                out += "+"
+                rest = tail.dropFirst(3)
+            } else {
+                out += "%"
+                rest = tail.dropFirst()
+            }
+        }
+        out += rest
+        return out
+    }
+
+    /// Split leading yky+ segments off a name.
+    /// A trailing segment with no closing + is not
+    /// a watermark and stays part of the base name.
+    static func parse(_ name: String)
+        -> (categories: [String], base: String) {
+        var categories: [String] = []
+        var rest = name
+        while rest.hasPrefix("yky+") {
+            let tail = rest.dropFirst(4)
+            guard let plus = tail.firstIndex(of: "+")
+            else { break }
+            let encoded = String(tail[..<plus])
+            guard !encoded.isEmpty else { break }
+            categories.append(decodeCategory(encoded))
+            rest = String(tail[tail.index(after: plus)...])
+        }
+        return (categories, rest)
+    }
+
+    static func compose(categories: [String],
+                        base: String) -> String {
+        categories
+            .map { "yky+\(encodeCategory($0))+" }
+            .joined() + base
+    }
+}
+
+/// Build 82 (Scott 2026-12-25 「怎么增加分类的」):
+/// iOS has one flat system Hidden album with no
+/// sub-albums, so categories live only in 源库.
+/// A category is a stable UUID + name + order; the
+/// relation map is [asset localIdentifier:
+/// [category UUID string]]. Moving an asset out of
+/// Hidden keeps its relations, so moving it back
+/// restores its categories. Nothing here changes
+/// the system Photos library structure.
+private struct HiddenAlbumCategory: Codable,
+    Identifiable, Equatable {
+    var id: UUID
+    var name: String
+    var order: Int
+}
+
+private enum HiddenAlbumCategories {
+    static let categoriesKey =
+        "yuanku.hiddenAlbumCategories.v1"
+    static let relationsKey =
+        "yuanku.hiddenAlbumCategoryRelations.v1"
+
+    static func loadCategories() -> [HiddenAlbumCategory] {
+        guard let data = UserDefaults.standard.data(
+            forKey: categoriesKey),
+              let decoded = try? JSONDecoder().decode(
+                [HiddenAlbumCategory].self, from: data)
+        else { return [] }
+        return decoded.sorted {
+            if $0.order != $1.order {
+                return $0.order < $1.order
+            }
+            return $0.name.localizedStandardCompare($1.name)
+                == .orderedAscending
+        }
+    }
+
+    static func saveCategories(
+        _ categories: [HiddenAlbumCategory]) {
+        if categories.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: categoriesKey)
+        } else if let data = try? JSONEncoder().encode(
+            categories) {
+            UserDefaults.standard.set(data,
+                                      forKey: categoriesKey)
+        }
+    }
+
+    static func loadRelations() -> [String: [String]] {
+        UserDefaults.standard.dictionary(
+            forKey: relationsKey) as? [String: [String]] ?? [:]
+    }
+
+    static func saveRelations(
+        _ relations: [String: [String]]) {
+        let cleaned = relations.filter { !$0.value.isEmpty }
+        if cleaned.isEmpty {
+            UserDefaults.standard.removeObject(
+                forKey: relationsKey)
+        } else {
+            UserDefaults.standard.set(cleaned,
+                                      forKey: relationsKey)
+        }
+    }
+}
+
 struct PhotosBrowserView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
     @State private var status: PHAuthorizationStatus =
@@ -974,12 +1169,30 @@ struct PhotosBrowserView: View {
     // no filename, rename, red delete.
     @State private var menuAdded: URL?
     @State private var menuAsset: PHAsset?
-    // Build 77/78: full-access grid collapsed by
-    // default always (Scott 2026-12-25 「相册文件里没
-    // 修复」: grid still flooded the page when the
-    // added list was empty); added list shows first,
-    // grid behind its collapse header.
-    @State private var albumGridExpanded = false
+    // Build 82: snapshot at long-press so the menu's
+    // hide/unhide label stays stable while dismissing.
+    @State private var menuAssetIsHidden = false
+    @State private var pendingRenameAsset: PHAsset?
+    @State private var assetRenameDraft = ""
+    @State private var assetDisplayNames:
+        [String: String] = AlbumAssetDisplayNames.load()
+    @State private var assetExplicitNames: Set<String> =
+        AlbumAssetDisplayNames.loadExplicit()
+    @State private var assetWatermarkSuppressed:
+        Set<String> =
+        AlbumAssetDisplayNames.loadSuppressed()
+    // Original filenames never change; cache stems
+    // so watermark recovery on every reload does
+    // not re-query PHAssetResource for every asset.
+    @State private var originalStemCache:
+        [String: String] = [:]
+    // Build 82 (Scott 2026-12-25 「相册为什么初始
+    // 状态是折叠的」): the album page exists to
+    // browse videos, so the main grid starts
+    // expanded; the header can still collapse it.
+    // Added list remains first when present. Hidden
+    // album stays collapsed separately for privacy.
+    @State private var albumGridExpanded = true
     // Build 81 (Scott 2026-12-25 「相册能访问隐藏相册吗」
     // 「增加」): hidden smart album, full access only,
     // collapsed entry below the album grid; optional
@@ -989,6 +1202,46 @@ struct PhotosBrowserView: View {
     @State private var hiddenUnlocked = false
     @AppStorage("yuanku.hiddenAlbumFaceIDLock")
     private var hiddenFaceIDLock = false
+    // Build 82 hidden-album categories (源库-local
+    // only). Selection: nil = 全部, the sentinel
+    // below = 未分类, otherwise a category UUID
+    // string. Category names render only while the
+    // hidden section is expanded (and unlocked when
+    // the Face ID lock is on), so a collapsed or
+    // locked section never leaks them.
+    private static let uncategorizedSelection =
+        "__uncategorized__"
+    @State private var hiddenCategories:
+        [HiddenAlbumCategory] =
+        HiddenAlbumCategories.loadCategories()
+    @State private var hiddenCategoryRelations:
+        [String: [String]] =
+        HiddenAlbumCategories.loadRelations()
+    @State private var selectedHiddenCategory: String?
+    @State private var creatingCategory = false
+    @State private var newCategoryDraft = ""
+    @State private var menuCategory: HiddenAlbumCategory?
+    @State private var pendingRenameCategory:
+        HiddenAlbumCategory?
+    @State private var categoryRenameDraft = ""
+    @State private var pendingDeleteCategory:
+        HiddenAlbumCategory?
+    @State private var categoryPickerAsset: PHAsset?
+    @State private var categoryPickerSelection:
+        Set<String> = []
+    @State private var categoryPickerNewDraft = ""
+    @State private var categoryPickerError = ""
+    // Build 82 move destination (Scott 2026-12-25
+    // 「那移动可以选择移动到？」): single-destination
+    // move, distinct from the multi-select 设置分类
+    // picker. Snapshot the source hidden state so
+    // the sheet options stay stable while presented.
+    @State private var moveDestinationAsset: PHAsset?
+    @State private var moveDestinationIsHidden = false
+    @State private var moveDestinationNewDraft = ""
+    @State private var moveDestinationError = ""
+    @State private var suppressCategoryChipTapUntil =
+        Date.distantPast
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -996,8 +1249,8 @@ struct PhotosBrowserView: View {
 
     var body: some View {
         List {
-            // Build 78: added list first; the album grid
-            // (collapsed) follows, never floods the top.
+            // Added list first when present; the main
+            // album grid follows and starts expanded.
             addedSection
             if showAlbumContent {
                 albumContent
@@ -1052,6 +1305,23 @@ struct PhotosBrowserView: View {
         } message: {
             Text("保留原扩展名，只改源库里的文件。")
         }
+        .alert("重命名", isPresented: Binding(
+            get: { pendingRenameAsset != nil },
+            set: { if !$0 { pendingRenameAsset = nil } })) {
+            TextField("显示名称", text: $assetRenameDraft)
+            Button("保存") {
+                if let asset = pendingRenameAsset {
+                    saveAssetDisplayName(asset,
+                                         to: assetRenameDraft)
+                }
+                pendingRenameAsset = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingRenameAsset = nil
+            }
+        } message: {
+            Text("只改源库里显示的名称，不改系统相册原文件名；分类水印会自动保留。清空保存可恢复默认显示。")
+        }
         .bottomConfirmationDialog("",
             isPresented: Binding(
                 get: { menuAdded != nil },
@@ -1088,6 +1358,53 @@ struct PhotosBrowserView: View {
                 get: { menuAsset != nil },
                 set: { if !$0 { menuAsset = nil } }),
             titleVisibility: .hidden) {
+            Button {
+                guard let asset = menuAsset else { return }
+                assetRenameDraft = displayName(for: asset)
+                    ?? AlbumAssetDisplayNames
+                        .parse(originalStem(for: asset)).base
+                menuAsset = nil
+                // Let the bottom menu finish dismissing
+                // before the alert, same as added rename.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    pendingRenameAsset = asset
+                }
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
+                guard let asset = menuAsset else { return }
+                let isHidden = menuAssetIsHidden
+                menuAsset = nil
+                // Same 0.35s dismissal chain as rename /
+                // 设置分类 so the destination sheet is
+                // never swallowed by the bottom menu.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    openMoveDestination(asset,
+                                        isHidden: isHidden)
+                }
+            } label: {
+                Label("移动到…", systemImage: "folder")
+            }
+            Button {
+                guard let asset = menuAsset else { return }
+                menuAsset = nil
+                // Let the bottom menu finish dismissing
+                // before the sheet, same 0.35s chain as
+                // rename, so they never swallow each
+                // other. Setting categories on a main-
+                // album video does not hide it; the
+                // relations apply when it is moved to
+                // Hidden later.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    openCategoryPicker(asset)
+                }
+            } label: {
+                Label("设置分类", systemImage: "tag")
+            }
             Button(role: .destructive) {
                 guard let asset = menuAsset else { return }
                 menuAsset = nil
@@ -1099,6 +1416,102 @@ struct PhotosBrowserView: View {
             .tint(.red)
             Button("取消", role: .cancel) { menuAsset = nil }
         } message: { EmptyView() }
+        .alert("新建分类", isPresented: $creatingCategory) {
+            TextField("分类名称", text: $newCategoryDraft)
+            Button("保存") {
+                if let category = createCategory(
+                    named: newCategoryDraft) {
+                    selectedHiddenCategory =
+                        category.id.uuidString
+                }
+                newCategoryDraft = ""
+            }
+            Button("取消", role: .cancel) {
+                newCategoryDraft = ""
+            }
+        } message: {
+            Text("分类只保存在源库里，不改变系统隐藏相册。")
+        }
+        .alert("重命名分类", isPresented: Binding(
+            get: { pendingRenameCategory != nil },
+            set: { if !$0 { pendingRenameCategory = nil } })) {
+            TextField("分类名称", text: $categoryRenameDraft)
+            Button("保存") {
+                if let category = pendingRenameCategory {
+                    renameCategory(category,
+                                   to: categoryRenameDraft)
+                }
+                pendingRenameCategory = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingRenameCategory = nil
+            }
+        } message: {
+            Text("只改源库里的分类名称，不影响视频。")
+        }
+        .bottomConfirmationDialog("",
+            isPresented: Binding(
+                get: { menuCategory != nil },
+                set: { if !$0 { menuCategory = nil } }),
+            titleVisibility: .hidden) {
+            Button {
+                guard let category = menuCategory else { return }
+                categoryRenameDraft = category.name
+                menuCategory = nil
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    pendingRenameCategory = category
+                }
+            } label: {
+                Label("重命名分类", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                guard let category = menuCategory else { return }
+                menuCategory = nil
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    pendingDeleteCategory = category
+                }
+            } label: {
+                Label("删除分类", systemImage: "trash")
+                    .foregroundStyle(.red)
+            }
+            .tint(.red)
+            Button("取消", role: .cancel) { menuCategory = nil }
+        } message: { EmptyView() }
+        .bottomConfirmationDialog("删除分类？",
+            isPresented: Binding(
+                get: { pendingDeleteCategory != nil },
+                set: { if !$0 { pendingDeleteCategory = nil } }),
+            titleVisibility: .visible) {
+            Button(role: .destructive) {
+                if let category = pendingDeleteCategory {
+                    deleteCategory(category)
+                }
+                pendingDeleteCategory = nil
+            } label: {
+                Label("删除分类", systemImage: "trash")
+                    .foregroundStyle(.red)
+            }
+            .tint(.red)
+            Button("取消", role: .cancel) {
+                pendingDeleteCategory = nil
+            }
+        } message: {
+            Text("只删除分类和它与视频的关系，不删除任何视频。没有其他分类的视频会变成未分类。")
+        }
+        .sheet(isPresented: Binding(
+            get: { categoryPickerAsset != nil },
+            set: { if !$0 { categoryPickerAsset = nil } })) {
+            categoryPickerSheet
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: Binding(
+            get: { moveDestinationAsset != nil },
+            set: { if !$0 { moveDestinationAsset = nil } })) {
+            moveDestinationSheet
+                .presentationDetents([.medium, .large])
+        }
         .navigationTitle("相册")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -1152,6 +1565,12 @@ struct PhotosBrowserView: View {
         .onDisappear {
             hiddenExpanded = false
             hiddenUnlocked = false
+            creatingCategory = false
+            menuCategory = nil
+            pendingRenameCategory = nil
+            pendingDeleteCategory = nil
+            categoryPickerAsset = nil
+            moveDestinationAsset = nil
             if let changeObserver {
                 PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
                 self.changeObserver = nil
@@ -1214,9 +1633,8 @@ struct PhotosBrowserView: View {
                 // 相册; the toolbar + is the only add
                 // entry (no trailing + tile).
                 VStack(alignment: .leading, spacing: 10) {
-                    // Build 78: collapse header always, even
-                    // with no added list yet -- full-access
-                    // library must not flood the page.
+                    // Header toggles the grid; build 82
+                    // starts expanded for direct browsing.
                     Button {
                         albumGridExpanded.toggle()
                     } label: {
@@ -1246,10 +1664,13 @@ struct PhotosBrowserView: View {
                               spacing: 3) {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
+                                       displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
-                                       onTap: { play(asset) },
+                                       onTap: { play(asset, in: assets) },
                                        onLongPress: {
                                            menuAsset = asset
+                                           menuAssetIsHidden =
+                                               asset.isHidden
                                        })
                     }
                     }
@@ -1334,27 +1755,732 @@ struct PhotosBrowserView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
-            } else if hiddenAssets.isEmpty {
-                Text("隐藏相册里没有视频。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
             } else {
+                // Build 82: category bar only inside the
+                // expanded (and, when locked, verified)
+                // hidden section -- a collapsed section
+                // never shows category names.
+                hiddenCategoryBar
+                if hiddenAssets.isEmpty {
+                    Text("隐藏相册里没有视频。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                } else if filteredHiddenAssets.isEmpty {
+                    Text("这个分类里没有隐藏视频。长按视频选「设置分类」可加入。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
                                     GridItem(.flexible(), spacing: 3),
                                     GridItem(.flexible(), spacing: 3)],
                           spacing: 3) {
-                    ForEach(hiddenAssets, id: \.localIdentifier) { asset in
+                    ForEach(filteredHiddenAssets,
+                            id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
+                                       displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
-                                       onTap: { play(asset) },
+                                       onTap: { play(asset, in: filteredHiddenAssets) },
                                        onLongPress: {
                                            menuAsset = asset
+                                           menuAssetIsHidden =
+                                               asset.isHidden
                                        })
                     }
                 }
                 .padding(3)
+                }
             }
+        }
+    }
+
+    // MARK: - Build 82 hidden-album categories
+
+    /// Category IDs that still exist, in category
+    /// order, for one asset. Stale IDs (category
+    /// deleted elsewhere) never count as categorized.
+    private func validCategoryIDs(
+        for asset: PHAsset) -> [String] {
+        let assigned = Set(hiddenCategoryRelations[
+            asset.localIdentifier] ?? [])
+        return hiddenCategories
+            .map { $0.id.uuidString }
+            .filter { assigned.contains($0) }
+    }
+
+    private func hiddenCategoryCount(
+        _ category: HiddenAlbumCategory) -> Int {
+        let id = category.id.uuidString
+        return hiddenAssets.filter {
+            validCategoryIDs(for: $0).contains(id)
+        }.count
+    }
+
+    private var uncategorizedHiddenCount: Int {
+        hiddenAssets.filter {
+            validCategoryIDs(for: $0).isEmpty
+        }.count
+    }
+
+    private var filteredHiddenAssets: [PHAsset] {
+        guard let selected = selectedHiddenCategory
+        else { return hiddenAssets }
+        if selected == Self.uncategorizedSelection {
+            return hiddenAssets.filter {
+                validCategoryIDs(for: $0).isEmpty
+            }
+        }
+        return hiddenAssets.filter {
+            validCategoryIDs(for: $0).contains(selected)
+        }
+    }
+
+    @ViewBuilder
+    private var hiddenCategoryBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                hiddenCategoryChip(
+                    title: "全部",
+                    count: hiddenAssets.count,
+                    selected: selectedHiddenCategory == nil) {
+                    selectedHiddenCategory = nil
+                }
+                hiddenCategoryChip(
+                    title: "未分类",
+                    count: uncategorizedHiddenCount,
+                    selected: selectedHiddenCategory
+                        == Self.uncategorizedSelection) {
+                    selectedHiddenCategory =
+                        Self.uncategorizedSelection
+                }
+                ForEach(hiddenCategories) { category in
+                    hiddenCategoryChip(
+                        title: category.name,
+                        count: hiddenCategoryCount(category),
+                        selected: selectedHiddenCategory
+                            == category.id.uuidString,
+                        onLongPress: {
+                            menuCategory = category
+                        }) {
+                        selectedHiddenCategory =
+                            category.id.uuidString
+                    }
+                }
+                Button {
+                    newCategoryDraft = ""
+                    creatingCategory = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.semibold))
+                        Text("分类")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(
+                        Color.accentColor.opacity(0.15),
+                        in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("新建分类")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func hiddenCategoryChip(
+        title: String, count: Int, selected: Bool,
+        onLongPress: (() -> Void)? = nil,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            // Release after a long press opens the
+            // rename/delete menu, not the filter tap.
+            guard Date() >= suppressCategoryChipTapUntil
+            else { return }
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(.caption.weight(.semibold))
+                    .opacity(0.75)
+            }
+            .foregroundStyle(selected
+                             ? Color.black : Color.primary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
+            .background(selected
+                        ? Color.accentColor
+                        : Color.secondary.opacity(0.15),
+                        in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45,
+                             maximumDistance: 14)
+                .onEnded { _ in
+                    guard let onLongPress else { return }
+                    suppressCategoryChipTapUntil =
+                        Date().addingTimeInterval(0.6)
+                    UINotificationFeedbackGenerator()
+                        .notificationOccurred(.success)
+                    onLongPress()
+                })
+        .accessibilityLabel("\(title)，\(count) 个隐藏视频")
+        .accessibilityHint(onLongPress == nil
+                           ? "筛选隐藏视频"
+                           : "筛选隐藏视频，长按重命名或删除分类")
+    }
+
+    @ViewBuilder
+    private var categoryPickerSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if hiddenCategories.isEmpty {
+                        Text("还没有分类，在下面新建一个。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(hiddenCategories) { category in
+                            let id = category.id.uuidString
+                            let checked =
+                                categoryPickerSelection
+                                .contains(id)
+                            Button {
+                                if checked {
+                                    categoryPickerSelection
+                                        .remove(id)
+                                } else {
+                                    categoryPickerSelection
+                                        .insert(id)
+                                }
+                                categoryPickerError = ""
+                            } label: {
+                                HStack {
+                                    Text(category.name)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if checked {
+                                        Image(systemName:
+                                                "checkmark")
+                                            .font(.subheadline
+                                                .weight(.semibold))
+                                            .foregroundStyle(
+                                                Color.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(category.name)
+                            .accessibilityValue(checked
+                                                ? "已选" : "未选")
+                        }
+                    }
+                } header: {
+                    Text("选择分类（可多选）")
+                } footer: {
+                    Text("分类只保存在源库里。这里可多选；「移动到…」是单目的地，移动后只属于所选分类。主相册视频设置分类不会自动隐藏。")
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                        TextField("新建分类",
+                                  text: $categoryPickerNewDraft)
+                            .textInputAutocapitalization(.never)
+                        Button("创建") {
+                            if let category = createCategory(
+                                named: categoryPickerNewDraft,
+                                onError: {
+                                    categoryPickerError = $0
+                                }) {
+                                categoryPickerSelection.insert(
+                                    category.id.uuidString)
+                                categoryPickerNewDraft = ""
+                                categoryPickerError = ""
+                            }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(categoryPickerNewDraft
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                            .isEmpty)
+                    }
+                    if !categoryPickerError.isEmpty {
+                        Text(categoryPickerError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
+            .navigationTitle("设置分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        categoryPickerAsset = nil
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { saveCategoryPicker() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+
+    /// Build 82 move destination: single-destination
+    /// move. From the main album the destinations are
+    /// Hidden-uncategorized or one category (hide +
+    /// relation becomes only that category). From
+    /// Hidden the destinations are one category
+    /// (relation only) or out of Hidden (relations
+    /// kept). Multi-category tagging stays in
+    /// 设置分类.
+    private var moveDestinationSheet: some View {
+        let currentIDs = moveDestinationAsset.map {
+            validCategoryIDs(for: $0)
+        } ?? []
+        NavigationStack {
+            List {
+                Section {
+                    if !moveDestinationIsHidden {
+                        Button {
+                            moveToDestination(nil)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "eye.slash")
+                                    .foregroundStyle(
+                                        Color.accentColor)
+                                Text("隐藏相册（未分类）")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(uncategorizedHiddenCount)")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ForEach(hiddenCategories) { category in
+                        let id = category.id.uuidString
+                        Button {
+                            if moveDestinationIsHidden {
+                                if let asset =
+                                    moveDestinationAsset {
+                                    moveHiddenAsset(
+                                        asset, to: category)
+                                }
+                            } else {
+                                moveToDestination(category)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder")
+                                    .foregroundStyle(
+                                        Color.accentColor)
+                                Text(category.name)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if moveDestinationIsHidden
+                                    && currentIDs.contains(id) {
+                                    Text("当前")
+                                        .font(.footnote)
+                                        .foregroundStyle(
+                                            Color.accentColor)
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline
+                                            .weight(.semibold))
+                                        .foregroundStyle(
+                                            Color.accentColor)
+                                }
+                                Text("\(hiddenCategoryCount(category))")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(category.name)
+                        .accessibilityValue(
+                            moveDestinationIsHidden
+                            && currentIDs.contains(id)
+                            ? "当前分类" : "")
+                    }
+                } header: {
+                    Text("选择目的地")
+                } footer: {
+                    Text(moveDestinationIsHidden
+                         ? "移动到分类后只属于该分类；需要多个分类用「设置分类」。移出隐藏会保留分类，下次移回自动恢复。"
+                         : "移动后只属于所选分类；需要多个分类用「设置分类」。")
+                }
+                if moveDestinationIsHidden {
+                    Section {
+                        Button {
+                            moveOutOfHidden()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "eye")
+                                    .foregroundStyle(
+                                        Color.accentColor)
+                                Text("移出隐藏相册")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                        TextField("新建分类并移动",
+                                  text: $moveDestinationNewDraft)
+                            .textInputAutocapitalization(.never)
+                        Button("移动") {
+                            createAndMoveToNewCategory()
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(moveDestinationNewDraft
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                            .isEmpty)
+                    }
+                    if !moveDestinationError.isEmpty {
+                        Text(moveDestinationError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
+            .navigationTitle("移动到")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        moveDestinationAsset = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func cleanedCategoryName(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+    }
+
+    private func categoryNameTaken(
+        _ name: String,
+        excluding excludedID: UUID? = nil) -> Bool {
+        hiddenCategories.contains {
+            $0.id != excludedID
+                && $0.name.localizedCaseInsensitiveCompare(name)
+                    == .orderedSame
+        }
+    }
+
+    @discardableResult
+    private func createCategory(
+        named raw: String,
+        onError: ((String) -> Void)? = nil)
+        -> HiddenAlbumCategory? {
+        let name = cleanedCategoryName(raw)
+        func fail(_ message: String) -> HiddenAlbumCategory? {
+            if let onError { onError(message) }
+            else { showStatus(message) }
+            return nil
+        }
+        guard !name.isEmpty else {
+            return fail("分类名称不能为空")
+        }
+        guard !categoryNameTaken(name) else {
+            return fail("已有同名分类")
+        }
+        let category = HiddenAlbumCategory(
+            id: UUID(), name: name,
+            order: (hiddenCategories.map(\.order).max() ?? -1) + 1)
+        hiddenCategories.append(category)
+        HiddenAlbumCategories.saveCategories(hiddenCategories)
+        AppLog.write("photos",
+            "hidden category created total=\(hiddenCategories.count)")
+        return category
+    }
+
+    private func renameCategory(
+        _ category: HiddenAlbumCategory, to raw: String) {
+        let name = cleanedCategoryName(raw)
+        guard !name.isEmpty else {
+            showStatus("分类名称不能为空")
+            return
+        }
+        guard !categoryNameTaken(name,
+                                 excluding: category.id)
+        else {
+            showStatus("已有同名分类")
+            return
+        }
+        guard let index = hiddenCategories.firstIndex(
+            where: { $0.id == category.id }) else { return }
+        hiddenCategories[index].name = name
+        HiddenAlbumCategories.saveCategories(hiddenCategories)
+        // Watermark segments carry the category name,
+        // so every related asset rewrites its record.
+        syncWatermarks(forAssetIDs:
+            assetIDsRelated(toCategoryID:
+                category.id.uuidString))
+        AppLog.write("photos", "hidden category renamed")
+        showStatus("已重命名分类")
+    }
+
+    private func deleteCategory(
+        _ category: HiddenAlbumCategory) {
+        let id = category.id.uuidString
+        let affected = assetIDsRelated(toCategoryID: id)
+        hiddenCategories.removeAll { $0.id == category.id }
+        // Relations only: no video is deleted, and a
+        // video left with no other category becomes
+        // uncategorized.
+        for key in Array(hiddenCategoryRelations.keys) {
+            hiddenCategoryRelations[key]?.removeAll { $0 == id }
+            if hiddenCategoryRelations[key]?.isEmpty == true {
+                hiddenCategoryRelations.removeValue(forKey: key)
+            }
+        }
+        HiddenAlbumCategories.saveCategories(hiddenCategories)
+        HiddenAlbumCategories.saveRelations(
+            hiddenCategoryRelations)
+        // An original filename still carrying the
+        // deleted category's watermark must not
+        // recreate it on reload.
+        suppressOriginalWatermark(forAssetIDs: affected)
+        syncWatermarks(forAssetIDs: affected)
+        if selectedHiddenCategory == id {
+            selectedHiddenCategory = nil
+        }
+        AppLog.write("photos",
+            "hidden category deleted total=\(hiddenCategories.count)")
+        showStatus("已删除分类")
+    }
+
+    private func openCategoryPicker(_ asset: PHAsset) {
+        func present() {
+            recoverWatermarkCategories(for: [asset])
+            categoryPickerSelection = Set(
+                validCategoryIDs(for: asset))
+            categoryPickerNewDraft = ""
+            categoryPickerError = ""
+            categoryPickerAsset = asset
+        }
+        // The picker lists category names, so with
+        // the Face ID lock on it needs the same
+        // verification as expanding the hidden
+        // section -- including from the main album.
+        if hiddenFaceIDLock && !hiddenUnlocked {
+            authenticateHidden { ok in
+                if ok {
+                    hiddenUnlocked = true
+                    present()
+                }
+            }
+        } else {
+            present()
+        }
+    }
+
+    private func saveCategoryPicker() {
+        guard let asset = categoryPickerAsset else { return }
+        let ordered = hiddenCategories
+            .map { $0.id.uuidString }
+            .filter { categoryPickerSelection.contains($0) }
+        if ordered.isEmpty {
+            hiddenCategoryRelations.removeValue(
+                forKey: asset.localIdentifier)
+        } else {
+            hiddenCategoryRelations[asset.localIdentifier] =
+                ordered
+        }
+        HiddenAlbumCategories.saveRelations(
+            hiddenCategoryRelations)
+        if ordered.isEmpty {
+            suppressOriginalWatermark(
+                forAssetIDs: [asset.localIdentifier])
+        } else {
+            clearWatermarkSuppression(for: asset)
+        }
+        syncWatermark(for: asset)
+        categoryPickerAsset = nil
+        AppLog.write("photos",
+            "asset categories saved count=\(ordered.count)")
+        showStatus(ordered.isEmpty
+                   ? "已清除分类" : "已设置分类")
+    }
+
+
+    private func openMoveDestination(_ asset: PHAsset,
+                                     isHidden: Bool) {
+        func present() {
+            recoverWatermarkCategories(for: [asset])
+            moveDestinationIsHidden = isHidden
+            moveDestinationNewDraft = ""
+            moveDestinationError = ""
+            moveDestinationAsset = asset
+        }
+        // The sheet lists category names, so with the
+        // Face ID lock on it needs the same
+        // verification as expanding the hidden
+        // section -- including from the main album.
+        if hiddenFaceIDLock && !hiddenUnlocked {
+            authenticateHidden { ok in
+                if ok {
+                    hiddenUnlocked = true
+                    present()
+                }
+            }
+        } else {
+            present()
+        }
+    }
+
+    /// Single-destination relation: exactly one
+    /// category, or none for 未分类.
+    private func setMoveRelation(_ asset: PHAsset,
+                                 categoryID: String?) {
+        if let categoryID {
+            hiddenCategoryRelations[asset.localIdentifier] =
+                [categoryID]
+        } else {
+            hiddenCategoryRelations.removeValue(
+                forKey: asset.localIdentifier)
+        }
+        HiddenAlbumCategories.saveRelations(
+            hiddenCategoryRelations)
+        if categoryID == nil {
+            suppressOriginalWatermark(
+                forAssetIDs: [asset.localIdentifier])
+        } else {
+            clearWatermarkSuppression(for: asset)
+        }
+        syncWatermark(for: asset)
+    }
+
+    /// Main album -> Hidden (uncategorized when
+    /// category is nil). The relation changes only
+    /// after PhotoKit confirms the hide, so a failed
+    /// or cancelled move leaves categories untouched.
+    private func moveToDestination(
+        _ category: HiddenAlbumCategory?) {
+        guard let asset = moveDestinationAsset,
+              !moveDestinationIsHidden else { return }
+        moveDestinationAsset = nil
+        setHidden(
+            asset, hidden: true,
+            successStatus: category.map {
+                "已移动到「\($0.name)」"
+            } ?? "已移动到隐藏相册（未分类）",
+            onSuccess: {
+                setMoveRelation(
+                    asset,
+                    categoryID: category?.id.uuidString)
+                AppLog.write("photos",
+                    "asset moved destination categorized=\(category != nil)")
+            })
+    }
+
+    /// Hidden -> one category: relation only, the
+    /// asset stays hidden.
+    private func moveHiddenAsset(
+        _ asset: PHAsset, to category: HiddenAlbumCategory) {
+        setMoveRelation(asset,
+                        categoryID: category.id.uuidString)
+        moveDestinationAsset = nil
+        AppLog.write("photos",
+            "asset moved destination categorized=true")
+        showStatus("已移动到「\(category.name)」")
+    }
+
+    /// Hidden -> main album. Relations are kept, so
+    /// moving back later restores the categories.
+    private func moveOutOfHidden() {
+        guard let asset = moveDestinationAsset,
+              moveDestinationIsHidden else { return }
+        moveDestinationAsset = nil
+        setHidden(asset, hidden: false,
+                  successStatus: "已移出隐藏相册")
+    }
+
+    private func createAndMoveToNewCategory() {
+        guard let asset = moveDestinationAsset else { return }
+        guard let category = createCategory(
+            named: moveDestinationNewDraft,
+            onError: { moveDestinationError = $0 })
+        else { return }
+        moveDestinationNewDraft = ""
+        moveDestinationError = ""
+        if moveDestinationIsHidden {
+            moveHiddenAsset(asset, to: category)
+        } else {
+            moveDestinationAsset = nil
+            setHidden(
+                asset, hidden: true,
+                successStatus: "已移动到「\(category.name)」",
+                onSuccess: {
+                    setMoveRelation(
+                        asset,
+                        categoryID: category.id.uuidString)
+                    AppLog.write("photos",
+                        "asset moved destination categorized=true")
+                },
+                onFailure: {
+                    // The move did not happen, so the
+                    // just-created empty category goes
+                    // away again instead of lingering.
+                    removeCategorySilently(category)
+                })
+        }
+    }
+
+    private func removeCategorySilently(
+        _ category: HiddenAlbumCategory) {
+        let id = category.id.uuidString
+        let affected = assetIDsRelated(toCategoryID: id)
+        hiddenCategories.removeAll { $0.id == category.id }
+        for key in Array(hiddenCategoryRelations.keys) {
+            hiddenCategoryRelations[key]?.removeAll { $0 == id }
+            if hiddenCategoryRelations[key]?.isEmpty == true {
+                hiddenCategoryRelations.removeValue(forKey: key)
+            }
+        }
+        HiddenAlbumCategories.saveCategories(hiddenCategories)
+        HiddenAlbumCategories.saveRelations(
+            hiddenCategoryRelations)
+        syncWatermarks(forAssetIDs: affected)
+        if selectedHiddenCategory == id {
+            selectedHiddenCategory = nil
         }
     }
 
@@ -1682,8 +2808,345 @@ struct PhotosBrowserView: View {
             await MainActor.run {
                 assets = out
                 hiddenAssets = hidden
+                recoverWatermarkCategories(
+                    for: out + hidden)
                 AppLog.write("photos",
                     "videos=\(out.count) hidden=\(hidden.count) fetchMs=\(ms)")
+            }
+        }
+    }
+
+    /// Explicit rename only, watermark stripped.
+    /// A watermark-only record returns nil so the
+    /// grid shows no name label for it.
+    private func displayName(for asset: PHAsset) -> String? {
+        guard assetExplicitNames
+            .contains(asset.localIdentifier),
+              let stored = assetDisplayNames[
+                asset.localIdentifier]
+        else { return nil }
+        let base = AlbumAssetDisplayNames
+            .parse(stored).base
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return base.isEmpty ? nil : base
+    }
+
+    private func categoryNames(
+        forAssetID id: String) -> [String] {
+        let assigned = Set(hiddenCategoryRelations[id] ?? [])
+        return hiddenCategories
+            .filter { assigned.contains($0.id.uuidString) }
+            .map(\.name)
+    }
+
+    private func assetIDsRelated(
+        toCategoryID id: String) -> [String] {
+        hiddenCategoryRelations
+            .filter { $0.value.contains(id) }
+            .map(\.key)
+    }
+
+    private func fetchedAsset(
+        id: String) -> PHAsset? {
+        assets.first { $0.localIdentifier == id }
+            ?? hiddenAssets.first {
+                $0.localIdentifier == id
+            }
+    }
+
+    /// Rewrite one asset's name record so its yky+
+    /// segments match the current relations. Base
+    /// name: explicit rename, else the stored
+    /// record's base, else the original filename
+    /// stem, watermark stripped throughout. No
+    /// categories and no explicit rename removes
+    /// the record. Returns true when it changed.
+    @discardableResult
+    private func syncWatermark(
+        assetID: String,
+        originalStem: String?,
+        baseOverride: String? = nil) -> Bool {
+        let categories = categoryNames(forAssetID: assetID)
+        let explicit = assetExplicitNames.contains(assetID)
+        var base = baseOverride
+            ?? assetDisplayNames[assetID].map {
+                AlbumAssetDisplayNames.parse($0).base
+            }
+            ?? originalStem.map {
+                AlbumAssetDisplayNames.parse($0).base
+            }
+            ?? ""
+        base = base.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if base.isEmpty, let originalStem {
+            base = AlbumAssetDisplayNames
+                .parse(originalStem).base
+        }
+        let newValue: String?
+        if categories.isEmpty && !explicit {
+            newValue = nil
+        } else {
+            newValue = AlbumAssetDisplayNames.compose(
+                categories: categories,
+                base: base.isEmpty ? "未命名视频" : base)
+        }
+        guard assetDisplayNames[assetID] != newValue
+        else { return false }
+        if let newValue {
+            assetDisplayNames[assetID] = newValue
+        } else {
+            assetDisplayNames.removeValue(forKey: assetID)
+        }
+        AlbumAssetDisplayNames.save(assetDisplayNames)
+        return true
+    }
+
+    @discardableResult
+    private func syncWatermark(
+        for asset: PHAsset,
+        baseOverride: String? = nil) -> Bool {
+        syncWatermark(assetID: asset.localIdentifier,
+                      originalStem: originalStem(for: asset),
+                      baseOverride: baseOverride)
+    }
+
+    private func syncWatermarks(
+        forAssetIDs ids: [String]) {
+        for id in ids {
+            syncWatermark(
+                assetID: id,
+                originalStem: fetchedAsset(id: id).map {
+                    originalStem(for: $0)
+                })
+        }
+    }
+
+    /// Manual clear wins over an original-filename
+    /// watermark: remember to ignore it for assets
+    /// left with no relations, or reload recovery
+    /// would resurrect the cleared category.
+    private func suppressOriginalWatermark(
+        forAssetIDs ids: [String]) {
+        var changed = false
+        for id in ids
+        where (hiddenCategoryRelations[id] ?? []).isEmpty {
+            guard let asset = fetchedAsset(id: id),
+                  !AlbumAssetDisplayNames
+                    .parse(originalStem(for: asset))
+                    .categories.isEmpty
+            else { continue }
+            if assetWatermarkSuppressed.insert(id).inserted {
+                changed = true
+            }
+        }
+        if changed {
+            AlbumAssetDisplayNames.saveSuppressed(
+                assetWatermarkSuppressed)
+        }
+    }
+
+    private func clearWatermarkSuppression(
+        for asset: PHAsset) {
+        if assetWatermarkSuppressed
+            .remove(asset.localIdentifier) != nil {
+            AlbumAssetDisplayNames.saveSuppressed(
+                assetWatermarkSuppressed)
+        }
+    }
+
+    /// Auto-classify from watermarks: an asset with
+    /// no relations adopts the categories named in
+    /// its stored record and original filename
+    /// (creating missing categories); an asset with
+    /// relations keeps them and its watermark is
+    /// rewritten to match, so a stale watermark
+    /// never overrides a manual setting. Writes
+    /// only on change, so reload cannot loop.
+    private func recoverWatermarkCategories(
+        for fetched: [PHAsset]) {
+        var createdCategories = 0
+        var recoveredAssets = 0
+        var syncedRecords = 0
+        var categoriesChanged = false
+        var relationsChanged = false
+        for asset in fetched {
+            let id = asset.localIdentifier
+            let stem = originalStem(for: asset)
+            if validCategoryIDs(for: asset).isEmpty {
+                var names: [String] = []
+                let stored = assetDisplayNames[id].map {
+                    AlbumAssetDisplayNames.parse($0).categories
+                } ?? []
+                let original = assetWatermarkSuppressed
+                    .contains(id)
+                    ? []
+                    : AlbumAssetDisplayNames
+                        .parse(stem).categories
+                for raw in stored + original {
+                    let name = cleanedCategoryName(raw)
+                    guard !name.isEmpty,
+                          !names.contains(where: {
+                              $0.localizedCaseInsensitiveCompare(
+                                  name) == .orderedSame
+                          })
+                    else { continue }
+                    names.append(name)
+                }
+                if !names.isEmpty {
+                    var ids: [String] = []
+                    for name in names {
+                        if let existing = hiddenCategories
+                            .first(where: {
+                                $0.name
+                                    .localizedCaseInsensitiveCompare(
+                                        name) == .orderedSame
+                            }) {
+                            ids.append(
+                                existing.id.uuidString)
+                        } else {
+                            let category = HiddenAlbumCategory(
+                                id: UUID(), name: name,
+                                order: (hiddenCategories
+                                    .map(\.order).max() ?? -1) + 1)
+                            hiddenCategories.append(category)
+                            categoriesChanged = true
+                            createdCategories += 1
+                            ids.append(
+                                category.id.uuidString)
+                        }
+                    }
+                    hiddenCategoryRelations[id] = ids
+                    relationsChanged = true
+                    recoveredAssets += 1
+                }
+            }
+            if syncWatermark(assetID: id,
+                             originalStem: stem) {
+                syncedRecords += 1
+            }
+        }
+        if categoriesChanged {
+            HiddenAlbumCategories.saveCategories(
+                hiddenCategories)
+        }
+        if relationsChanged {
+            HiddenAlbumCategories.saveRelations(
+                hiddenCategoryRelations)
+        }
+        if recoveredAssets > 0 || syncedRecords > 0 {
+            AppLog.write("photos",
+                "watermark recover assets=\(recoveredAssets) createdCategories=\(createdCategories) synced=\(syncedRecords)")
+        }
+    }
+
+    private func originalStem(for asset: PHAsset) -> String {
+        if let cached = originalStemCache[
+            asset.localIdentifier] {
+            return cached
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let resource = resources.first { $0.type == .video }
+            ?? resources.first { $0.type == .fullSizeVideo }
+            ?? resources.first
+        guard let filename = resource?.originalFilename,
+              !filename.isEmpty else { return "" }
+        let stem = (filename as NSString)
+            .deletingPathExtension
+        originalStemCache[asset.localIdentifier] = stem
+        return stem
+    }
+
+    private func saveAssetDisplayName(_ asset: PHAsset,
+                                      to raw: String) {
+        // The field edits the base name only; any
+        // yky+ segments typed or pasted are stripped
+        // and the current category watermark is
+        // rewritten around the new base.
+        let cleaned = AlbumAssetDisplayNames.parse(
+            raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+        ).base
+        if cleaned.isEmpty {
+            assetExplicitNames.remove(asset.localIdentifier)
+            AlbumAssetDisplayNames.saveExplicit(
+                assetExplicitNames)
+            syncWatermark(
+                for: asset,
+                baseOverride: AlbumAssetDisplayNames
+                    .parse(originalStem(for: asset)).base)
+            AppLog.write("photos", "asset display name cleared")
+            showStatus("已恢复默认显示名称")
+        } else {
+            assetExplicitNames.insert(asset.localIdentifier)
+            AlbumAssetDisplayNames.saveExplicit(
+                assetExplicitNames)
+            syncWatermark(for: asset, baseOverride: cleaned)
+            AppLog.write("photos", "asset display name saved")
+            showStatus("已重命名")
+        }
+    }
+
+    private func showStatus(_ text: String) {
+        errorText = text
+        statusSeq += 1
+        let seq = statusSeq
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if seq == statusSeq { errorText = "" }
+        }
+    }
+
+    /// Build 82: move between the main album and the
+    /// system hidden album. PhotoKit may show its own
+    /// confirmation; cancelling it is not an error.
+    /// onSuccess runs before reload so relation
+    /// changes land with the refreshed grids;
+    /// onFailure runs on any failure (including user
+    /// cancellation) so callers can roll back, while
+    /// category relations otherwise stay untouched.
+    private func setHidden(_ asset: PHAsset, hidden: Bool,
+                           successStatus: String,
+                           onSuccess: (() -> Void)? = nil,
+                           onFailure: (() -> Void)? = nil) {
+        errorText = ""
+        statusSeq += 1
+        PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetChangeRequest(for: asset)
+            // Swift imports ObjC setHidden: as the
+            // read/write isHidden property.
+            request.isHidden = hidden
+        } completionHandler: { success, error in
+            Task { @MainActor in
+                let action = hidden ? "hide" : "unhide"
+                if success {
+                    AppLog.write("photos",
+                                 "asset \(action) success")
+                    onSuccess?()
+                    reload()
+                    showStatus(successStatus)
+                } else if let error {
+                    onFailure?()
+                    let ns = error as NSError
+                    AppLog.write("photos",
+                        "asset \(action) failed code=\(ns.code)")
+                    if !(ns.domain == PHPhotosErrorDomain
+                         && ns.code
+                            == PHPhotosError.userCancelled.rawValue) {
+                        errorText = (hidden
+                            ? "移动到隐藏相册失败："
+                            : "移出隐藏相册失败：")
+                            + error.localizedDescription
+                    }
+                } else {
+                    onFailure?()
+                    AppLog.write("photos",
+                                 "asset \(action) failed")
+                    errorText = hidden
+                        ? "移动到隐藏相册失败"
+                        : "移出隐藏相册失败"
+                }
             }
         }
     }
@@ -1701,6 +3164,26 @@ struct PhotosBrowserView: View {
                 if success {
                     PhotoAssetCell.evictThumbnail(
                         id: asset.localIdentifier)
+                    if assetDisplayNames.removeValue(
+                        forKey: asset.localIdentifier) != nil {
+                        AlbumAssetDisplayNames.save(
+                            assetDisplayNames)
+                    }
+                    if hiddenCategoryRelations.removeValue(
+                        forKey: asset.localIdentifier) != nil {
+                        HiddenAlbumCategories.saveRelations(
+                            hiddenCategoryRelations)
+                    }
+                    if assetExplicitNames.remove(
+                        asset.localIdentifier) != nil {
+                        AlbumAssetDisplayNames.saveExplicit(
+                            assetExplicitNames)
+                    }
+                    if assetWatermarkSuppressed.remove(
+                        asset.localIdentifier) != nil {
+                        AlbumAssetDisplayNames.saveSuppressed(
+                            assetWatermarkSuppressed)
+                    }
                     AppLog.write("photos", "deleted original")
                     reload()
                 } else if let error {
@@ -1718,10 +3201,34 @@ struct PhotosBrowserView: View {
         }
     }
 
-    private func play(_ asset: PHAsset) {
+    /// Build 82 (Scott 2026-12-25 「相册视频打开后
+    /// 上下滑动不能切换」+「播放要和资源库打开视频
+    /// 操作一致」): the playlist is the whole grid
+    /// context the user tapped in (main assets, or
+    /// the filtered hidden list), same order, so
+    /// swipe / 选集 / 下一集 step inside it exactly
+    /// like a library playlist. Only the tapped
+    /// asset is resolved here; neighbours stay
+    /// yuanku-photo:// placeholders with their
+    /// localIdentifier and the player lazily
+    /// requestAVAssets each on switch -- resolving
+    /// 573 iCloud originals up front would trigger
+    /// a mass download. Titles: explicit display
+    /// name, else original stem, watermark stripped.
+    private func play(_ asset: PHAsset,
+                      in context: [PHAsset]) {
         guard loadingID == nil else { return }
         loadingID = asset.localIdentifier
         errorText = ""
+        // Snapshot the context order at tap time;
+        // titles come from the stem cache reload
+        // already filled, no per-asset downloads.
+        let contextIDs = context.map(\.localIdentifier)
+        let contextTitles = context.map { a in
+            displayName(for: a)
+                ?? AlbumAssetDisplayNames.parse(
+                    originalStem(for: a)).base
+        }
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true  // iCloud originals
         options.deliveryMode = .highQualityFormat
@@ -1730,10 +3237,46 @@ struct PhotosBrowserView: View {
             Task { @MainActor in
                 loadingID = nil
                 if let urlAsset = avAsset as? AVURLAsset {
-                    let name = urlAsset.url.lastPathComponent
-                    AppLog.write("photos", "play name=\(name)")
-                    onPlay(urlAsset.url,
-                           [PlaylistItem(url: urlAsset.url, title: name)])
+                    var list: [PlaylistItem] = []
+                    list.reserveCapacity(contextIDs.count)
+                    for (i, id) in contextIDs.enumerated() {
+                        let title = contextTitles[i]
+                            .isEmpty ? "未命名视频"
+                            : contextTitles[i]
+                        if id == asset.localIdentifier {
+                            list.append(PlaylistItem(
+                                url: urlAsset.url,
+                                title: title,
+                                photoAssetID: id))
+                        } else {
+                            let encoded = id
+                                .addingPercentEncoding(
+                                    withAllowedCharacters:
+                                        .alphanumerics
+                                        .union(CharacterSet(
+                                            charactersIn:
+                                                "-._~")))
+                                ?? id
+                            let placeholder = URL(
+                                string: "yuanku-photo://"
+                                    + encoded)
+                                ?? urlAsset.url
+                            list.append(PlaylistItem(
+                                url: placeholder,
+                                title: title,
+                                photoAssetID: id))
+                        }
+                    }
+                    if list.isEmpty {
+                        list = [PlaylistItem(
+                            url: urlAsset.url,
+                            title: "未命名视频",
+                            photoAssetID:
+                                asset.localIdentifier)]
+                    }
+                    AppLog.write("photos",
+                        "play album asset index=\(contextIDs.firstIndex(of: asset.localIdentifier) ?? 0)/\(list.count)")
+                    onPlay(urlAsset.url, list)
                 } else {
                     let err = info?[PHImageErrorKey] as? Error
                     errorText = "相册视频打开失败"
@@ -1987,6 +3530,7 @@ final class PhotosChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
 
 private struct PhotoAssetCell: View {
     var asset: PHAsset
+    var displayName: String? = nil
     var loading: Bool
     var onTap: () -> Void
     var onLongPress: () -> Void = {}
@@ -2022,6 +3566,24 @@ private struct PhotoAssetCell: View {
                             .resizable().scaledToFill()
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if let displayName, !displayName.isEmpty {
+                        Text(displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 68,
+                                   alignment: .leading)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                Color.black.opacity(0.55),
+                                in: RoundedRectangle(
+                                    cornerRadius: 4))
+                            .padding(4)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if loading {
                         ProgressView()
@@ -2053,7 +3615,9 @@ private struct PhotoAssetCell: View {
                         .notificationOccurred(.success)
                     onLongPress()
                 })
-        .accessibilityLabel("相册视频，时长 \(durationText)")
+        .accessibilityLabel(displayName.map {
+            "相册视频，\($0)，时长 \(durationText)"
+        } ?? "相册视频，时长 \(durationText)")
         .accessibilityHint("播放，带实时翻译")
         .task(id: asset.localIdentifier) {
             let key = asset.localIdentifier as NSString
