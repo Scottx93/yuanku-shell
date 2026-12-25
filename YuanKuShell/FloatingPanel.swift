@@ -176,12 +176,6 @@ struct FloatingPanel<Content: View>: View {
     /// 触发按钮的全局 frame：非零时面板底边浮在按钮
     /// 上方 8pt（选项就在手指上方），不用固定底距。
     var anchorFrame: CGRect = .zero
-    /// Long-press anchor (album cell / finger): panel
-    /// floats beside the pressed cell, flipping above/
-    /// below at screen edges and clamping horizontally
-    /// so it never leaves the screen or covers the
-    /// finger. Zero = legacy bottom/top anchoring.
-    var pointAnchor: CGRect = .zero
     /// 浮现 scale 锚点（朝向触发按钮，bottomTrailing
     /// 附近）；仅 trailingAnchored 时用。
     var transitionAnchor: UnitPoint = .bottomTrailing
@@ -200,6 +194,12 @@ struct FloatingPanel<Content: View>: View {
     /// 超出滚动），展开全屏时插值到全屏高。nil =
     /// 内容本身长（详情/字幕设定），保持封顶高度。
     var preferredContentHeight: CGFloat? = nil
+    /// Long-press anchor (album cell / finger): panel
+    /// floats beside the pressed cell, flipping above/
+    /// below at screen edges and clamping horizontally
+    /// so it never leaves the screen or covers the
+    /// finger. Zero = legacy bottom/top anchoring.
+    var pointAnchor: CGRect = .zero
     var contentAtTop: Bool = true
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
