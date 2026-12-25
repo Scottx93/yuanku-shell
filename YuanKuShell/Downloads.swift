@@ -2057,7 +2057,7 @@ struct PhotosBrowserView: View {
         let currentIDs = moveDestinationAsset.map {
             validCategoryIDs(for: $0)
         } ?? []
-        NavigationStack {
+        return NavigationStack {
             List {
                 Section {
                     if !moveDestinationIsHidden {
