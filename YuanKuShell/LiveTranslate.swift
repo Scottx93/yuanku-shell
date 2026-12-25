@@ -7328,25 +7328,20 @@ struct LivePlayerView: View {
                 HStack(spacing: 0) {
                     if seekFeedbackForward { Spacer(minLength: 0) }
                     ZStack {
-                        Ellipse()
-                            .fill(.white.opacity(0.16))
-                            .frame(width: proxy.size.width * 0.66,
-                                   height: UIScreen.main.bounds.height * 0.92)
-                            .offset(x: seekFeedbackForward
-                                    ? proxy.size.width * 0.16
-                                    : -proxy.size.width * 0.16)
-                        VStack(spacing: 4) {
+                        VStack(spacing: 2) {
                             Text(seekFeedbackForward
                                  ? "+\(seekFeedbackTotal)秒"
                                  : "-\(seekFeedbackTotal)秒")
-                                .font(.system(size: 34, weight: .bold))
+                                .font(.system(size: 22, weight: .bold))
                             Text(fmt(seekFeedbackTarget))
                                 .font(.subheadline.weight(.medium))
                                 .opacity(0.85)
                         }
                         .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.45),
-                                radius: 6, y: 1)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.black.opacity(0.45),
+                                    in: Capsule())
                     }
                     .frame(width: proxy.size.width / 2)
                     .clipped()
@@ -12845,6 +12840,8 @@ struct LivePlayerView: View {
                 }
             }
         }
+        vlcEngine.suppressCoverUntil =
+            Date().addingTimeInterval(3)
         AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", current)) target=\(String(format: "%.1f", target))")
         endScrub()
     }

@@ -179,7 +179,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var firstFrameConfirmTicks = 0
     private var lastRawClock: Double = -1
     private var lastRawAdvanceAt = Date.distantPast
+    var suppressCoverUntil = Date.distantPast
     func beginPictureCover(anchor: Double, reason: String) {
+        // Double-tap jump: no cover (Scott 2026-12-25).
+        if reason != "retry", Date() < suppressCoverUntil {
+            AppLog.write("player", "picture cover suppressed reason=jump anchor=\(String(format: "%.1f", anchor))")
+            return
+        }
         // Cover only for a genuinely black / buffering
         // picture. If VLC already has a sized picture at
         // the anchor (playing, or paused on the preview
