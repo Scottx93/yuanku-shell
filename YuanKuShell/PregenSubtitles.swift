@@ -1155,8 +1155,14 @@ enum PregenTranscriber {
             ? String(Int(min(resumeSec, 1_000_000_000)))
             : String(format: "%.3f", resumeSec)
         comps.path = "/api/audio"
-        comps.queryItems = [URLQueryItem(name: "rel", value: serverRel),
-                            URLQueryItem(name: "startSec", value: startText)]
+        // Strict rel encoding: queryItems leaves '&' raw and
+        // truncates filenames containing it (build 75 fix).
+        var relAllowed = CharacterSet.alphanumerics
+        relAllowed.insert(charactersIn: "-._~/")
+        let encodedRel = serverRel.addingPercentEncoding(
+            withAllowedCharacters: relAllowed) ?? serverRel
+        comps.percentEncodedQuery =
+            "rel=\(encodedRel)&startSec=\(startText)"
         guard let audioURL = comps.url else { return nil }
         guard await waitIfPaused() else { throw PregenError.cancelled }
         phase("服务器抽取音频")

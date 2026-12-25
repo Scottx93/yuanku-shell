@@ -1220,7 +1220,7 @@ struct SettingsTabView: View {
     // its subpage, and back pops the path normally.
     private enum SettingsRoute: Hashable {
         case playback, aiSubtitles, appearance, cache
-        case mediaServer, logFeedback, about
+        case mediaServer, logFeedback, about, netTest
     }
     @State private var settingsPath: [SettingsRoute] = []
 
@@ -1314,6 +1314,7 @@ struct SettingsTabView: View {
                 // 点进媒体服务器子页才显示。
                 settingsNavRow(title: "媒体服务器", systemName: "server.rack", route: .mediaServer)
                 settingsNavRow(title: "日志与反馈", systemName: "doc.text", route: .logFeedback)
+                settingsNavRow(title: "网络测试", systemName: "speedometer", route: .netTest)
                 // Build 60 (Scott 2026-12-24): 版本不在列表显示,
                 // 点进关于源库子页才显示。
                 settingsNavRow(title: "关于源库", systemName: "info.circle", route: .about)
@@ -1361,6 +1362,10 @@ struct SettingsTabView: View {
             case .logFeedback:
                 settingsSubpage("日志与反馈") {
                     Section { logFeedbackContent }
+                }
+            case .netTest:
+                settingsSubpage("网络测试") {
+                    Section { NetTestSettingsContent(serverURL: serverURL) }
                 }
             case .about:
                 settingsSubpage("关于源库") {

@@ -5521,10 +5521,47 @@ struct LivePlayerView: View {
     /// 16:10 / 18:9 / 21:9 / 2.35:1, persisted.
     @AppStorage("playerAspectRatio") private var aspectRatio = "original"
     /// Build 75 码率选择 (Scott 2026-12-25「原画 1080 720
-    /// 480」+ 360 保底档): manual, persisted, default original. Slow
-    /// link only SUGGESTS a lower tier in the panel -- never
-    /// auto-downgrades picture quality on its own.
+    /// 480」+ 360 保底档), build 76 adds 「自动」on top
+    /// (Scott 2026-12-25「没有自动选项」): playerQuality is
+    /// the user's selection -- "auto" or a manual tier --
+    /// persisted, default original.
     @AppStorage("playerQuality") private var playerQuality = "original"
+    /// Build 76 锁定推荐码率 (Scott 2026-12-25): a lock
+    /// OVERLAY, highest priority -- while on, playback is
+    /// pinned to the latest network-test recommendation and
+    /// the panel is disabled. It never overwrites
+    /// playerQuality, so turning it off restores the prior
+    /// auto/manual selection exactly.
+    @AppStorage("netTestLockRecommendedQuality")
+    private var lockRecommendedQuality = false
+    @AppStorage("netTestRecommendedQuality")
+    private var recommendedQuality = ""
+    private static let qualityTiers =
+        ["original", "1080", "720", "480", "360"]
+    private var qualityLocked: Bool {
+        lockRecommendedQuality
+            && Self.qualityTiers.contains(recommendedQuality)
+    }
+    /// 自动 resolves to: latest speed-test recommendation,
+    /// else the adaptive engine's measured-throughput tier,
+    /// else original (a background speed test then refines
+    /// it -- see maybeStartAutoNetTest).
+    private var autoQuality: String {
+        if Self.qualityTiers.contains(recommendedQuality) {
+            return recommendedQuality
+        }
+        return RemoteAdaptive.shared.suggestedQualityKey
+            ?? "original"
+    }
+    private var effectiveQuality: String {
+        if qualityLocked { return recommendedQuality }
+        return playerQuality == "auto" ? autoQuality
+            : playerQuality
+    }
+    /// Background speed test for 自动 with no recommendation
+    /// yet; cooldown stops a failing test looping per episode.
+    @StateObject private var autoNetTestRunner = NetTestRunner()
+    @State private var autoNetTestLastStart = Date.distantPast
     @State private var pinchScale: CGFloat = 1
     @State private var pinchLastScale: CGFloat = 1
     @State private var pinchOffset: CGSize = .zero
@@ -5809,7 +5846,20 @@ struct LivePlayerView: View {
     /// 4K test (ResolutionLabel), so dynamic range is
     /// deliberately not consulted here.
     private var infoToastIsGoldResolution: Bool {
-        ResolutionLabel.isGold(infoToastLabel)
+        // Gold only for original-quality playback (Scott
+        // 2026-12-25 「不是原画就不要显示金标」): a
+        // transcode tier shows its own plain badge instead.
+        !transcodeActive
+            && ResolutionLabel.isGold(infoToastLabel)
+    }
+    /// Badge text actually shown: original = source
+    /// resolution (+ dynamic range); transcode tier =
+    /// current tier label (e.g. 720p), plain, no HDR.
+    private var infoBadgeText: String {
+        if transcodeActive { return qualityLabel }
+        return infoToastDynamicRange.isEmpty
+            ? infoToastLabel
+            : "\(infoToastLabel) \(infoToastDynamicRange)"
     }
     private var infoGoldGradient: LinearGradient {
         LinearGradient(
@@ -5972,8 +6022,8 @@ struct LivePlayerView: View {
             && ["http", "https"].contains(
                 it.url.scheme?.lowercased() ?? "")
     }
-    private var qualityLabel: String {
-        switch playerQuality {
+    private func label(forQuality quality: String) -> String {
+        switch quality {
         case "1080": return "1080p"
         case "720": return "720p"
         case "480": return "480p"
@@ -5981,8 +6031,31 @@ struct LivePlayerView: View {
         default: return "原画"
         }
     }
+    private var qualityLabel: String {
+        label(forQuality: effectiveQuality)
+    }
+    /// 更多选单码率副标题: locked shows the pinned tier,
+    /// 自动 shows the tier it currently resolves to.
+    private var qualityMenuSubtitle: String {
+        if qualityLocked { return "\(qualityLabel) · 已锁定" }
+        if playerQuality == "auto" {
+            return "自动 · \(qualityLabel)"
+        }
+        return qualityLabel
+    }
+    /// Strict query-value encoding for rel: URLComponents
+    /// .queryItems leaves '&' (and '+', '#') unencoded, so a
+    /// filename containing '&' truncated rel server-side and
+    /// transcode 404ed (build 75 log 2026-12-25 13:41).
+    /// Encode everything except unreserved + '/' path sep.
+    private func encodedRelQuery(_ rel: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~/")
+        return rel.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? rel
+    }
     private var transcodeActive: Bool {
-        playerQuality != "original" && isServerItem(item)
+        effectiveQuality != "original" && isServerItem(item)
     }
     /// Picture URL for a quality at a start position.
     /// Original = the file itself; tiers = live server
@@ -5996,27 +6069,16 @@ struct LivePlayerView: View {
                 url: it.url, resolvingAgainstBaseURL: false)
         else { return vlcURL(for: it) }
         comp.path = "/api/transcode"
-        comp.queryItems = [
-            URLQueryItem(name: "rel", value: rel),
-            URLQueryItem(name: "quality", value: quality),
-            URLQueryItem(name: "startSec",
-                         value: String(format: "%.1f",
-                                       max(startSec, 0))),
-        ]
+        comp.percentEncodedQuery =
+            "rel=\(encodedRelQuery(rel))"
+            + "&quality=\(quality)"
+            + "&startSec=\(String(format: "%.1f", max(startSec, 0)))"
         return comp.url ?? vlcURL(for: it)
     }
-    /// Switch quality mid-playback at the current position.
-    /// Picture reloads (transcode restart / back to file);
+    /// Reload the picture stream for a resolved tier at the
+    /// current position (transcode restart / back to file);
     /// subtitle pipeline keeps reading the original file.
-    private func switchQuality(_ quality: String) {
-        guard quality != playerQuality else {
-            closeOptionPanel(); return
-        }
-        playerQuality = quality
-        closeOptionPanel()
-        announce("码率：\(qualityLabel)")
-        AppLog.write("player",
-            "quality switch -> \(quality) t=\(String(format: "%.1f", current))")
+    private func reloadPictureQuality(_ quality: String) {
         guard useVLC, isServerItem(item) else { return }
         let playing = vlcEngine.userWantsPlaying
         if quality == "original" {
@@ -6031,6 +6093,76 @@ struct LivePlayerView: View {
             fetchTranscodeDuration()
         }
     }
+    /// Switch selection mid-playback: "auto" or a manual
+    /// tier. Picture reloads only when the RESOLVED tier
+    /// changes (manual 480 -> 自动 resolving to 480 is a
+    /// no-op for the stream).
+    private func switchQuality(_ quality: String) {
+        guard !qualityLocked else {
+            announce("码率已锁定为\(qualityLabel)，在设置 › 网络测试关闭锁定")
+            AppLog.write("player",
+                "quality switch blocked: locked -> \(effectiveQuality)")
+            return
+        }
+        guard quality != playerQuality else {
+            if quality == "auto" { maybeStartAutoNetTest() }
+            closeOptionPanel(); return
+        }
+        let before = effectiveQuality
+        playerQuality = quality
+        if quality == "auto" { maybeStartAutoNetTest() }
+        closeOptionPanel()
+        announce(quality == "auto"
+                 ? "码率：自动 · \(qualityLabel)"
+                 : "码率：\(qualityLabel)")
+        AppLog.write("player",
+            "quality switch -> \(quality) effective=\(effectiveQuality) t=\(String(format: "%.1f", current))")
+        if effectiveQuality != before {
+            reloadPictureQuality(effectiveQuality)
+        }
+    }
+    /// 自动 with no speed-test recommendation yet: play at
+    /// the adaptive/original tier now, measure in the
+    /// background, then switch to the recommended tier at
+    /// the current position. No-op when locked (lock wins),
+    /// when a recommendation exists, or within cooldown.
+    private func maybeStartAutoNetTest() {
+        guard playerQuality == "auto", !qualityLocked,
+              !Self.qualityTiers.contains(recommendedQuality),
+              isServerItem(item), useVLC,
+              !autoNetTestRunner.running,
+              Date().timeIntervalSince(autoNetTestLastStart) > 300,
+              var comp = URLComponents(
+                url: item.url, resolvingAgainstBaseURL: false)
+        else { return }
+        comp.path = "/"
+        comp.query = nil
+        guard let origin = comp.url else { return }
+        autoNetTestLastStart = Date()
+        let relKey = item.rel
+        let before = effectiveQuality
+        AppLog.write("player",
+            "auto quality: no recommendation, background nettest start effective=\(before)")
+        Task {
+            await autoNetTestRunner.run(
+                serverURL: origin.absoluteString)
+            // Runner persists via UserDefaults; re-read so
+            // @AppStorage state is certain, then switch if
+            // still on 自动 for the same video.
+            if let rec = UserDefaults.standard.string(
+                forKey: "netTestRecommendedQuality"),
+               Self.qualityTiers.contains(rec) {
+                recommendedQuality = rec
+            }
+            guard playerQuality == "auto", !qualityLocked,
+                  item.rel == relKey,
+                  effectiveQuality != before else { return }
+            AppLog.write("player",
+                "auto quality: nettest done \(before) -> \(effectiveQuality) t=\(String(format: "%.1f", current))")
+            announce("码率：自动 · \(qualityLabel)")
+            reloadPictureQuality(effectiveQuality)
+        }
+    }
     /// Transcode TS has no duration; fetch it from meta so
     /// the scrub bar spans the whole film.
     private func fetchTranscodeDuration() {
@@ -6039,10 +6171,8 @@ struct LivePlayerView: View {
                 url: item.url, resolvingAgainstBaseURL: false)
         else { return }
         comp.path = "/api/transcode"
-        comp.queryItems = [
-            URLQueryItem(name: "rel", value: rel),
-            URLQueryItem(name: "meta", value: "1"),
-        ]
+        comp.percentEncodedQuery =
+            "rel=\(encodedRelQuery(rel))&meta=1"
         guard let url = comp.url else { return }
         let relKey = rel
         Task {
@@ -6066,13 +6196,27 @@ struct LivePlayerView: View {
                       maxWidth: 320, widthFraction: 0.58,
                       trailingAnchored: true, topAnchored: true,
                       anchorFrame: moreButtonFrame,
-                      preferredContentHeight: 380,
+                      preferredContentHeight: 440,
                       onClose: { optionPanel = nil }) {
             ScrollView {
                 VStack(spacing: 0) {
-                    if RemoteAdaptive.shared.currentTier
+                    if qualityLocked {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 14,
+                                              weight: .semibold))
+                            Text("已锁定推荐码率：\(qualityLabel)，在设置 › 网络测试关闭锁定")
+                                .font(.caption)
+                        }
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                    } else if playerQuality != "auto",
+                       RemoteAdaptive.shared.currentTier
                         == .firstFrame,
-                       playerQuality == "original" {
+                       effectiveQuality == "original" {
                         Text("当前链路较慢，建议切 480p 或 360p 保底")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -6080,6 +6224,17 @@ struct LivePlayerView: View {
                                    alignment: .leading)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 8)
+                    }
+                    optionRow(
+                        title: "自动",
+                        subtitle: Self.qualityTiers.contains(
+                            recommendedQuality)
+                            ? "按测速建议 · 当前\(label(forQuality: autoQuality))"
+                            : "按链路自动选档 · 当前\(label(forQuality: autoQuality))",
+                        checked: qualityLocked
+                            ? false : playerQuality == "auto",
+                        disabled: qualityLocked) {
+                        switchQuality("auto")
                     }
                     ForEach([("original", "原画", "原始文件"),
                              ("1080", "1080p",
@@ -6092,7 +6247,10 @@ struct LivePlayerView: View {
                               "转码 · 约 600kbps 保底")],
                             id: \.0) { q, label, sub in
                         optionRow(title: label, subtitle: sub,
-                                  checked: playerQuality == q) {
+                                  checked: qualityLocked
+                                      ? effectiveQuality == q
+                                      : playerQuality == q,
+                                  disabled: qualityLocked) {
                             switchQuality(q)
                         }
                     }
@@ -6389,14 +6547,10 @@ struct LivePlayerView: View {
                                 // 4K+ gold: "4K HDR" and
                                 // "4K SDR" alike.
                                 GoldShimmerText(
-                                    text: infoToastDynamicRange.isEmpty
-                                        ? infoToastLabel
-                                        : "\(infoToastLabel) \(infoToastDynamicRange)",
+                                    text: infoBadgeText,
                                     font: .system(size: 13, weight: .semibold))
                             } else {
-                                Text(infoToastDynamicRange.isEmpty
-                                     ? infoToastLabel
-                                     : "\(infoToastLabel) \(infoToastDynamicRange)")
+                                Text(infoBadgeText)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundColor(.white)
                             }
@@ -6608,15 +6762,11 @@ struct LivePlayerView: View {
                                 Group {
                                     if infoToastIsGoldResolution {
                                         GoldShimmerText(
-                                            text: infoToastDynamicRange.isEmpty
-                                                ? infoToastLabel
-                                                : "\(infoToastLabel) \(infoToastDynamicRange)",
+                                            text: infoBadgeText,
                                             font: .caption.weight(.semibold)
                                                 .monospacedDigit())
                                     } else {
-                                        Text(infoToastDynamicRange.isEmpty
-                                             ? infoToastLabel
-                                             : "\(infoToastLabel) \(infoToastDynamicRange)")
+                                        Text(infoBadgeText)
                                             .font(.caption.weight(.semibold)
                                                 .monospacedDigit())
                                             .foregroundColor(.white)
@@ -6664,8 +6814,8 @@ struct LivePlayerView: View {
                             } action: { infoBadgeFrame = $0 }
                             .allowsHitTesting(false)
                             .accessibilityLabel(infoToastHighSubtitle
-                                ? "分辨率 \(infoToastLabel)，高精字幕"
-                                : "分辨率 \(infoToastLabel)")
+                                ? "分辨率 \(infoBadgeText)，高精字幕"
+                                : "分辨率 \(infoBadgeText)")
                         }
                         if !isPlaying, item.rel != nil,
                            bridge != nil {
@@ -7824,7 +7974,7 @@ struct LivePlayerView: View {
                     if isServerItem(item) {
                         optionRow(icon: "speedometer",
                                   title: "码率",
-                                  subtitle: qualityLabel,
+                                  subtitle: qualityMenuSubtitle,
                                   chevron: true) {
                             withAnimation(chromeAnimation) {
                                 optionPanel = .quality
@@ -11137,7 +11287,9 @@ struct LivePlayerView: View {
         // recognizer work; FFmpeg + recognition follow in the
         // background and subtitles catch up.
         if useVLC {
-            vlcEngine.sync(url: vlcURL(for: item), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item))
+            vlcEngine.sync(url: pictureURL(for: item, quality: effectiveQuality, startSec: 0), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item))
+            if transcodeActive { fetchTranscodeDuration() }
+            maybeStartAutoNetTest()
         }
         armInfoToast()
         loadResolution(item.url)
@@ -11183,8 +11335,9 @@ struct LivePlayerView: View {
             player?.pause() // single engine: AVPlayer never streams
             player?.isMuted = true
             player?.volume = 0
-            vlcEngine.sync(url: pictureURL(for: it, quality: playerQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it))
+            vlcEngine.sync(url: pictureURL(for: it, quality: effectiveQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it))
             if transcodeActive { fetchTranscodeDuration() }
+            maybeStartAutoNetTest()
         }
         armInfoToast()
         loadResolution(it.url)
@@ -11636,7 +11789,7 @@ struct LivePlayerView: View {
                 // at target (server kills old ffmpeg).
                 vlcEngine.reloadPicture(
                     url: pictureURL(for: item,
-                                    quality: playerQuality,
+                                    quality: effectiveQuality,
                                     startSec: scrubValue),
                     startTime: scrubValue,
                     playing: wasPlayingBeforeScrub)
