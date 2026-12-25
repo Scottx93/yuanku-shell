@@ -6390,9 +6390,9 @@ struct LivePlayerView: View {
             if showControls && !controlsLocked {
                 VStack(spacing: 0) {
                     // Top bar (dd proportions, Scott 2026-12-24):
-                    // X  title  badges  aspect  ... (投屏/小窗
+                    // X  badges  aspect  ... (投屏/小窗
                     // in panel; abbreviation badges sit
-                    // between title and aspect icon)
+                    // beside aspect icon)
                     // No 弹幕 (源库 has none); PiP kept between
                     // aspect and AirPlay. 44pt targets with 2pt
                     // gaps give dd-like ~46pt icon centres.
@@ -6404,16 +6404,16 @@ struct LivePlayerView: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("关闭播放器")
-                        Text(item.title).font(.title3).lineLimit(1).truncationMode(.tail)
-                            .padding(.leading, 10)
-                            .layoutPriority(0)
+                        // Filename hidden (Scott 2026-12-25):
+                        // top bar keeps only close, badges and
+                        // tools; filename stays in 影片详情.
                         Spacer(minLength: 8)
                         if !infoToastLabel.isEmpty {
                             // Abbreviation badges (Scott
                             // 2026-12-24): after the info card
                             // shrinks, "4K HDR" (+ "高精字幕"
                             // when present) stays here in the
-                            // top bar, between title and the
+                            // top bar, beside the
                             // aspect icon, right-aligned.
                             // Display-only, never opens the
                             // card; hidden while the card is
@@ -12072,13 +12072,14 @@ struct LivePlayerView: View {
                 faceCandidates = payload.actorCandidates
                 faceCurrentActors = payload.actors
 
-                // Build 72 auto-clearest: grab candidate
+                // Build 72/73 auto-best-quality: grab candidate
                 // frames around the paused moment through
                 // the existing /api/cover/frame preview
                 // endpoint (no server change), detect +
-                // sharpness-score every face on device,
-                // and let the panel pre-select the
-                // sharpest. 13 points, +-3s; times are
+                // quality-score every face on device
+                // (sharpness/frontal/eyes/completeness/
+                // lighting), and let the panel pre-select
+                // the best. 13 points, +-3s; times are
                 // clamped/deduped here, fetches run 4-way
                 // parallel in the page.
                 let offsets = [-3.0, -2.4, -1.8, -1.2,
@@ -12188,18 +12189,18 @@ struct LivePlayerView: View {
                     .reduce(0) { $0 + $1.faces.count }
                 let best = candidates
                     .filter { !$0.faces.isEmpty }
-                    .max { $0.bestSharpness
-                        < $1.bestSharpness }
+                    .max { $0.bestQuality
+                        < $1.bestQuality }
                 if let best {
                     faceMessage =
-                        "已在暂停点 ±3 秒的 \(candidates.count) 帧里自动选最清晰帧（\(best.offsetLabel)），可手动切换候选帧。"
+                        "已在暂停点 ±3 秒的 \(candidates.count) 帧里自动选质量最高帧（\(best.offsetLabel)），可手动切换候选帧。"
                 } else {
                     faceMessage =
                         "暂停点 ±3 秒的 \(candidates.count) 帧里都没有检测到人脸。"
                 }
                 AppLog.write(
                     "player",
-                    "face capture frames=\(candidates.count) faces=\(faceTotal) bestOffset=\(best?.offset ?? -999) bestScore=\(best?.bestSharpness ?? 0) t=\(time) rel=\(rel)")
+                    "face capture frames=\(candidates.count) faces=\(faceTotal) bestOffset=\(best?.offset ?? -999) bestQuality=\(best?.bestQuality ?? 0) t=\(time) rel=\(rel)")
             } catch {
                 guard seq == faceCaptureSeq else { return }
                 faceLoading = false

@@ -4,9 +4,37 @@ import Vision
 
 /// Build 70 pause-frame face capture (Scott 2026-12-25):
 /// detection and cropping only. This deliberately does not
-/// identify a person or compare faces: the user manually
-/// chooses “新建演员” or an existing actor before anything
-/// is written back to the library.
+/// identify a person: the user manually chooses “新建演员”
+/// or an existing actor before anything is written back
+/// to the library. Build 73 adds a manual side-by-side
+/// comparison against saved actor photos for the user's
+/// own eyes -- no similarity score, face print, template
+/// or identity recommendation is computed anywhere.
+/// Build 73 face-quality scoring (Scott 2026-12-25):
+/// sharpness 35 + frontal pose 25 + eyes-open 15 +
+/// landmark completeness (occlusion proxy) 15 +
+/// lighting 10 = 100. Quality only, never identity.
+/// Per-face quality breakdown, each 0-100 (build 73).
+/// Measures how suitable the frame is as an avatar
+/// photo; it is not a face print and is never compared
+/// between people.
+struct FaceQualityScore {
+    var sharpness: Double = 0
+    /// Composite quality breakdown (build 73); the
+    /// auto-pick ranks by quality.total.
+    var quality: FaceQualityScore = .zero
+    var frontal: Double = 0
+    var eyesOpen: Double = 0
+    var completeness: Double = 0
+    var lighting: Double = 0
+    var total: Double {
+        sharpness * 0.35 + frontal * 0.25
+            + eyesOpen * 0.15 + completeness * 0.15
+            + lighting * 0.10
+    }
+    static let zero = FaceQualityScore()
+}
+
 struct DetectedFaceCrop: Identifiable {
     let id: Int
     /// Face rectangle in the frame, normalised with a
@@ -25,7 +53,7 @@ struct DetectedFaceCrop: Identifiable {
 
 /// One candidate frame around the paused moment
 /// (build 72): the frame image plus every face found
-/// in it, sharpest first. Frames with no face are kept
+/// in it, best quality first. Frames with no face are kept
 /// so the user can still switch to them manually.
 struct FaceFrameCandidate: Identifiable {
     let id: Int
@@ -33,8 +61,8 @@ struct FaceFrameCandidate: Identifiable {
     let time: Double
     let image: UIImage
     let faces: [DetectedFaceCrop]
-    var bestSharpness: Double {
-        faces.map(\.sharpness).max() ?? 0
+    var bestQuality: Double {
+        faces.map(\.quality.total).max() ?? 0
     }
     var offsetLabel: String {
         if abs(offset) < 0.05 { return "暂停帧" }
@@ -63,16 +91,23 @@ enum FaceCaptureProcessor {
         try await Task.detached(priority: .userInitiated) {
             let image = normalized(source)
             guard let cgImage = image.cgImage else { return [] }
-            let request = VNDetectFaceRectanglesRequest()
+            // Landmarks request (build 73) also yields
+            // pose angles and eye/nose/mouth regions for
+            // quality scoring; still locations only, no
+            // face print or identity feature is created.
+            let request = VNDetectFaceLandmarksRequest()
             let handler = VNImageRequestHandler(
                 cgImage: cgImage, orientation: .up,
                 options: [:])
             try handler.perform([request])
-            // Score every face for sharpness and return
-            // sharpest first (build 72 auto-clearest);
-            // area only breaks near-ties in ordering.
+            // Score every face for composite quality and
+            // return best first (build 73; build 72 ranked
+            // by sharpness alone, which could pick a sharp
+            // profile or closed-eyes frame). Area only
+            // breaks near-ties in ordering.
             let scored = (request.results ?? []).map {
-                observation -> (box: CGRect, score: Double,
+                observation -> (box: CGRect, raw: Double,
+                                quality: FaceQualityScore,
                                 area: CGFloat) in
                 let visionBox = observation.boundingBox
                 let box = CGRect(
@@ -80,13 +115,18 @@ enum FaceCaptureProcessor {
                     y: 1 - visionBox.maxY,
                     width: visionBox.width,
                     height: visionBox.height)
-                return (box,
-                        sharpness(cgImage: cgImage, box: box),
+                let stats = regionStats(
+                    cgImage: cgImage, box: box)
+                return (box, stats.variance,
+                        qualityScore(
+                            observation: observation,
+                            box: box, stats: stats),
                         visionBox.width * visionBox.height)
             }.sorted {
-                if abs($0.score - $1.score)
-                    > max($0.score, $1.score) * 0.02 {
-                    return $0.score > $1.score
+                if abs($0.quality.total
+                       - $1.quality.total) > 1 {
+                    return $0.quality.total
+                        > $1.quality.total
                 }
                 return $0.area > $1.area
             }
@@ -100,23 +140,31 @@ enum FaceCaptureProcessor {
                 return DetectedFaceCrop(
                     id: idBase + index, box: entry.box,
                     image: crop, jpeg: jpeg,
-                    sharpness: entry.score,
+                    sharpness: entry.raw,
+                    quality: entry.quality,
                     frameOffset: frameOffset)
             }
         }.value
     }
 
-    /// Sharpness of one face region: Laplacian variance
-    /// over the face box normalised to 128x128 grey.
-    /// Normalising the size makes frames comparable --
-    /// a larger, detailed face keeps its detail when
-    /// shrunk, a small or motion-blurred face stays
-    /// smooth when stretched, so it scores lower.
-    /// Near-black / blown-out regions are discounted.
-    /// This measures image quality only; no feature
-    /// vector is stored or compared between people.
-    private static func sharpness(
-        cgImage: CGImage, box: CGRect) -> Double {
+    /// Pixel stats of one face region over the face box
+    /// normalised to 128x128 grey: Laplacian variance
+    /// (sharpness; normalising the size makes frames
+    /// comparable -- a larger, detailed face keeps its
+    /// detail when shrunk, a small or motion-blurred
+    /// face stays smooth when stretched), mean luma,
+    /// luma deviation and clipped-pixel fraction for
+    /// the lighting score. Image quality only; no
+    /// feature vector is stored or compared.
+    private struct RegionStats {
+        var variance = 0.0
+        var meanLuma = 0.0
+        var lumaStdDev = 0.0
+        var clippedFraction = 1.0
+    }
+
+    private static func regionStats(
+        cgImage: CGImage, box: CGRect) -> RegionStats {
         let width = CGFloat(cgImage.width)
         let height = CGFloat(cgImage.height)
         let rect = CGRect(
@@ -128,7 +176,7 @@ enum FaceCaptureProcessor {
                                  width: width, height: height))
         guard rect.width >= 8, rect.height >= 8,
               let faceImage = cgImage.cropping(to: rect)
-        else { return 0 }
+        else { return RegionStats() }
         let side = 128
         var pixels = [UInt8](repeating: 0,
                              count: side * side)
@@ -137,7 +185,7 @@ enum FaceCaptureProcessor {
             bitsPerComponent: 8, bytesPerRow: side,
             space: CGColorSpaceCreateDeviceGray(),
             bitmapInfo: CGImageAlphaInfo.none.rawValue)
-        else { return 0 }
+        else { return RegionStats() }
         context.interpolationQuality = .high
         context.draw(faceImage,
                      in: CGRect(x: 0, y: 0,
@@ -160,14 +208,136 @@ enum FaceCaptureProcessor {
                 count += 1
             }
         }
-        guard count > 0 else { return 0 }
+        guard count > 0 else { return RegionStats() }
         let mean = sum / count
         var variance = max(0, sumSq / count - mean * mean)
         let meanLuma = lumaSum / count
         if meanLuma < 12 || meanLuma > 243 {
             variance *= 0.25
         }
-        return variance
+        var lumaSq = 0.0
+        var clipped = 0.0
+        for value in pixels {
+            let v = Double(value)
+            lumaSq += (v - meanLuma) * (v - meanLuma)
+            if v < 8 || v > 247 { clipped += 1 }
+        }
+        return RegionStats(
+            variance: variance, meanLuma: meanLuma,
+            lumaStdDev: (lumaSq / Double(pixels.count))
+                .squareRoot(),
+            clippedFraction: clipped
+                / Double(pixels.count))
+    }
+
+    private static func clamp100(_ value: Double)
+        -> Double {
+        min(100, max(0, value))
+    }
+
+    /// Composite quality for one detected face.
+    /// Weights: sharpness 35, frontal 25, eyes 15,
+    /// completeness 15, lighting 10 (see total).
+    private static func qualityScore(
+        observation: VNFaceObservation, box: CGRect,
+        stats: RegionStats) -> FaceQualityScore {
+        // Sharpness: log scale, variance 100 -> 0,
+        // 1k -> 33, 10k -> 67, 100k -> 100 (synthetic
+        // check build 72: clear 83k, blurred 1.6k).
+        let sharp = clamp100(
+            (log10(stats.variance + 1) - 2) / 3 * 100)
+        // Frontal pose from Vision yaw/pitch/roll
+        // (radians); missing angles fall back to nose
+        // symmetry, then neutral 50.
+        var frontal = 50.0
+        if let yaw = observation.yaw?.doubleValue,
+           let pitch = observation.pitch?.doubleValue {
+            let yawDeg = abs(yaw) * 180 / .pi
+            let pitchDeg = abs(pitch) * 180 / .pi
+            let rollDeg = abs(
+                observation.roll?.doubleValue ?? 0)
+                * 180 / .pi
+            frontal = clamp100(100
+                * exp(-pow(yawDeg / 38, 2)
+                      - pow(pitchDeg / 34, 2)
+                      - 0.4 * pow(rollDeg / 30, 2)))
+        } else if let landmarks = observation.landmarks,
+                  let nose = landmarks.nose,
+                  !nose.normalizedPoints.isEmpty {
+            let noseX = nose.normalizedPoints
+                .map(\.x).reduce(0, +)
+                / CGFloat(nose.normalizedPoints.count)
+            frontal = clamp100(
+                100 - abs(Double(noseX) - 0.5) * 260)
+        }
+        // Eyes-open: eye landmark cloud height/width;
+        // open ~0.28+, closed <0.08.
+        func eyeScore(
+            _ region: VNFaceLandmarkRegion2D?)
+            -> Double? {
+            guard let points = region?.normalizedPoints,
+                  points.count >= 4 else { return nil }
+            let xs = points.map(\.x)
+            let ys = points.map(\.y)
+            let w = Double((xs.max() ?? 0)
+                           - (xs.min() ?? 0))
+            let h = Double((ys.max() ?? 0)
+                           - (ys.min() ?? 0))
+            guard w > 0.01 else { return nil }
+            return clamp100((h / w - 0.08) / 0.20 * 100)
+        }
+        let landmarks = observation.landmarks
+        let leftEye = eyeScore(landmarks?.leftEye)
+        let rightEye = eyeScore(landmarks?.rightEye)
+        let eyes: Double
+        switch (leftEye, rightEye) {
+        case let (l?, r?): eyes = (l + r) / 2
+        case let (l?, nil): eyes = l * 0.7
+        case let (nil, r?): eyes = r * 0.7
+        case (nil, nil): eyes = 20
+        }
+        // Completeness (occlusion proxy): weighted
+        // landmark regions present with enough points;
+        // a face clipped by the frame edge is docked.
+        var completeness = 0.0
+        if let landmarks {
+            let regions: [(VNFaceLandmarkRegion2D?,
+                           Double, Int)] = [
+                (landmarks.leftEye, 15, 4),
+                (landmarks.rightEye, 15, 4),
+                (landmarks.nose, 15, 3),
+                (landmarks.outerLips, 15, 4),
+                (landmarks.leftEyebrow, 10, 3),
+                (landmarks.rightEyebrow, 10, 3),
+                (landmarks.faceContour, 10, 5),
+                (landmarks.medianLine, 10, 3),
+            ]
+            for (region, weight, minPoints) in regions
+            where (region?.pointCount ?? 0) >= minPoints {
+                completeness += weight
+            }
+        } else {
+            completeness = 30
+        }
+        if box.minX < 0.01 || box.minY < 0.01
+            || box.maxX > 0.99 || box.maxY > 0.99 {
+            completeness *= 0.85
+        }
+        // Lighting: mean luma near 130, healthy
+        // contrast, few clipped black/white pixels.
+        let meanScore = 100 * exp(
+            -pow((stats.meanLuma - 130) / 62, 2))
+        let contrastScore = clamp100(
+            stats.lumaStdDev / 45 * 100)
+        let clipScore = clamp100(
+            100 - stats.clippedFraction * 160)
+        let lighting = clamp100(meanScore * 0.45
+            + contrastScore * 0.35 + clipScore * 0.20)
+        return FaceQualityScore(
+            sharpness: sharp, frontal: frontal,
+            eyesOpen: eyes,
+            completeness: clamp100(completeness),
+            lighting: lighting)
     }
 
     /// Manual fallback when Vision finds no face (profile,
@@ -276,8 +446,8 @@ enum FaceCaptureProcessor {
 /// before the final button.
 struct FaceCapturePanel: View {
     /// Candidate frames around the paused moment,
-    /// offset-ascending; the sharpest face overall is
-    /// pre-selected (build 72), switching is manual.
+    /// offset-ascending; the best-quality face overall
+    /// is pre-selected (build 73), switching is manual.
     let frames: [FaceFrameCandidate]
     let candidates: [FaceActorCandidate]
     let currentActors: [String]
@@ -297,15 +467,17 @@ struct FaceCapturePanel: View {
     @State private var newName = ""
     @State private var region = "asia"
     @State private var search = ""
+    @State private var compareSearch = ""
     @State private var selectedActor = ""
     @State private var addToCast = true
     @FocusState private var nameFocused: Bool
     @FocusState private var searchFocused: Bool
+    @FocusState private var compareFocused: Bool
 
-    /// Frame holding the sharpest face overall.
+    /// Frame holding the best-quality face overall.
     private var bestFrame: FaceFrameCandidate? {
         frames.filter { !$0.faces.isEmpty }
-            .max { $0.bestSharpness < $1.bestSharpness }
+            .max { $0.bestQuality < $1.bestQuality }
     }
     private var currentFrame: FaceFrameCandidate? {
         if let selectedFrameID,
@@ -318,9 +490,6 @@ struct FaceCapturePanel: View {
     private var frame: UIImage? { currentFrame?.image }
     private var faces: [DetectedFaceCrop] {
         currentFrame?.faces ?? []
-    }
-    private var globalBestSharpness: Double {
-        frames.map(\.bestSharpness).max() ?? 0
     }
     private var centerCrop: DetectedFaceCrop? {
         frame.flatMap { FaceCaptureProcessor.centerCrop(in: $0) }
@@ -374,6 +543,44 @@ struct FaceCapturePanel: View {
                 || $0.display.lowercased().contains(keyword)
         }.prefix(40))
     }
+    /// Actors who already have a saved photo, for the
+    /// manual side-by-side comparison (build 73).
+    /// Ordering is only current-cast first, then library
+    /// video count -- never any resemblance to the
+    /// grabbed face, which is not measured at all.
+    private var savedPhotoCandidates: [FaceActorCandidate] {
+        let keyword = compareSearch
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        let withPhoto = candidates.filter {
+            !($0.photo ?? "").isEmpty
+        }
+        var byName: [String: FaceActorCandidate] = [:]
+        for candidate in withPhoto {
+            byName[candidate.name] = candidate
+        }
+        var ordered: [FaceActorCandidate] = []
+        for name in currentActors {
+            if let hit = byName[name] { ordered.append(hit) }
+        }
+        ordered += withPhoto
+            .filter { !currentActors.contains($0.name) }
+            .sorted {
+                if $0.count != $1.count {
+                    return $0.count > $1.count
+                }
+                return $0.name.localizedCompare($1.name)
+                    == .orderedAscending
+            }
+        return Array(ordered.filter {
+            keyword.isEmpty
+                || $0.name.lowercased().contains(keyword)
+                || $0.display.lowercased().contains(keyword)
+        }.prefix(60))
+    }
+    private var savedPhotoTotal: Int {
+        candidates.filter { !($0.photo ?? "").isEmpty }.count
+    }
     private var selectedCandidate: FaceActorCandidate? {
         filteredCandidates.first { $0.name == selectedActor }
             ?? candidates.first { $0.name == selectedActor }
@@ -401,7 +608,7 @@ struct FaceCapturePanel: View {
                     if loading {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("正在暂停点附近取多帧，自动选最清晰的人脸…")
+                            Text("正在暂停点附近取多帧，自动选质量最高的人脸…")
                                 .foregroundColor(.secondary)
                         }
                         .frame(maxWidth: .infinity,
@@ -410,8 +617,8 @@ struct FaceCapturePanel: View {
                         if let best = bestFrame {
                             Label(
                                 best.id == currentFrame?.id
-                                    ? "已自动选最清晰帧（\(best.offsetLabel)）"
-                                    : "最清晰帧在\(best.offsetLabel)，当前为手动选择的帧",
+                                    ? "已自动选质量最高帧（\(best.offsetLabel)）"
+                                    : "质量最高帧在\(best.offsetLabel)，当前为手动选择的帧",
                                 systemImage: "sparkles")
                                 .font(.footnote.weight(.semibold))
                                 .foregroundColor(.secondary)
@@ -421,6 +628,7 @@ struct FaceCapturePanel: View {
                         faceChoices
                         if let crop = selectedCrop {
                             cropPreview(crop)
+                            savedPhotoComparison(crop)
                         }
                         modePicker
                         if mode == "new" {
@@ -436,7 +644,7 @@ struct FaceCapturePanel: View {
                                            vertical: true)
                         }
                         saveButton
-                        Text("只检测人脸位置、按清晰度选帧并裁切，不做身份识别；保存前由你手动选择演员。")
+                        Text("只检测人脸位置、按质量评分（清晰度/正脸/睁眼/完整度/光线）选帧并裁切；已保存照片对照只供你肉眼比对，不计算相似度、不做身份识别，保存前由你手动选择演员。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -549,7 +757,7 @@ struct FaceCapturePanel: View {
     }
 
     /// Candidate-frame strip: tap to switch frame
-    /// manually; the auto-picked sharpest frame is
+    /// manually; the auto-picked best-quality frame is
     /// badged. No-face frames stay switchable so the
     /// centre-crop fallback remains reachable.
     @ViewBuilder
@@ -595,7 +803,7 @@ struct FaceCapturePanel: View {
                                                     lineWidth: 3))
                                         .overlay(alignment: .topLeading) {
                                             if isBest {
-                                                Text("最清晰")
+                                                Text("最佳")
                                                     .font(.caption2
                                                         .weight(.bold))
                                                     .foregroundColor(.black)
@@ -622,7 +830,7 @@ struct FaceCapturePanel: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(
-                                "候选帧\(candidate.offsetLabel)\(isBest ? "，最清晰" : "")")
+                                "候选帧\(candidate.offsetLabel)\(isBest ? "，质量最佳" : "")")
                         }
                     }
                     .padding(.vertical, 2)
@@ -652,8 +860,8 @@ struct FaceCapturePanel: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 Text(faces.count == 1
-                     ? "检测到 1 张人脸（已按清晰度排序）"
-                     : "检测到 \(faces.count) 张人脸，点框选择（已按清晰度排序）")
+                     ? "检测到 1 张人脸（已按质量排序）"
+                     : "检测到 \(faces.count) 张人脸，点框选择（已按质量排序）")
                     .font(.headline)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
@@ -682,11 +890,9 @@ struct FaceCapturePanel: View {
                                             lineWidth: 3))
                                     Text("人脸 \(index + 1)")
                                         .font(.caption)
-                                    if globalBestSharpness > 0 {
-                                        Text("清晰 \(Int((face.sharpness / globalBestSharpness * 100).rounded()))")
-                                            .font(.caption2)
-                                            .foregroundColor(.secondary)
-                                    }
+                                    Text("质量 \(Int(face.quality.total.rounded()))")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(.secondary)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -718,11 +924,203 @@ struct FaceCapturePanel: View {
                 Text("保存为方形照片，演员列表里以圆形头像显示。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
+                if !useCenterCrop {
+                    qualityBreakdown(crop.quality)
+                }
             }
             Spacer(minLength: 0)
         }
         .padding(12)
         .background(Color.secondary.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    /// Quality total + sub-scores for the selected
+    /// face (build 73). Weights: 清晰 35 / 正脸 25 /
+    /// 睁眼 15 / 完整 15 / 光线 10.
+    private func qualityBreakdown(
+        _ quality: FaceQualityScore) -> some View {
+        let items: [(String, Double)] = [
+            ("清晰", quality.sharpness),
+            ("正脸", quality.frontal),
+            ("睁眼", quality.eyesOpen),
+            ("完整", quality.completeness),
+            ("光线", quality.lighting),
+        ]
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("质量总分 \(Int(quality.total.rounded()))")
+                .font(.footnote.weight(.bold))
+            Text(items.map {
+                "\($0.0) \(Int($0.1.rounded()))"
+            }.joined(separator: " · "))
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    /// Manual comparison against saved actor photos
+    /// (build 73, Scott「识别人脸能和我已经保存的演员
+    /// 照片比对吗」): the grabbed crop sits beside the
+    /// tapped actor's saved photo for the user's own
+    /// eyes. Tapping a photo only selects that actor in
+    /// the existing update-photo flow below; nothing is
+    /// scored, ranked or matched by the app.
+    @ViewBuilder
+    private func savedPhotoComparison(
+        _ crop: DetectedFaceCrop) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("已保存演员照片对照")
+                .font(.headline)
+            Text("左边是抓取的人脸，点下方任意已保存照片放到右边，自己肉眼比对；App 不计算相似度、不会判断是谁。点选后即按该演员走「更新已有演员照片」。")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 16) {
+                VStack(spacing: 5) {
+                    Image(uiImage: crop.image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 92, height: 92)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(
+                            Color(
+                                red: 0.96, green: 0.71,
+                                blue: 0.01),
+                            lineWidth: 3))
+                    Text(useCenterCrop
+                         ? "抓取（中心裁切）"
+                         : "抓取的人脸")
+                        .font(.caption.weight(.semibold))
+                }
+                Text("对照")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.secondary)
+                    .padding(.top, 38)
+                VStack(spacing: 5) {
+                    if let candidate = selectedCandidate,
+                       !(candidate.photo ?? "").isEmpty {
+                        SavedActorPhotoView(
+                            candidate: candidate, size: 92)
+                            .overlay(Circle().stroke(
+                                Color.secondary.opacity(0.35)))
+                        Text(candidate.display)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: 92, height: 92)
+                            .overlay(
+                                Image(systemName: "person.crop.circle")
+                                    .font(.system(size: 34, weight: .semibold))
+                                    .foregroundColor(.secondary))
+                        Text("点下方照片选择")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if savedPhotoTotal == 0 {
+                Text("还没有已保存照片的演员，先新建演员或给演员保存照片后，这里就能对照。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                TextField(
+                    "搜索已保存照片的演员（共 \(savedPhotoTotal) 位）",
+                    text: $compareSearch)
+                    .padding(12)
+                    .background(
+                        Color.secondary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 10))
+                    .submitLabel(.search)
+                    .focused($compareFocused)
+                if savedPhotoCandidates.isEmpty {
+                    Text("没有符合的已保存照片演员")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(
+                            .adaptive(minimum: 68),
+                            spacing: 12)],
+                        spacing: 14) {
+                        ForEach(savedPhotoCandidates) { candidate in
+                            let isSelected =
+                                mode == "existing"
+                                && selectedActor == candidate.name
+                            Button {
+                                mode = "existing"
+                                selectedActor = candidate.name
+                                addToCast = !currentActors
+                                    .contains(candidate.name)
+                                // Bring the pick to the top
+                                // of the update list below.
+                                search = candidate.display
+                                compareFocused = false
+                            } label: {
+                                VStack(spacing: 5) {
+                                    SavedActorPhotoView(
+                                        candidate: candidate,
+                                        size: 64)
+                                        .overlay(Circle().stroke(
+                                            isSelected
+                                                ? Color(
+                                                    red: 0.96,
+                                                    green: 0.71,
+                                                    blue: 0.01)
+                                                : Color.secondary
+                                                    .opacity(0.30),
+                                            lineWidth: isSelected
+                                                ? 3 : 1))
+                                        .overlay(
+                                            alignment: .topTrailing) {
+                                            if currentActors.contains(
+                                                candidate.name) {
+                                                Text("本片")
+                                                    .font(.caption2
+                                                        .weight(.bold))
+                                                    .foregroundColor(
+                                                        .black)
+                                                    .padding(
+                                                        .horizontal, 5)
+                                                    .padding(
+                                                        .vertical, 1)
+                                                    .background(
+                                                        Color(
+                                                            red: 0.96,
+                                                            green: 0.71,
+                                                            blue: 0.01),
+                                                        in: Capsule())
+                                                    .offset(x: 6, y: -4)
+                                            }
+                                        }
+                                    Text(candidate.display)
+                                        .font(.caption)
+                                        .foregroundColor(
+                                            isSelected
+                                                ? .primary
+                                                : .secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "对照并选择\(candidate.display)的已保存照片")
+                        }
+                    }
+                    if savedPhotoCandidates.count >= 60,
+                       compareSearch.isEmpty {
+                        Text("只显示前 60 位（本片演员优先），其余用上方搜索找。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -783,14 +1181,8 @@ struct FaceCapturePanel: View {
                                 .contains(candidate.name)
                         } label: {
                             HStack(spacing: 10) {
-                                Text(String(
-                                    candidate.display.prefix(1)))
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 36, height: 36)
-                                    .background(
-                                        Color.secondary.opacity(0.55),
-                                        in: Circle())
+                                SavedActorPhotoView(
+                                    candidate: candidate, size: 36)
                                 VStack(alignment: .leading,
                                        spacing: 2) {
                                     Text(candidate.display)
@@ -806,6 +1198,7 @@ struct FaceCapturePanel: View {
                                 Spacer()
                                 if selectedActor == candidate.name {
                                     Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
                                         .foregroundColor(Color(
                                             red: 0.96,
                                             green: 0.71,
@@ -853,6 +1246,7 @@ struct FaceCapturePanel: View {
             guard let crop = selectedCrop else { return }
             nameFocused = false
             searchFocused = false
+            compareFocused = false
             if mode == "new" {
                 onSave(trimmedName, region, true, true, crop)
             } else if let candidate = selectedCandidate {
@@ -877,5 +1271,85 @@ struct FaceCapturePanel: View {
         }
         .buttonStyle(.borderedProminent)
         .disabled(!canSave)
+    }
+}
+
+/// One saved actor photo as a round avatar (build 73
+/// manual comparison): persistent image cache first,
+/// on-demand fetch on a miss, initials disc when the
+/// actor has no photo or the fetch fails. Display
+/// only -- the image is never analysed or compared
+/// by the app.
+struct SavedActorPhotoView: View {
+    let candidate: FaceActorCandidate
+    let size: CGFloat
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Text(initials)
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+                    .background(avatarColor)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .task(id: candidate.photo ?? "") {
+            await load()
+        }
+    }
+
+    private func load() async {
+        image = nil
+        guard let photo = candidate.photo,
+              !photo.isEmpty else { return }
+        if let file = PersistentImageCache
+                .cachedPhotoFileURL(file: photo),
+           let cached = UIImage(contentsOfFile: file.path) {
+            image = cached
+            return
+        }
+        if let url = await PersistentImageCache.shared
+                .ensurePhotoCached(file: photo),
+           !Task.isCancelled,
+           let fetched = UIImage(contentsOfFile: url.path) {
+            image = fetched
+        }
+    }
+
+    private var initials: String {
+        let base = candidate.display
+            .components(separatedBy: CharacterSet(
+                charactersIn: "（(")).first
+            ?? candidate.display
+        let trimmed = base.trimmingCharacters(
+            in: .whitespaces)
+        if trimmed.unicodeScalars.contains(where: {
+            (0x3040...0x30FF).contains($0.value)
+                || (0x4E00...0x9FFF).contains($0.value)
+                || (0xAC00...0xD7AF).contains($0.value)
+        }) {
+            return String(trimmed.prefix(2))
+        }
+        return trimmed.split(separator: " ").prefix(2)
+            .compactMap { $0.first }
+            .map { String($0).uppercased() }.joined()
+    }
+
+    private var avatarColor: Color {
+        var hash = 0
+        for unit in candidate.name.utf16 {
+            hash = (hash * 31 + Int(unit)) % 360
+        }
+        return Color(hue: Double(hash) / 360,
+                     saturation: 0.45, brightness: 0.55)
     }
 }

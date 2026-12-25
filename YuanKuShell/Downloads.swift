@@ -178,6 +178,23 @@ final class DownloadManager: NSObject, ObservableObject {
                 && url.deletingLastPathComponent().lastPathComponent == "Downloads"
         }
     }
+    /// rel -> "completed" / "active" for the library page's
+    /// long-press menu (build 73); failed/cancelled rels are
+    /// omitted so they can be downloaded again.
+    func webStateByRel() -> [String: String] {
+        var out: [String: String] = [:]
+        for record in records {
+            if record.state == .completed,
+               FileManager.default.fileExists(
+                   atPath: fileURL(for: record).path) {
+                out[record.rel] = "completed"
+            } else if record.isActive || record.state == .paused,
+                      out[record.rel] != "completed" {
+                out[record.rel] = "active"
+            }
+        }
+        return out
+    }
     func isDownloaded(rel: String) -> Bool {
         records.contains {
             $0.rel == rel && $0.state == .completed

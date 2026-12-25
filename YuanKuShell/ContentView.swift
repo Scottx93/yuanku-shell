@@ -3441,66 +3441,201 @@ struct WebView: UIViewRepresentable {
                      title: (v && v.name) || link.textContent.trim(),
                      region: region, size: (v && v.size) || 0 };
           }
+          // Build 73 (Scott 2026-12-25 long-press download):
+          // window.confirm never shows in WKWebView without a
+          // WKUIDelegate (it silently returns false), so the
+          // build-49 download confirm always cancelled. Use an
+          // in-page sheet instead -- this also fixes batch and
+          // edit-modal downloads.
+          function toast(msg){
+            var old = document.getElementById('yuanku-dl-toast');
+            if (old) old.remove();
+            var t = document.createElement('div');
+            t.id = 'yuanku-dl-toast';
+            t.textContent = msg;
+            t.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);'
+              + 'bottom:calc(120px + env(safe-area-inset-bottom));z-index:10001;'
+              + 'background:rgba(0,0,0,.85);color:#fff;padding:11px 18px;'
+              + 'border-radius:999px;font-size:14px;max-width:88vw;'
+              + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+            document.body.appendChild(t);
+            setTimeout(function(){ t.remove(); }, 3200);
+          }
+          window.__yuankuDownloadToast = toast;
           function confirmDownload(items){
             if (!items.length || !handler()) return;
             var total = items.reduce(function(a, it){ return a + (it.size || 0); }, 0);
-            var msg = items.length === 1
-              ? '下载「' + items[0].title + '」到本机？\n' + fmtSize(total)
-              : '下载已选 ' + items.length + ' 部到本机？\n总大小 ' + fmtSize(total);
-            if (!window.confirm(msg + '\n下完在「文件 · 下载到本机」离线播放，任务在「任务」页看进度。')) return;
-            handler().postMessage(items);
+            var title = items.length === 1
+              ? '下载视频到本机？' : '下载已选 ' + items.length + ' 部到本机？';
+            var detail = items.length === 1
+              ? items[0].title + '\n' + fmtSize(total)
+              : '总大小 ' + fmtSize(total);
+            var ov = document.createElement('div');
+            ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);'
+              + 'z-index:10000;display:flex;align-items:center;'
+              + 'justify-content:center;padding:24px';
+            ov.innerHTML = '<div style="background:var(--card,#1c1c1e);color:var(--text,#fff);'
+              + 'border-radius:16px;padding:20px;max-width:420px;width:100%">'
+              + '<div style="font-weight:700;font-size:17px;margin-bottom:10px"></div>'
+              + '<div style="opacity:.85;word-break:break-all;white-space:pre-line;margin-bottom:8px"></div>'
+              + '<div style="opacity:.65;font-size:13px;margin-bottom:18px">'
+              + '下完在「文件 · 下载到本机」离线播放，任务在「任务」页看进度。</div>'
+              + '<div style="display:flex;gap:10px;justify-content:flex-end">'
+              + '<button data-x style="padding:10px 18px;border-radius:10px">取消</button>'
+              + '<button data-ok style="padding:10px 18px;border-radius:10px;'
+              + 'background:var(--accent,#f5b301);color:#111;border:0;font-weight:700">下载</button>'
+              + '</div></div>';
+            ov.querySelector('div div:nth-child(1)').textContent = title;
+            ov.querySelector('div div:nth-child(2)').textContent = detail;
+            document.body.appendChild(ov);
+            var xBtn = ov.querySelector('[data-x]');
+            var okBtn = ov.querySelector('[data-ok]');
+            xBtn.innerHTML = icon('cancel') + '<span>取消</span>';
+            okBtn.innerHTML = icon('download') + '<span>下载</span>';
+            [xBtn, okBtn].forEach(function(b){
+              b.style.display = 'inline-flex';
+              b.style.alignItems = 'center';
+              b.style.gap = '7px';
+            });
+            xBtn.onclick = function(){ ov.remove(); };
+            ov.onclick = function(ev){ if (ev.target === ov) ov.remove(); };
+            okBtn.onclick = function(){
+              ov.remove();
+              handler().postMessage(items);
+            };
           }
           window.__yuankuConfirmDownload = confirmDownload;
-          // Long-press a card: small action menu with 下载.
-          var pressTimer = null, pressCard = null;
+          // Long-press a card: action menu with 下载视频.
+          // Build 73 fixes: tolerate small finger drift (any
+          // touchmove used to cancel), and swallow the click
+          // fired on release (it played the video and closed
+          // the menu). Download state comes from native via
+          // window.__yuankuDownloadState {rel: completed|active}.
+          var pressTimer = null, pressX = 0, pressY = 0;
+          var suppressClickUntil = 0;
+          var style = document.createElement('style');
+          style.textContent = '.vitem{-webkit-touch-callout:none}'
+            + '.vitem img{-webkit-user-drag:none}';
+          document.head.appendChild(style);
           function closeMenu(){
             var m = document.getElementById('yuanku-dl-menu');
             if (m) m.remove();
+          }
+          // Build 73 icon style (Scott 2026-12-25): linear
+          // SVG matching the App's SF Symbols -- 20px,
+          // currentColor stroke, round caps/joins, no emoji
+          // or text glyphs (the old download/check glyphs
+          // rendered in a different typeface/weight).
+          function icon(name){
+            var paths = {
+              download: '<path d="M12 3v10"/><path d="m7.5 9.5 4.5 4.5 4.5-4.5"/>'
+                + '<path d="M4 16.5V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2.5"/>',
+              check: '<circle cx="12" cy="12" r="8.5"/><path d="m8.2 12.4 2.6 2.6 5-5.4"/>',
+              progress: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+              detail: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 7.6h.01"/>',
+              cancel: '<path d="m6 6 12 12M18 6 6 18"/>'
+            };
+            return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none"'
+              + ' stroke="currentColor" stroke-width="1.8"'
+              + ' stroke-linecap="round" stroke-linejoin="round"'
+              + ' aria-hidden="true" style="flex:0 0 auto">'
+              + paths[name] + '</svg>';
+          }
+          function menuBtn(iconName, label, fn, disabled){
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.innerHTML = icon(iconName)
+              + '<span></span>';
+            b.querySelector('span').textContent = label;
+            b.disabled = !!disabled;
+            b.style.cssText = 'display:flex;align-items:center;gap:10px;'
+              + 'width:100%;text-align:left;'
+              + 'padding:13px 12px;border:0;background:none;color:inherit;'
+              + 'font-size:15px;cursor:pointer;'
+              + (disabled ? 'opacity:.45' : '');
+            if (!disabled) b.onclick = function(){ closeMenu(); fn(); };
+            return b;
           }
           function openMenu(card, x, y){
             closeMenu();
             var item = itemOf(card);
             if (!item) return;
+            if (navigator.vibrate) navigator.vibrate(10);
+            var state = (window.__yuankuDownloadState || {})[item.rel] || '';
             var m = document.createElement('div');
             m.id = 'yuanku-dl-menu';
-            m.style.cssText = 'position:fixed;z-index:9999;min-width:200px;'
+            m.style.cssText = 'position:fixed;z-index:9999;width:240px;'
               + 'background:var(--card,#1c1c1e);color:var(--text,#fff);'
               + 'border:1px solid var(--line,#333);border-radius:14px;'
               + 'box-shadow:0 10px 32px rgba(0,0,0,.4);padding:6px;'
-              + 'left:' + Math.min(x, innerWidth - 220) + 'px;'
-              + 'top:' + Math.min(y, innerHeight - 140) + 'px';
-            var b = document.createElement('button');
-            b.type = 'button';
-            b.textContent = '⬇ 下载到本机（' + fmtSize(item.size) + '）';
-            b.style.cssText = 'display:block;width:100%;text-align:left;'
-              + 'padding:12px;border:0;background:none;color:inherit;'
-              + 'font-size:15px;cursor:pointer';
-            b.onclick = function(){ closeMenu(); confirmDownload([item]); };
-            m.appendChild(b);
+              + 'left:' + Math.max(8, Math.min(x, innerWidth - 256)) + 'px;'
+              + 'top:' + Math.max(8, Math.min(y, innerHeight - 230)) + 'px';
+            var head = document.createElement('div');
+            head.textContent = item.title;
+            head.style.cssText = 'padding:9px 12px 4px;font-size:13px;'
+              + 'opacity:.65;white-space:nowrap;overflow:hidden;'
+              + 'text-overflow:ellipsis';
+            m.appendChild(head);
+            if (state === 'completed') {
+              m.appendChild(menuBtn('check', '已下载到本机', null, true));
+            } else if (state === 'active') {
+              m.appendChild(menuBtn('progress', '下载中 · 任务页看进度', null, true));
+            } else {
+              m.appendChild(menuBtn('download',
+                '下载视频（' + fmtSize(item.size) + '）',
+                function(){ confirmDownload([item]); }));
+            }
+            m.appendChild(menuBtn('detail', '查看详情', function(){
+              location.hash = 'video=' + encodeURIComponent(item.rel);
+            }));
+            m.appendChild(menuBtn('cancel', '取消', function(){}));
             document.body.appendChild(m);
             setTimeout(function(){
-              document.addEventListener('click', closeMenu, {once:true});
+              document.addEventListener('click', function(ev){
+                if (!m.contains(ev.target)) closeMenu();
+              }, {once:true});
             }, 50);
           }
           document.addEventListener('touchstart', function(e){
             var card = e.target.closest && e.target.closest('.vitem');
-            if (!card || e.target.closest('button')) return;
-            pressCard = card;
+            if (!card || e.target.closest('button,input,select,textarea,.vstars')) return;
+            if (document.querySelector('.vitem.batch-sel')) return;
             var t = e.touches[0];
+            pressX = t.clientX; pressY = t.clientY;
             pressTimer = setTimeout(function(){
               pressTimer = null;
-              openMenu(card, t.clientX, t.clientY);
-            }, 550);
+              suppressClickUntil = Date.now() + 900;
+              openMenu(card, pressX, pressY);
+            }, 500);
           }, {passive:true});
-          ['touchend','touchmove','touchcancel'].forEach(function(ev){
+          document.addEventListener('touchmove', function(e){
+            if (!pressTimer) return;
+            var t = e.touches[0];
+            if (Math.abs(t.clientX - pressX) > 14
+                || Math.abs(t.clientY - pressY) > 14) {
+              clearTimeout(pressTimer); pressTimer = null;
+            }
+          }, {passive:true});
+          ['touchend','touchcancel'].forEach(function(ev){
             document.addEventListener(ev, function(){
               if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
             }, {passive:true});
           });
+          // Swallow the release click after a long press so it
+          // neither plays the video nor closes the menu.
+          document.addEventListener('click', function(e){
+            if (Date.now() < suppressClickUntil
+                && !e.target.closest('#yuanku-dl-menu')) {
+              e.preventDefault();
+              e.stopPropagation();
+              suppressClickUntil = 0;
+            }
+          }, true);
           document.addEventListener('contextmenu', function(e){
             var card = e.target.closest && e.target.closest('.vitem');
             if (!card) return;
             e.preventDefault();
+            suppressClickUntil = Date.now() + 900;
             openMenu(card, e.clientX, e.clientY);
           });
           // 修改弹窗: add a 下载到本机 button beside the cover
@@ -3523,8 +3658,9 @@ struct WebView: UIViewRepresentable {
             var btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'yuanku-dl-btn';
-            btn.textContent = '⬇ 下载到本机';
-            btn.style.cssText = 'display:block;margin:10px 0;padding:10px 16px;'
+            btn.innerHTML = icon('download') + '<span>下载到本机</span>';
+            btn.style.cssText = 'display:inline-flex;align-items:center;gap:8px;'
+              + 'margin:10px 0;padding:10px 16px;'
               + 'border-radius:10px;border:1px solid var(--line,#333);'
               + 'background:var(--card,#1c1c1e);color:var(--text,#fff);'
               + 'font-size:14px;font-weight:700;cursor:pointer';
@@ -3926,9 +4062,21 @@ struct WebView: UIViewRepresentable {
                         region: region, size: size)
                 }
                 AppLog.write("download", "bridge received items=\(items.count)")
+                let webView = message.webView
                 Task { @MainActor in
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    DownloadManager.shared.enqueue(items)
+                    let result = DownloadManager.shared.enqueue(items)
+                    let msg: String
+                    if result.added > 0 {
+                        msg = result.skipped > 0
+                            ? "已加入下载队列 \(result.added) 部，跳过已下载/队列中 \(result.skipped) 部 · 任务页看进度"
+                            : "已加入下载队列 · 任务页看进度"
+                    } else if !DownloadManager.shared.notice.isEmpty {
+                        msg = DownloadManager.shared.notice
+                    } else {
+                        msg = "已下载或已在队列中"
+                    }
+                    Self.pushDownloadState(to: webView, toast: msg)
                 }
                 return
             }
@@ -4170,6 +4318,30 @@ struct WebView: UIViewRepresentable {
             refreshControl?.endRefreshing()
             logFailure("navigation", webView, error)
         }
+        /// Build 73: tell the page which rels are already
+        /// downloaded / in the queue so the long-press menu
+        /// shows 已下载/下载中 instead of offering a duplicate,
+        /// and optionally toast the enqueue result in-page
+        /// (the native notice only shows on the 任务 tab).
+        @MainActor
+        static func pushDownloadState(to webView: WKWebView?,
+                                      toast: String? = nil) {
+            guard let webView else { return }
+            let state = DownloadManager.shared.webStateByRel()
+            guard let data = try? JSONSerialization.data(
+                    withJSONObject: state),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            var js = "window.__yuankuDownloadState = \(json);"
+            if let toast,
+               let tdata = try? JSONSerialization.data(
+                    withJSONObject: [toast]),
+               let tjson = String(data: tdata, encoding: .utf8) {
+                js += "window.__yuankuDownloadToast && "
+                    + "window.__yuankuDownloadToast(\(tjson)[0]);"
+            }
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             refreshControl?.endRefreshing()
             if failureCount > 0 {
@@ -4194,6 +4366,9 @@ struct WebView: UIViewRepresentable {
             // navigation (e.g. login redirect) in case it changed since.
             appliedTheme = parent.webTheme
             parent.applyTheme(to: webView)
+            Task { @MainActor in
+                Self.pushDownloadState(to: webView)
+            }
         }
     }
 }
