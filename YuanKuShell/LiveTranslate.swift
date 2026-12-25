@@ -3377,6 +3377,12 @@ final class PregenManager: ObservableObject {
     func setPlaybackActive(_ active: Bool) {
         guard playbackActive != active else { return }
         playbackActive = active
+        // Build 74: same open/close signal drives the
+        // adaptive playback gate -- downloads suspend,
+        // image prefetch pauses, precache waits for stable
+        // playback (yielding tiers only).
+        RemoteAdaptive.shared.setPlaybackActive(active)
+        DownloadManager.shared.playbackYieldChanged()
         if active {
             AppLog.write("pregen", "playback open: generation pauses at next chunk/batch boundary")
         } else {
@@ -5452,6 +5458,11 @@ struct LivePlayerView: View {
     @AppStorage("aiSubtitleTarget") private var targetLanguage: String = "zh-Hans"
     /// 原文对照 (default on): off shows only translated Chinese.
     @AppStorage("showOriginalSubtitle") private var showOriginalSubtitle: Bool = true
+    /// 显示识别启动提示 (设置 › 日志与反馈, default off,
+    /// Scott 2026-12-25): off = no recognizer startup/ready
+    /// pill, only real subtitles/errors; on = stage pill shown
+    /// for diagnostics. Key/default mirror SettingsTabView.
+    @AppStorage("showRecognizerStartupHint") private var showRecognizerStartupHint: Bool = false
     // Build 55 player chrome (设置 › 播放): seek step for
     // double-tap + 快转/倒转 buttons, and per-button visibility.
     // Keys/defaults mirror SettingsTabView exactly; all on.
@@ -6047,12 +6058,18 @@ struct LivePlayerView: View {
                     .offset(pinchOffset)
                     .allowsHitTesting(false)
             }
-            // 字幕启动等待: small pill in the subtitle area from the
-            // moment subtitles are requested until the first line
-            // arrives; after the timeout it becomes a retry hint.
-            if (waitingForSubtitles || !waitHint.isEmpty)
+            // No recognizer startup/ready pill by default (user
+            // rule): only actual translated subtitles show during
+            // startup. 设置 › 日志与反馈 › 显示识别启动提示
+            // (default off) restores the stage pill for
+            // diagnostics. The pill otherwise appears only for a
+            // real hint/error after the startup timeout
+            // (e.g. 未收到音频), as a retry.
+            if !waitHint.isEmpty
                 || (controller.enabled && controller.original.isEmpty && controller.translated.isEmpty
-                    && (controller.isStarting || controller.startupTimedOut)) {
+                    && (controller.startupTimedOut
+                        || (showRecognizerStartupHint && controller.isStarting
+                            && !controller.startupStage.isEmpty))) {
                 VStack {
                     Spacer()
                     Button {
@@ -6060,23 +6077,40 @@ struct LivePlayerView: View {
                             AppLog.write("subtitle", "wait released: manual tap")
                             finishSubtitleWait(hint: nil)
                         }
-                        else { applyTranslation(force: true) }
+                        else if !waitHint.isEmpty || controller.startupTimedOut {
+                            applyTranslation(force: true)
+                        }
+                        // Startup-stage pill (diagnostic toggle on)
+                        // is display-only: tapping it must not
+                        // restart a recognizer that is starting.
                     } label: {
                         HStack(spacing: 8) {
-                            if waitingForSubtitles {
-                                ProgressView().controlSize(.small).tint(.white)
-                                Text("字幕启动中…").font(.footnote)
-                            } else if !waitHint.isEmpty {
+                            if !waitHint.isEmpty {
                                 Text(waitHint).font(.footnote)
-                            } else if controller.isStarting {
-                                ProgressView().controlSize(.small).tint(.white)
-                                Text(controller.startupStage.isEmpty ? "字幕启动中…" : controller.startupStage)
+                            } else if showRecognizerStartupHint
+                                        && !controller.startupTimedOut {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(.white)
+                                    .scaleEffect(0.8)
+                                Text(controller.startupStage)
                                     .font(.footnote)
                             } else {
                                 Image(systemName: "arrow.clockwise").font(.footnote)
-                                Text(controller.startupStage.isEmpty
-                                     ? "字幕启动较慢，点此重试"
-                                     : controller.startupStage + "，点此重试")
+                                // Internal startup stages (启动端侧识别…,
+                                // 判断语言中…, 已收到音频…) are log-only
+                                // unless the diagnostic toggle is on;
+                                // only real errors name themselves in
+                                // the retry pill by default.
+                                let stage = controller.startupStage
+                                let isRealError = ["未收到音频", "无法接入音频",
+                                                   "未授权", "不支持", "未就绪"]
+                                    .contains { stage.hasPrefix($0) }
+                                Text(showRecognizerStartupHint && !stage.isEmpty
+                                     ? stage + "，点此重试"
+                                     : (isRealError
+                                        ? stage + "，点此重试"
+                                        : "字幕启动较慢，点此重试"))
                                     .font(.footnote)
                             }
                         }
@@ -10860,7 +10894,14 @@ struct LivePlayerView: View {
             if infoToastPending || infoToastVisible {
                 collectVLCInfoToast(engine?.player.media)
             }
-            if let size = engine?.player.videoSize,
+            // Build 74: videoSize can still hold the PREVIOUS
+            // video's size while the new one is opening (log
+            // 2026-12-25 toast showed previous title/codec).
+            // Only trust it once VLC has loaded THIS item and
+            // reports its duration.
+            if engine?.currentMediaURL == vlcURL(for: item),
+               vlcDuration > 0,
+               let size = engine?.player.videoSize,
                size.width > 0, size.height > 0 {
                 // Build 55 画面适配 needs the real picture size.
                 if videoPixelSize != size { videoPixelSize = size }
@@ -10912,6 +10953,9 @@ struct LivePlayerView: View {
             if !scrubbing {
                 current = t.seconds
                 isPlaying = p.rate > 0
+                if t.seconds > 0.1 {
+                    RemoteAdaptive.shared.markFirstFrame()
+                }
             }
             if let d = p.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
             if let currentItem = p.currentItem {
@@ -11629,6 +11673,11 @@ struct LivePlayerView: View {
         // read neither. Those sources get their size from
         // VLC's videoSize in onClock instead; AVAsset covers
         // the AVPlayer fallback / plain http / local files.
+        // Build 74: in VLC mode never AVAsset-probe the same
+        // remote file in parallel -- on saturated bandwidth
+        // that second open (head+tail reads) starved VLC's
+        // first frame. VLC videoSize/tracks cover the toast.
+        guard !useVLC else { return }
         guard u.scheme == "http" || u.scheme == "https" || u.isFileURL else { return }
         Task {
             let asset = AVURLAsset(url: u)

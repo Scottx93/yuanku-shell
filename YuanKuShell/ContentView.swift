@@ -1171,6 +1171,14 @@ struct SettingsTabView: View {
     @AppStorage("playerShowLock") private var playerShowLock: Bool = true
     @AppStorage("playerShowRotate") private var playerShowRotate: Bool = true
     @AppStorage("playerShowMore") private var playerShowMore: Bool = true
+    // 日志与反馈 (Scott 2026-12-25): recognizer startup stage
+    // pill on the player, default off; on = diagnostic display.
+    // Key/default mirror LivePlayerView exactly.
+    @AppStorage("showRecognizerStartupHint") private var showRecognizerStartupHint: Bool = false
+    // Build 74 网络自适应: auto (default) measures the link
+    // and picks 首帧优先/均衡/深缓冲; manual pins a tier.
+    @AppStorage("remoteAdaptiveMode") private var remoteAdaptiveMode: String = "auto"
+    @State private var netAdaptSummary: String = 
     private var seekForwardBinding: Binding<Int> {
         Binding(
             get: { [3, 5, 10, 15, 20, 30, 45, 60]
@@ -1634,6 +1642,38 @@ VStack(alignment: .leading, spacing: 0) {
     }
 
     @ViewBuilder private var playbackSettingsContent: some View {
+    // Build 74 网络自适应 (Scott: 根据实时连接质量自动调整):
+    // auto measures throughput/latency/first-frame/stalls
+    // and adjusts start cache, parallelism, precache,
+    // cover size and who yields to playback; manual pins
+    // one tier. Current tier + metrics shown for diagnosis.
+    VStack(alignment: .leading, spacing: 8) {
+        Text("网络自适应").font(.body)
+        SettingsSegmentedControl(
+            options: [("auto", "自动"),
+                      ("firstFrame", "首帧优先"),
+                      ("balanced", "均衡"),
+                      ("deep", "深缓冲")],
+            selection: $remoteAdaptiveMode,
+            accessibilityLabel: "网络自适应")
+        .onChange(of: remoteAdaptiveMode) { _, _ in
+            RemoteAdaptive.shared.modeChanged()
+            DownloadManager.shared.playbackYieldChanged()
+            netAdaptSummary = RemoteAdaptive.shared.summaryText
+        }
+        Text(netAdaptSummary.isEmpty
+             ? RemoteAdaptive.shared.summaryText
+             : netAdaptSummary)
+            .font(.footnote).foregroundColor(.secondary)
+        Text("自动按实测吞吐、延迟、首帧与卡顿分档：慢链路首帧优先、封面与下载让路，局域网深缓冲。播放中调整不中断播放，下次打开生效。")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+    .settingsExpandedRow()
+    .padding(.vertical, 2)
+    .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
+    .onAppear {
+        netAdaptSummary = RemoteAdaptive.shared.summaryText
+    }
     // Order inside the 播放 card: the two 小窗
     // switches first, then the 播放器按钮 fold
     // (the name appears once -- no grey group
@@ -2016,7 +2056,11 @@ VStack(alignment: .leading, spacing: 0) {
         }
         .buttonStyle(.plain)
         .accessibilityHint("查看、复制或分享导出 App 日志")
-        Text("播放或字幕出问题时，先导出日志再反馈。")
+        Toggle("显示识别启动提示", isOn: $showRecognizerStartupHint)
+            .font(.body).settingsRow()
+            .sensoryFeedback(.selection, trigger: showRecognizerStartupHint)
+            .accessibilityHint("开启后播放页显示启动端侧识别等字幕启动状态，便于排查")
+        Text("默认关闭。开启后播放页显示「启动端侧识别…」等字幕启动状态，便于排查；播放或字幕出问题时，先导出日志再反馈。")
             .font(.footnote).foregroundColor(.secondary)
             .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 20))
     }
@@ -3905,6 +3949,21 @@ struct WebView: UIViewRepresentable {
         """#
         cfg.userContentController.addUserScript(
             WKUserScript(source: imageCacheJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+        // Build 74: hand the adaptive tier to the library
+        // page (cover thumb width + grid page size). The
+        // page falls back to a connection estimate in a
+        // plain browser; a tier change applies on the next
+        // library reload.
+        let netParams = RemoteAdaptive.shared.params
+        let netTierJS = "window.__yuankuNetTier='"
+            + RemoteAdaptive.shared.currentTier.key + "';"
+            + "window.__yuankuCoverW=\(netParams.coverThumbWidth);"
+            + "window.__yuankuPageSize=\(netParams.libraryPageSize);"
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: netTierJS,
+                         injectionTime: .atDocumentStart,
+                         forMainFrameOnly: true)
         )
         cfg.userContentController.add(
             WeakScriptMessageHandler(context.coordinator),

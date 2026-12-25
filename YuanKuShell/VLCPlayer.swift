@@ -144,6 +144,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var alignmentSuspended = false
 
     private var currentURL: URL?
+    /// Media actually loaded in VLC (toast stale guard).
+    var currentMediaURL: URL? { currentURL }
     private var loadingURL: URL?
     private var loadedAt = Date.distantPast
     private var lastSeekAt = Date.distantPast
@@ -883,11 +885,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 } else {
                 lastStallNudgeAt = now
                 stallNudgeCount += 1
+                RemoteAdaptive.shared.recordStall()
                 let frozen = now.timeIntervalSince(lastClockAdvanceAt)
-                if stallNudgeCount == 2 {
-                    UserDefaults.standard.set(8000, forKey: "vlcAdaptiveCacheMs")
-                    AppLog.write("player", "vlc adaptive cache escalated to 8000ms for next load (remote stall)")
-                }
+                // Build 74: no cache escalation. Log 2026-12-25:
+                // remote bandwidth saturated, learned 8s cache
+                // made every later opening buffer 8s of media
+                // before first picture (12-15s black screen).
+                // Opening stall is bandwidth/index, not cache
+                // shortage; bigger cache only delays first frame.
                 if player.state == .opening, frozen > 25, !failedNotified {
                     failedNotified = true
                     AppLog.write("player", "vlc opening failed: frozenSec=\(String(format: "%.1f", frozen)) nudges=\(stallNudgeCount); reporting failure, no more nudges")
@@ -1133,9 +1138,22 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // keep the small start cache. Learned value
             // decays back after a clean playing load
             // (tick clock-advance path is untouched).
-            let learnedCacheMs = UserDefaults.standard.integer(forKey: "vlcAdaptiveCacheMs")
+            // Build 74: first frame first. HTTP start cache
+            // capped at 1s (was 2s base, 8s learned): on a
+            // saturated remote link VLC must not pre-buffer
+            // seconds of media before showing picture.
+            // Legacy learned value is cleared, never applied.
+            UserDefaults.standard.removeObject(forKey: "vlcAdaptiveCacheMs")
             let baseCacheMs = PlayerPrecacheManager.shared.isCellular ? 1500 : 2000
-            let cacheMs = isHTTP ? max(baseCacheMs, learnedCacheMs) : baseCacheMs
+            // Build 74 adaptive tier: balanced keeps the
+            // 1000ms cap above, first-frame tier shaves to
+            // 600ms on a measured slow link, deep tier
+            // restores 2s on a measured fast LAN. Applies
+            // to this load only; a tier change mid-playback
+            // never reloads the current video.
+            let cacheMs = isHTTP
+                ? RemoteAdaptive.shared.params.vlcCacheMs
+                : baseCacheMs
             func makeMedia(soutFIFO: String?, startTime: Double) -> VLCMedia? {
                 guard let media = VLCMedia(url: url) else { return nil }
                 if let host = url.host {
@@ -1290,6 +1308,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     if self.player.state == .playing
                         || !self.userPlaying {
                         AppLog.write("player", "ffmpeg gate open: picture playing after \(String(format: "%.1f", Date().timeIntervalSince(gateStart)))s")
+                        RemoteAdaptive.shared.recordFirstFrame(
+                            seconds: Date().timeIntervalSince(gateStart))
                         startFFmpeg(0)
                         return
                     }
@@ -1303,6 +1323,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 AppLog.write("player", "ffmpeg gate: waiting for picture playing before feeding recognizer")
                 waitForPicture()
             } else {
+                RemoteAdaptive.shared.markFirstFrame()
                 startFFmpeg(0)
             }
         }

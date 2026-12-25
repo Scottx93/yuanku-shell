@@ -47,10 +47,16 @@ final class PlayerPrecacheManager: ObservableObject {
     private var preparedItems: [URL: AVPlayerItem] = [:]
     private var stopPositions: [URL: Double] = [:]
     private var downloadTasks: [String: URLSessionDownloadTask] = [:]
+    /// Deferred precache work (build 74): next/previous
+    /// warming waits for first frame + stable playback
+    /// instead of competing with it at load time.
+    private var pendingWork: [String: DispatchWorkItem] = [:]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.waitsForConnectivity = false
+        // Precache is one low-priority stream, never a fan-out.
+        cfg.httpMaximumConnectionsPerHost = 1
         return URLSession(configuration: cfg)
     }()
 
@@ -69,8 +75,12 @@ final class PlayerPrecacheManager: ObservableObject {
         return Int64(cellular ? cellMB : wifiMB) * 1024 * 1024
     }
     var limitBytes: Int64 { Self.cacheLimitBytes() }
-    /// Forward-buffer seconds for the current path.
-    var bufferSeconds: Int { isCellular ? 20 : 60 }
+    /// Forward-buffer seconds: adaptive tier (10/30/60),
+    /// capped at 20 on cellular data.
+    var bufferSeconds: Int {
+        min(RemoteAdaptive.shared.params.avForwardBufferSec,
+            isCellular ? 20 : 60)
+    }
     var limitText: String {
         ByteCountFormatter.string(fromByteCount: limitBytes, countStyle: .file)
     }
@@ -110,35 +120,80 @@ final class PlayerPrecacheManager: ObservableObject {
         if let item { preparedItems[url] = item }
     }
 
+    /// Run `work` after the tier's precache delay, and only
+    /// once playback is stable (or the player has closed):
+    /// first frame always wins the link. Re-checks every 5s,
+    /// gives up deferring after ~60s so a paused player does
+    /// not block warming forever.
+    private func deferPrecache(key: String, retries: Int = 0,
+                               work: @escaping () -> Void) {
+        pendingWork[key]?.cancel()
+        let delay = retries == 0
+            ? RemoteAdaptive.shared.params.precacheDelaySec : 5
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingWork.removeValue(forKey: key)
+            let gate = RemoteAdaptive.shared
+            if gate.isPlaybackActive, !gate.playbackStable,
+               retries < 12 {
+                self.deferPrecache(key: key, retries: retries + 1,
+                                   work: work)
+                return
+            }
+            work()
+        }
+        pendingWork[key] = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: item)
+    }
+
     /// Prepare the next video: load tracks/duration and set a forward
     /// buffer, plus a bounded head-segment Range download.
+    /// Build 74: deferred until playback is stable and sized
+    /// by tier (8/32/120MB, cellular-capped) -- the old
+    /// immediate 120MB head download + AVAsset probe ran in
+    /// parallel with first frame on the remote link.
     func prepareNext(url: URL) {
         guard isEnabled, preparedItems[url] == nil, url.scheme == "http" || url.scheme == "https" else { return }
-        let asset = AVURLAsset(url: url)
-        let item = AVPlayerItem(asset: asset)
-        configure(item)
-        preparedItems[url] = item
-        Task {
-            _ = try? await asset.load(.duration)
-            _ = try? await asset.loadTracks(withMediaType: .video)
-            _ = try? await asset.loadTracks(withMediaType: .audio)
+        deferPrecache(key: "next|" + url.absoluteString) { [weak self] in
+            guard let self, self.preparedItems[url] == nil else { return }
+            let asset = AVURLAsset(url: url)
+            let item = AVPlayerItem(asset: asset)
+            self.configure(item)
+            self.preparedItems[url] = item
+            Task {
+                _ = try? await asset.load(.duration)
+                _ = try? await asset.loadTracks(withMediaType: .video)
+                _ = try? await asset.loadTracks(withMediaType: .audio)
+            }
+            let mb = min(RemoteAdaptive.shared.params.precacheNextMB,
+                         self.isCellular ? 32 : 120)
+            self.downloadSegment(url: url, start: 0,
+                                 byteCount: Int64(mb) * 1024 * 1024,
+                                 tag: "head")
         }
-        // Head segment sized from the path: ~120 MB on Wi-Fi
-        // (4K headroom), 32 MB on cellular.
-        let bytes = Int64(isCellular ? 32 : 120) * 1024 * 1024
-        downloadSegment(url: url, start: 0, byteCount: bytes, tag: "head")
     }
 
     /// Warm a bounded segment around the previous video's stop point.
     func preparePrevious(url: URL, duration: Double) {
         guard isEnabled, url.scheme == "http" || url.scheme == "https" else { return }
         let pos = stopPositions[url] ?? 0
-        Task {
-            guard let length = await contentLength(url: url), length > 0 else { return }
-            let fraction = duration > 0 ? min(max(pos / duration, 0), 1) : 0
-            let center = Int64(Double(length) * fraction)
-            let start = max(Int64(0), center - 2 * 1024 * 1024)
-            downloadSegment(url: url, start: start, byteCount: Int64(isCellular ? 16 : 64) * 1024 * 1024, tag: "prev")
+        deferPrecache(key: "prev|" + url.absoluteString) { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                guard let length = await self.contentLength(url: url),
+                      length > 0 else { return }
+                let fraction = duration > 0
+                    ? min(max(pos / duration, 0), 1) : 0
+                let center = Int64(Double(length) * fraction)
+                let start = max(Int64(0), center - 2 * 1024 * 1024)
+                let mb = min(
+                    RemoteAdaptive.shared.params.precachePrevMB,
+                    self.isCellular ? 16 : 64)
+                self.downloadSegment(
+                    url: url, start: start,
+                    byteCount: Int64(mb) * 1024 * 1024, tag: "prev")
+            }
         }
     }
 
@@ -149,6 +204,13 @@ final class PlayerPrecacheManager: ObservableObject {
         }
         for url in Array(stopPositions.keys) where !keeping.contains(url) {
             stopPositions.removeValue(forKey: url)
+        }
+        for (key, item) in pendingWork
+        where !keeping.contains(where: {
+            key.hasSuffix("|" + $0.absoluteString)
+        }) {
+            item.cancel()
+            pendingWork.removeValue(forKey: key)
         }
         let keepPrefixes = Set(keeping.map { filePrefix(for: $0) })
         for (key, task) in downloadTasks {
@@ -165,6 +227,8 @@ final class PlayerPrecacheManager: ObservableObject {
     }
 
     func clearAll() {
+        for item in pendingWork.values { item.cancel() }
+        pendingWork.removeAll()
         for task in downloadTasks.values { task.cancel() }
         downloadTasks.removeAll()
         preparedItems.removeAll()
@@ -200,6 +264,7 @@ final class PlayerPrecacheManager: ObservableObject {
     private func contentLength(url: URL) async -> Int64? {
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
+        req.setValue("low", forHTTPHeaderField: "X-Yuanku-Priority")
         req.timeoutInterval = 10
         req.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (_, response) = try? await session.data(for: req),
@@ -221,6 +286,13 @@ final class PlayerPrecacheManager: ObservableObject {
         // Protocol 0.1 §6.3: single-segment Range; 206 expected,
         // a bounded 200 is tolerated, whole files never kept.
         req.setValue("bytes=\(start)-\(start + byteCount - 1)", forHTTPHeaderField: "Range")
+        // Low priority at the server too: while a playback
+        // stream is in flight this segment is rate-capped
+        // (deep tier on a fast LAN opts out of yielding).
+        req.setValue("low", forHTTPHeaderField: "X-Yuanku-Priority")
+        if !RemoteAdaptive.shared.params.downloadYieldDuringPlayback {
+            req.setValue("0", forHTTPHeaderField: "X-Yuanku-Yield")
+        }
         req.timeoutInterval = 60
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let task = session.downloadTask(with: req) { [weak self] tmp, response, _ in
@@ -260,6 +332,7 @@ final class PlayerPrecacheManager: ObservableObject {
             }
         }
         downloadTasks[name] = task
+        task.priority = 0.2
         task.resume()
     }
 

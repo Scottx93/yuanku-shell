@@ -527,7 +527,13 @@ private actor PersistentImageCacheEngine {
 
     private static let lowSpaceThreshold: Int64 = 500 * 1024 * 1024
     private static let maxThumbBytes = 5 * 1024 * 1024
-    private static let concurrency = 4
+    // Build 74: prefetch parallelism follows the adaptive
+    // tier (1 slow link / 2 balanced / 4 LAN) and pauses
+    // while the player is open in yielding tiers, so cover
+    // sync never competes with first frame or playback.
+    private static var concurrency: Int {
+        RemoteAdaptive.shared.params.imageConcurrency
+    }
 
     // MARK: Paths / hashing (nonisolated: also used by the facade)
 
@@ -876,12 +882,29 @@ private actor PersistentImageCacheEngine {
             var authFailed = false
             var paused: PICRunStatus?
             var next = 0
+            var inFlight = 0
+            // Yield gate: while the player is open in a
+            // yielding tier, do not start new thumb fetches.
+            // In-flight ones finish; the run resumes by
+            // itself when playback closes.
+            func waitYield() async {
+                while RemoteAdaptive.shared.isPlaybackActive,
+                      RemoteAdaptive.shared.params
+                          .imageYieldDuringPlayback,
+                      token == tokenBox.value {
+                    try? await Task.sleep(
+                        nanoseconds: 2_000_000_000)
+                }
+            }
+            await waitYield()
             while next < min(Self.concurrency, items.count) {
                 let item = items[next]
                 next += 1
+                inFlight += 1
                 group.addTask { await self.fetch(item, token: token) }
             }
             while let result = await group.next() {
+                inFlight -= 1
                 switch result {
                 case .failed: failures += 1
                 case .authFailed: authFailed = true
@@ -904,9 +927,17 @@ private actor PersistentImageCacheEngine {
                         paused = .pausedLowSpace
                     }
                 }
-                if paused == nil, next < items.count {
+                if paused == nil {
+                    await waitYield()
+                }
+                // Refill only up to the CURRENT tier width:
+                // a downgrade mid-run drains parallelism
+                // instead of holding the old fan-out.
+                while paused == nil, next < items.count,
+                      inFlight < Self.concurrency {
                     let item = items[next]
                     next += 1
+                    inFlight += 1
                     group.addTask { await self.fetch(item, token: token) }
                 }
             }
@@ -940,7 +971,12 @@ private actor PersistentImageCacheEngine {
            now - existing.lastValidated < policy.revalidateSeconds {
             return .skipped
         }
-        let width = item.type == "cover" ? policy.coverWidth : policy.photoWidth
+        // Cover width follows the tier (240 slow / 480 else),
+        // never above the server-declared default.
+        let width = item.type == "cover"
+            ? min(policy.coverWidth,
+                  RemoteAdaptive.shared.params.coverThumbWidth)
+            : policy.photoWidth
         let param = item.type == "cover" ? "rel" : "file"
         let urlText = base + policy.endpoint
             + "?type=\(item.type)&\(param)=\(Self.queryEncode(item.rel))&w=\(width)"
@@ -951,6 +987,13 @@ private actor PersistentImageCacheEngine {
             attempt += 1
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
+            request.setValue("low",
+                             forHTTPHeaderField: "X-Yuanku-Priority")
+            if !RemoteAdaptive.shared.params
+                .imageYieldDuringPlayback {
+                request.setValue("0",
+                                 forHTTPHeaderField: "X-Yuanku-Yield")
+            }
             if let cookieHeader {
                 request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             }
@@ -959,10 +1002,18 @@ private actor PersistentImageCacheEngine {
             }
             let data: Data
             let response: URLResponse
+            let fetchT0 = Date()
             do {
                 (data, response) = try await session.data(for: request)
             } catch {
                 return Task.isCancelled ? .skipped : .failed
+            }
+            // Latency sample for the adaptive engine, only
+            // when not playing (server yield delays during
+            // playback would fake a slow link).
+            if !RemoteAdaptive.shared.isPlaybackActive {
+                RemoteAdaptive.shared.recordLatency(
+                    ms: Date().timeIntervalSince(fetchT0) * 1000)
             }
             guard token == currentToken else { return .skipped }
             guard let http = response as? HTTPURLResponse else { return .failed }

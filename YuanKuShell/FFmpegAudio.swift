@@ -66,7 +66,11 @@ final class FileByteSource: MediaByteSource {
 /// 2MB chunks keyed by media URL hash, LRU-evicted to the
 /// user-set Wi-Fi/cellular limit from Settings 缓存管理.
 enum RangeChunkCache {
-    static let chunkSize: Int64 = 2 * 1024 * 1024
+    // Build 74: 512KB chunks (was 2MB). Opening an AVI reads
+    // head + tail index; 2MB chunks pulled 4MB before audio
+    // on a saturated link. Key versioned so old 2MB cache
+    // files are never misread at new offsets.
+    static let chunkSize: Int64 = 512 * 1024
     static var dir: URL {
         let base = FileManager.default.urls(
             for: .cachesDirectory, in: .userDomainMask).first!
@@ -77,9 +81,16 @@ enum RangeChunkCache {
         return d
     }
     static func key(for url: URL) -> String {
+        key(for: url, chunkKB: 512)
+    }
+    /// Build 74: chunk size follows the adaptive tier
+    /// (256KB slow link / 512KB balanced / 1MB LAN), so the
+    /// cache key carries the size -- chunks written at one
+    /// size are never misread at another size's offsets.
+    static func key(for url: URL, chunkKB: Int) -> String {
         SHA256.hash(data: Data(url.absoluteString.utf8))
             .map { String(format: "%02x", $0) }.joined()
-            .prefix(24) + ""
+            .prefix(24) + "-v2-\(chunkKB)k"
     }
     static func chunkURL(key: String, index: Int64) -> URL {
         dir.appendingPathComponent("\(key)-\(index).bin")
@@ -126,31 +137,62 @@ final class HTTPByteSource: MediaByteSource {
     private let url: URL
     private let headers: [String: String]
     private let cacheKey: String
+    /// Tier-sized chunk (see RangeChunkCache.key). Fixed for
+    /// this source's life: a tier change applies to the next
+    /// video, never re-chunks a playing pipeline.
+    private let chunkSize: Int64
     private var cachedLength: Int64 = -2 // -2 = not probed
     private var cancelled = false
     private let lock = NSLock()
     private var writesSinceEnforce = 0
-    private let session: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
-    }()
+    private let session: URLSession
+    /// Last few chunks in RAM: AVIO reads 256KB at a time and
+    /// seeks back over the same span; re-reading the chunk
+    /// file (plus an LRU touch) per read was pure overhead.
+    private var memChunks: [Int64: Data] = [:]
+    private var memOrder: [Int64] = []
+    /// Next-chunk prefetch in flight (balanced/deep tier,
+    /// playback stable only). The main reader waits for an
+    /// in-flight prefetch of the chunk it needs instead of
+    /// downloading the same bytes twice.
+    private var prefetching: Set<Int64> = []
+    private let prefetchCond = NSCondition()
 
     init(url: URL, headers: [String: String]) {
         self.url = url
         self.headers = headers
-        self.cacheKey = RangeChunkCache.key(for: url)
+        let params = RemoteAdaptive.shared.params
+        self.chunkSize = Int64(params.chunkKB) * 1024
+        self.cacheKey = RangeChunkCache.key(
+            for: url, chunkKB: params.chunkKB)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.waitsForConnectivity = false
+        // One sequential reader (+1 prefetch): cap parallel
+        // connections so this pipeline cannot fan out against
+        // VLC on a saturated link. Keep-alive reuses the
+        // connection across chunk requests.
+        cfg.httpMaximumConnectionsPerHost = params.ffmpegConnections
+        self.session = URLSession(configuration: cfg)
     }
 
     var length: Int64 {
         lock.lock()
         if cachedLength != -2 { let v = cachedLength; lock.unlock(); return v }
         lock.unlock()
-        // Probe with a 1-byte Range (protocol §6.3): 206 carries
-        // Content-Range with the total; HEAD is not guaranteed.
+        // Build 74 Range merge: the length probe and the
+        // head chunk are ONE request. The old 1-byte probe
+        // cost a full round trip on the remote link, then
+        // chunk 0 was fetched again. When chunk 0 is already
+        // cached, a 1-byte probe is still the cheap way to
+        // learn the total.
         var total: Int64 = -1
-        if let (_, response) = fetchRange(start: 0, end: 0),
+        let headFile = RangeChunkCache.chunkURL(
+            key: cacheKey, index: 0)
+        let headCached = FileManager.default
+            .fileExists(atPath: headFile.path)
+        let probeEnd = headCached ? 0 : chunkSize - 1
+        if let (data, response) = fetchRange(start: 0, end: probeEnd),
            let http = response as? HTTPURLResponse {
             if let cr = http.value(forHTTPHeaderField: "Content-Range"),
                let slash = cr.lastIndex(of: "/"),
@@ -160,44 +202,135 @@ final class HTTPByteSource: MediaByteSource {
                       http.expectedContentLength > 0 {
                 total = http.expectedContentLength
             }
+            if !headCached, !data.isEmpty,
+               http.statusCode == 206 || http.statusCode == 200 {
+                store(Data(data.prefix(Int(chunkSize))),
+                      at: headFile)
+                rememberMem(0, Data(data.prefix(Int(chunkSize))))
+            }
         }
         lock.lock(); cachedLength = total; lock.unlock()
         return total
     }
 
-    private func fetchRange(start: Int64, end: Int64)
+    private func fetchRange(start: Int64, end: Int64,
+                            priority: Float = 0.9)
         -> (Data, URLResponse)? {
         var req = URLRequest(url: url)
         req.setValue("bytes=\(start)-\(end)",
                      forHTTPHeaderField: "Range")
+        // Server-side QoS: playback class is never throttled;
+        // covers/downloads yield to it (build 74).
+        req.setValue("playback", forHTTPHeaderField: "X-Yuanku-Priority")
         req.cachePolicy = .reloadIgnoringLocalCacheData
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let sem = DispatchSemaphore(value: 0)
         var result: (Data, URLResponse)?
+        let t0 = Date()
         let task = session.dataTask(with: req) { data, response, _ in
             if let data, let response { result = (data, response) }
             sem.signal()
         }
+        task.priority = priority
         task.resume()
         if sem.wait(timeout: .now() + 35) == .timedOut {
             task.cancel()
             return nil
         }
+        // Feed the adaptive engine: playback-class chunk
+        // throughput is the link estimate (small probes are
+        // filtered out inside recordThroughput).
+        if let result {
+            RemoteAdaptive.shared.recordThroughput(
+                bytes: Int64(result.0.count),
+                seconds: Date().timeIntervalSince(t0))
+        }
         return result
+    }
+
+    private func rememberMem(_ index: Int64, _ data: Data) {
+        lock.lock()
+        if memChunks[index] == nil { memOrder.append(index) }
+        memChunks[index] = data
+        while memOrder.count > 4 {
+            memChunks.removeValue(forKey: memOrder.removeFirst())
+        }
+        lock.unlock()
+    }
+    private func memChunk(_ index: Int64) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        return memChunks[index]
+    }
+
+    /// Prefetch the next chunk at low client priority, only
+    /// in balanced/deep tier and only once playback is
+    /// stable -- it must never compete with first frame.
+    private func maybePrefetch(next index: Int64) {
+        let params = RemoteAdaptive.shared.params
+        guard params.ffmpegPrefetchChunks > 0,
+              RemoteAdaptive.shared.playbackStable,
+              !cancelled, memChunk(index) == nil else { return }
+        lock.lock()
+        let total = cachedLength
+        lock.unlock()
+        if total > 0, index * chunkSize >= total { return }
+        let file = RangeChunkCache.chunkURL(key: cacheKey, index: index)
+        if FileManager.default.fileExists(atPath: file.path) { return }
+        prefetchCond.lock()
+        if prefetching.contains(index) {
+            prefetchCond.unlock(); return
+        }
+        prefetching.insert(index)
+        prefetchCond.unlock()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let start = index * self.chunkSize
+            let end = start + self.chunkSize - 1
+            if !self.cancelled,
+               let (data, response) = self.fetchRange(
+                   start: start, end: end, priority: 0.2),
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 206, !data.isEmpty,
+               !self.cancelled {
+                self.store(data, at: file)
+                self.rememberMem(index, data)
+            }
+            self.prefetchCond.lock()
+            self.prefetching.remove(index)
+            self.prefetchCond.broadcast()
+            self.prefetchCond.unlock()
+        }
     }
 
     /// One cache chunk, from disk or network. A 200 response
     /// (Range ignored) is only accepted when it is exactly the
     /// requested span from offset 0; whole files are never kept.
     private func chunk(_ index: Int64) -> Data? {
+        if let data = memChunk(index) { return data }
         let file = RangeChunkCache.chunkURL(key: cacheKey, index: index)
         if let data = try? Data(contentsOf: file), !data.isEmpty {
             try? FileManager.default.setAttributes(
                 [.modificationDate: Date()], ofItemAtPath: file.path)
+            rememberMem(index, data)
+            maybePrefetch(next: index + 1)
             return data
         }
-        let start = index * RangeChunkCache.chunkSize
-        let end = start + RangeChunkCache.chunkSize - 1
+        // A prefetch of exactly this chunk is in flight:
+        // wait for it rather than duplicating the download.
+        prefetchCond.lock()
+        if prefetching.contains(index) {
+            _ = prefetchCond.wait(
+                until: Date().addingTimeInterval(35))
+        }
+        prefetchCond.unlock()
+        if let data = memChunk(index) { return data }
+        if let data = try? Data(contentsOf: file), !data.isEmpty {
+            rememberMem(index, data)
+            maybePrefetch(next: index + 1)
+            return data
+        }
+        let start = index * chunkSize
+        let end = start + chunkSize - 1
         guard let (data, response) = fetchRange(start: start, end: end),
               let http = response as? HTTPURLResponse,
               !data.isEmpty else { return nil }
@@ -205,12 +338,15 @@ final class HTTPByteSource: MediaByteSource {
             // Range ignored: usable only as a head chunk, and
             // only the first chunkSize bytes are kept.
             guard index == 0 else { return nil }
-            let head = data.prefix(Int(RangeChunkCache.chunkSize))
-            store(Data(head), at: file)
-            return Data(head)
+            let head = Data(data.prefix(Int(chunkSize)))
+            store(head, at: file)
+            rememberMem(index, head)
+            return head
         }
         guard http.statusCode == 206 else { return nil }
         store(data, at: file)
+        rememberMem(index, data)
+        maybePrefetch(next: index + 1)
         return data
     }
 
@@ -233,9 +369,9 @@ final class HTTPByteSource: MediaByteSource {
         var pos = offset
         let target = offset + Int64(count)
         while pos < target {
-            let index = pos / RangeChunkCache.chunkSize
+            let index = pos / chunkSize
             guard let chunk = chunk(index) else { break }
-            let within = Int(pos - index * RangeChunkCache.chunkSize)
+            let within = Int(pos - index * chunkSize)
             guard within < chunk.count else { break }
             let take = min(chunk.count - within, Int(target - pos))
             out.append(chunk.subdata(in: within..<(within + take)))
@@ -247,6 +383,9 @@ final class HTTPByteSource: MediaByteSource {
 
     func cancel() {
         cancelled = true
+        prefetchCond.lock()
+        prefetchCond.broadcast()
+        prefetchCond.unlock()
         session.invalidateAndCancel()
     }
 }
@@ -385,6 +524,12 @@ final class FFmpegAudioPipeline {
     private var generation = 0
     private var pendingSeek: Double?
     private var stopped = true
+    /// Source of the in-flight run, so stop() can cancel its
+    /// network reads immediately instead of letting a stale
+    /// open keep downloading chunks (log 2026-12-25: exited
+    /// video's ffmpeg open finished 2.5min later, twice,
+    /// competing for saturated bandwidth).
+    private var activeSource: MediaByteSource?
     private let aheadLeadSec = 12.0
 
     private func currentGeneration() -> Int {
@@ -409,8 +554,12 @@ final class FFmpegAudioPipeline {
         pendingSeek = startTime > 1 ? startTime : nil
         stateLock.unlock()
         queue.async { [weak self] in
-            self?.run(url: url, headers: headers, gen: gen,
-                      smb: smb, ready: ready)
+            guard let self, !self.isStopped(gen: gen) else {
+                AppLog.write("player", "ffmpeg audio stale start skipped gen=\(gen) file=\(url.lastPathComponent)")
+                return
+            }
+            self.run(url: url, headers: headers, gen: gen,
+                     smb: smb, ready: ready)
         }
     }
 
@@ -425,7 +574,12 @@ final class FFmpegAudioPipeline {
         stopped = true
         generation += 1
         pendingSeek = nil
+        let src = activeSource
         stateLock.unlock()
+        // Cancel in-flight range fetches now: interrupt
+        // callback alone cannot unblock a semaphore-waiting
+        // HTTP fetch, which kept stale opens downloading.
+        src?.cancel()
     }
 
     private func takePendingSeek() -> Double? {
@@ -463,6 +617,8 @@ final class FFmpegAudioPipeline {
             ready(false)
             return
         }
+        stateLock.lock(); activeSource = source; stateLock.unlock()
+        if isStopped(gen: gen) { source.cancel(); return }
         let io = AVIOBridge(source: source, pipeline: self, gen: gen)
         var fmtCtx: UnsafeMutablePointer<AVFormatContext>? =
             avformat_alloc_context()
@@ -508,6 +664,13 @@ final class FFmpegAudioPipeline {
             opaque: opaque)
 
         func fail(_ why: String) {
+            // Stale generation: never call ready/onFailure --
+            // a same-URL reopen would misread it as its own
+            // failure and reload with the sout tap.
+            guard !isStopped(gen: gen) else {
+                AppLog.write("player", "ffmpeg audio stale open dropped gen=\(gen) file=\(url.lastPathComponent)")
+                return
+            }
             AppLog.write("player",
                 "ffmpeg audio open failed \(why) file=\(url.lastPathComponent)")
             ready(false)
@@ -561,6 +724,13 @@ final class FFmpegAudioPipeline {
             ? Double(stream.pointee.start_time) * tb : 0
         AppLog.write("player",
             "ffmpeg audio open ok codec=\(codecpar.pointee.codec_id.rawValue) rate=\(codecCtx.pointee.sample_rate) channels=\(codecCtx.pointee.ch_layout.nb_channels) file=\(url.lastPathComponent)")
+        if isStopped(gen: gen) {
+            AppLog.write("player", "ffmpeg audio stale open dropped gen=\(gen) file=\(url.lastPathComponent)")
+            var c: UnsafeMutablePointer<AVCodecContext>? = codecCtx
+            avcodec_free_context(&c)
+            cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
+            return
+        }
         ready(true)
 
         var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()

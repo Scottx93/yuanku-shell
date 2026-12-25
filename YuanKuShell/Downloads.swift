@@ -69,7 +69,54 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private var tasks: [UUID: URLSessionDownloadTask] = [:]
     private var lastSample: [UUID: (bytes: Int64, at: Date)] = [:]
-    private let maxConcurrent = 2
+    /// Build 74: parallel downloads follow the adaptive
+    /// tier (1 slow/balanced, 2 LAN), and in yielding tiers
+    /// running downloads suspend while the player is open
+    /// and resume when it closes. Only tasks WE suspended
+    /// are resumed; a manual pause stays paused.
+    private var maxConcurrent: Int {
+        RemoteAdaptive.shared.params.downloadConcurrency
+    }
+    private var yieldedIDs: Set<UUID> = []
+    private var yieldingToPlayback: Bool {
+        RemoteAdaptive.shared.isPlaybackActive
+            && RemoteAdaptive.shared.params
+                .downloadYieldDuringPlayback
+    }
+
+    /// Player opened/closed (or tier/mode changed): suspend
+    /// or resume downloads accordingly. Idempotent.
+    func playbackYieldChanged() {
+        if yieldingToPlayback {
+            var suspended = 0
+            for record in records where record.state == .downloading {
+                if let task = tasks[record.id],
+                   !yieldedIDs.contains(record.id) {
+                    task.suspend()
+                    yieldedIDs.insert(record.id)
+                    suspended += 1
+                }
+            }
+            if suspended > 0 {
+                AppLog.write("download",
+                    "yield to playback: suspended=\(suspended) tier=\(RemoteAdaptive.shared.currentTier.key)")
+            }
+        } else if !yieldedIDs.isEmpty {
+            var resumed = 0
+            for id in yieldedIDs {
+                if let task = tasks[id] {
+                    task.resume()
+                    resumed += 1
+                }
+            }
+            yieldedIDs.removeAll()
+            AppLog.write("download",
+                "playback yield over: resumed=\(resumed)")
+            pump()
+        } else {
+            pump()
+        }
+    }
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.background(
@@ -305,6 +352,9 @@ final class DownloadManager: NSObject, ObservableObject {
     // MARK: - Queue control
 
     private func pump() {
+        // Queued downloads wait out playback in yielding
+        // tiers; they start when the player closes.
+        guard !yieldingToPlayback else { return }
         let running = records.filter { $0.state == .downloading }.count
         var slots = maxConcurrent - running
         guard slots > 0 else { return }
@@ -325,6 +375,13 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         Task { @MainActor in
             var request = URLRequest(url: url)
+            request.setValue("download",
+                             forHTTPHeaderField: "X-Yuanku-Priority")
+            if !RemoteAdaptive.shared.params
+                .downloadYieldDuringPlayback {
+                request.setValue("0",
+                                 forHTTPHeaderField: "X-Yuanku-Yield")
+            }
             if let cookie = await Self.cookieHeader(for: url) {
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
@@ -337,16 +394,24 @@ final class DownloadManager: NSObject, ObservableObject {
                 task = session.downloadTask(with: request)
             }
             task.taskDescription = record.id.uuidString
+            task.priority = 0.2
             tasks[record.id] = task
             update(record.id) {
                 $0.state = .downloading; $0.errorText = ""
             }
             task.resume()
+            // Playback may have opened while the cookie
+            // fetch above was in flight.
+            if self.yieldingToPlayback {
+                task.suspend()
+                self.yieldedIDs.insert(record.id)
+            }
             AppLog.write("download", "start title=\(record.title)")
         }
     }
 
     func pause(_ record: DownloadRecord) {
+        yieldedIDs.remove(record.id)
         guard let task = tasks[record.id] else {
             update(record.id) { $0.state = .paused }
             return
@@ -375,6 +440,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancel(_ record: DownloadRecord) {
+        yieldedIDs.remove(record.id)
         tasks[record.id]?.cancel()
         tasks.removeValue(forKey: record.id)
         speeds.removeValue(forKey: record.id)
@@ -489,10 +555,12 @@ final class DownloadManager: NSObject, ObservableObject {
         comps.queryItems = [
             URLQueryItem(name: "type", value: "cover"),
             URLQueryItem(name: "rel", value: record.rel),
-            URLQueryItem(name: "w", value: "480"),
+            URLQueryItem(name: "w", value:
+                "\(RemoteAdaptive.shared.params.coverThumbWidth)"),
         ]
         guard let thumbURL = comps.url else { return }
         var request = URLRequest(url: thumbURL)
+        request.setValue("low", forHTTPHeaderField: "X-Yuanku-Priority")
         if let cookie = await Self.cookieHeader(for: thumbURL) {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
