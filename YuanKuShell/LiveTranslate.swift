@@ -2143,6 +2143,19 @@ final class TapBox {
         let rate = buffer.format.sampleRate
         let duration = rate > 0 ? Double(buffer.frameLength) / rate : 0.2
         pacingLock.lock()
+        if let pts, let next = pacingNextContent,
+           abs(pts - next) > 20 {
+            // Build 79: stale-position PCM (FFmpeg opened
+            // late at 0 while pacing was anchored at a seek
+            // target, log 2026-12-25 15:05) must never enter
+            // the recognizer: it poisoned timestamps and lag
+            // grew 2s -> 7s. Drop until the FFmpeg seek
+            // lands near the anchored timeline. Normal PTS
+            // is sequential (== next), so build-33 flow is
+            // untouched.
+            pacingLock.unlock()
+            return
+        }
         if let pts {
             // Real PTS: trust it over the cumulative timeline.
             // A backward jump means a seek the queue has not
@@ -6411,15 +6424,6 @@ struct LivePlayerView: View {
                         .onEnded { _ in
                             pinchLastOffset = pinchOffset
                         })
-                .gesture(DragGesture(minimumDistance: 60).onEnded { v in
-                    guard !controlsLocked else { return }
-                    // Zoomed pinch mode: drag pans, no episode swipe.
-                    guard !(aspectMode == 3 && pinchScale > 1.01)
-                    else { return }
-                    if abs(v.translation.height) > abs(v.translation.width) {
-                        if v.translation.height < 0 { step(1) } else { step(-1) }
-                    }
-                })
             // Build 55 画面适配 scale, applied to the picture only
             // (chrome/subtitles unscaled): 填充 zooms the fitted
             // picture until the screen is covered, 拉伸 stretches
@@ -7132,6 +7136,19 @@ struct LivePlayerView: View {
             }
         }
         }
+        // Build 79: vertical swipe switches episode (album
+        // added list order). Root simultaneous gesture so
+        // chrome overlay cannot swallow it; scrub area /
+        // panels / pinch-zoom / locked excluded.
+        .simultaneousGesture(DragGesture(minimumDistance: 60).onEnded { v in
+            guard !controlsLocked, !scrubbing, optionPanel == nil else { return }
+            guard !(aspectMode == 3 && pinchScale > 1.01) else { return }
+            guard v.startLocation.y < proxy.size.height - 150 else { return }
+            guard abs(v.translation.height) > abs(v.translation.width) * 1.5,
+                  abs(v.translation.height) > 60 else { return }
+            AppLog.write("player", "swipe switch dy=\(Int(v.translation.height)) index=\(index)/\(items.count)")
+            step(v.translation.height < 0 ? 1 : -1)
+        })
         .onAppear {
             // Build 42: playback wins -- opening the player
             // pauses generation at the next chunk/batch
