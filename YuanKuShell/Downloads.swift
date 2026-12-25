@@ -964,6 +964,15 @@ struct PhotosBrowserView: View {
     // added-list long-press menu.
     @State private var pendingRenameAdded: URL?
     @State private var renameDraft = ""
+    // Build 80: custom long-press menus. SwiftUI
+    // contextMenu on a Button row inside List (plus
+    // swipeActions) / grid cell inside a List row was
+    // unreliable -- long-press swallowed, preview
+    // abnormal, delete icon tinted by accent. Long
+    // press now opens the bottom sheet menu directly:
+    // no filename, rename, red delete.
+    @State private var menuAdded: URL?
+    @State private var menuAsset: PHAsset?
     // Build 77/78: full-access grid collapsed by
     // default always (Scott 2026-12-25 「相册文件里没
     // 修复」: grid still flooded the page when the
@@ -1027,6 +1036,53 @@ struct PhotosBrowserView: View {
         } message: {
             Text("保留原扩展名，只改源库里的文件。")
         }
+        .bottomConfirmationDialog("",
+            isPresented: Binding(
+                get: { menuAdded != nil },
+                set: { if !$0 { menuAdded = nil } }),
+            titleVisibility: .hidden) {
+            Button {
+                guard let doc = menuAdded else { return }
+                renameDraft = doc.deletingPathExtension()
+                    .lastPathComponent
+                menuAdded = nil
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    pendingRenameAdded = doc
+                }
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                guard let doc = menuAdded else { return }
+                menuAdded = nil
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    pendingDeleteAdded = doc
+                }
+            } label: {
+                Label("删除文件", systemImage: "trash")
+                    .foregroundStyle(.red)
+            }
+            .tint(.red)
+            Button("取消", role: .cancel) { menuAdded = nil }
+        } message: { EmptyView() }
+        .bottomConfirmationDialog("",
+            isPresented: Binding(
+                get: { menuAsset != nil },
+                set: { if !$0 { menuAsset = nil } }),
+            titleVisibility: .hidden) {
+            Button(role: .destructive) {
+                guard let asset = menuAsset else { return }
+                menuAsset = nil
+                delete(asset)
+            } label: {
+                Label("删除原视频", systemImage: "trash")
+                    .foregroundStyle(.red)
+            }
+            .tint(.red)
+            Button("取消", role: .cancel) { menuAsset = nil }
+        } message: { EmptyView() }
         .navigationTitle("相册")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -1172,17 +1228,11 @@ struct PhotosBrowserView: View {
                               spacing: 3) {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
-                                       loading: loadingID == asset.localIdentifier) {
-                            play(asset)
-                        }
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                delete(asset)
-                            } label: {
-                                Label("删除原视频",
-                                      systemImage: "trash").foregroundStyle(.red)
-                            }
-                        }
+                                       loading: loadingID == asset.localIdentifier,
+                                       onTap: { play(asset) },
+                                       onLongPress: {
+                                           menuAsset = asset
+                                       })
                     }
                     }
                     .padding(3)
@@ -1238,14 +1288,14 @@ struct PhotosBrowserView: View {
         if !addedDocs.isEmpty {
             Section {
                 ForEach(addedDocs, id: \.self) { doc in
-                    AddedVideoRow(doc: doc) {
+                    AddedVideoRow(doc: doc, onTap: {
                         AppLog.write("photos",
                             "added manual play name=\(doc.lastPathComponent)")
                         onPlay(doc, addedDocs.map {
                             PlaylistItem(url: $0,
                                          title: $0.lastPathComponent)
                         })
-                    }
+                    }, onLongPress: { menuAdded = doc })
                     .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                               bottom: 6, trailing: 16))
                     .listRowBackground(Color.clear)
@@ -1259,33 +1309,6 @@ struct PhotosBrowserView: View {
                             Label("移除", systemImage: "minus.circle")
                         }
                         .tint(.orange)
-                    }
-                    .contextMenu {
-                        // Build 76 (Scott): no filename in
-                        // this menu; rename added;
-                        // delete icon red like its text.
-                        Button {
-                            renameDraft = doc
-                                .deletingPathExtension()
-                                .lastPathComponent
-                            pendingRenameAdded = doc
-                        } label: {
-                            Label("重命名",
-                                  systemImage: "pencil")
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            pendingDeleteAdded = doc
-                        } label: {
-                            Label("删除文件",
-                                  systemImage: "trash")
-                                .foregroundStyle(.red)
-                        }
-                        .tint(.red)
-                    } preview: {
-                        AddedVideoThumbnail(url: doc,
-                                            aspect: 16.0 / 9.0)
-                            .frame(width: 320, height: 180)
                     }
                 }
             } header: {
@@ -1552,7 +1575,9 @@ struct PhotosBrowserView: View {
 private struct AddedVideoRow: View {
     var doc: URL
     var onTap: () -> Void
+    var onLongPress: () -> Void = {}
     @State private var durationSeconds: Double?
+    @State private var suppressTapUntil = Date.distantPast
 
     private var infoText: String {
         var parts: [String] = []
@@ -1577,7 +1602,11 @@ private struct AddedVideoRow: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            // Release after a long press must not also play.
+            guard Date() >= suppressTapUntil else { return }
+            onTap()
+        } label: {
             HStack(spacing: 12) {
                 AddedVideoThumbnail(url: doc,
                                     aspect: 16.0 / 9.0,
@@ -1603,6 +1632,16 @@ private struct AddedVideoRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45,
+                             maximumDistance: 14)
+                .onEnded { _ in
+                    suppressTapUntil =
+                        Date().addingTimeInterval(0.6)
+                    UINotificationFeedbackGenerator()
+                        .notificationOccurred(.success)
+                    onLongPress()
+                })
         .accessibilityLabel(
             "已添加视频，\(doc.lastPathComponent)")
         .accessibilityHint(
@@ -1773,6 +1812,8 @@ private struct PhotoAssetCell: View {
     var asset: PHAsset
     var loading: Bool
     var onTap: () -> Void
+    var onLongPress: () -> Void = {}
+    @State private var suppressTapUntil = Date.distantPast
     @State private var thumb: UIImage?
     @State private var requestID: PHImageRequestID?
     /// Build 56: shared thumbnail cache so scrolling back
@@ -1785,7 +1826,10 @@ private struct PhotoAssetCell: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            guard Date() >= suppressTapUntil else { return }
+            onTap()
+        } label: {
             // Build 56 fix: the cell size must come from the
             // grid column, not the thumbnail. Previously
             // Image.scaledToFill with no frame let each
@@ -1822,6 +1866,16 @@ private struct PhotoAssetCell: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45,
+                             maximumDistance: 14)
+                .onEnded { _ in
+                    suppressTapUntil =
+                        Date().addingTimeInterval(0.6)
+                    UINotificationFeedbackGenerator()
+                        .notificationOccurred(.success)
+                    onLongPress()
+                })
         .accessibilityLabel("相册视频，时长 \(durationText)")
         .accessibilityHint("播放，带实时翻译")
         .task(id: asset.localIdentifier) {
