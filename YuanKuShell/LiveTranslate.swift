@@ -5535,6 +5535,7 @@ private struct DetailEditPayload: Decodable {
     let studioName: String
     let studioRegion: String
     let actors: [String]
+    let remark: String?
     let actorCandidates: [DetailEditActorCandidate]
     let studioCandidates: [DetailEditStudioCandidate]
     let tagPool: [String]
@@ -5841,7 +5842,21 @@ struct LivePlayerView: View {
     @AppStorage("netTestLockRecommendedQuality")
     private var lockRecommendedQuality = false
     @AppStorage("netTestRecommendedQuality")
-    private var recommendedQuality = ""
+    private var storedRecommendedQuality = ""
+    @AppStorage("netTestDownloadMbps")
+    private var storedNetTestDownloadMbps = 0.0
+    @AppStorage("netTestLatencyMs")
+    private var storedNetTestLatencyMs = 0.0
+    /// Stored recommendations are re-derived under the
+    /// current thresholds (原画 >=25Mbps), so an old
+    /// 9.7Mbps -> 原画 result immediately becomes 1080p
+    /// for both 自动 and 锁定推荐码率.
+    private var recommendedQuality: String {
+        NetQualityPolicy.normalizedKey(
+            storedKey: storedRecommendedQuality,
+            storedMbps: storedNetTestDownloadMbps,
+            storedLatencyMs: storedNetTestLatencyMs)
+    }
     private static let qualityTiers =
         ["original", "1080", "720", "480", "360"]
     private var qualityLocked: Bool {
@@ -5872,18 +5887,35 @@ struct LivePlayerView: View {
         return playerQuality == "auto" ? autoQuality
             : playerQuality
     }
-    /// Stall auto-downgrade target by measured bandwidth
-    /// (Scott 2026-12-25「自动就好了」): throughput
-    /// >=2.4Mbps supports 720p, below that 480p; with no
-    /// throughput sample fall back to the speed-test
-    /// recommendation tier, else default 480p (current
-    /// China link ~0.8-1.7Mbps cannot hold 720p).
+    /// Stall auto-downgrade target by measured bandwidth:
+    /// >=3.9Mbps -> 1080p (so the 9.7Mbps link leaves
+    /// 原画 for 1080p, not straight to 480p), >=2.4Mbps
+    /// -> 720p, below that 480p. With no live throughput
+    /// sample use the normalized speed-test Mbps/tier.
+    /// Always at least one tier below the current tier,
+    /// so a repeated stall walks 原画 -> 1080 -> 720 ->
+    /// 480 instead of rebuilding the stalled tier.
     private var stallDowngradeQuality: String {
-        let mbps = RemoteAdaptive.shared.abrSnapshot.mbps
-        if mbps >= 2.4 { return "720" }
-        if mbps > 0 { return "480" }
-        return ["original", "1080", "720"]
-            .contains(recommendedQuality) ? "720" : "480"
+        let liveMbps = RemoteAdaptive.shared.abrSnapshot.mbps
+        let mbps = liveMbps > 0 ? liveMbps
+            : storedNetTestDownloadMbps
+        let supported: String
+        if mbps >= 3.9 { supported = "1080" }
+        else if mbps >= 2.4 { supported = "720" }
+        else if mbps > 0 { supported = "480" }
+        else if ["original", "1080"].contains(recommendedQuality) {
+            supported = "1080"
+        } else if recommendedQuality == "720" {
+            supported = "720"
+        } else {
+            supported = "480"
+        }
+        let tiers = Self.qualityTiers
+        guard let curIdx = tiers.firstIndex(of: effectiveQuality),
+              let supIdx = tiers.firstIndex(of: supported)
+        else { return supported }
+        return tiers[min(max(supIdx, curIdx + 1),
+                         tiers.count - 1)]
     }
     /// Background speed test for 自动 with no recommendation
     /// yet; cooldown stops a failing test looping per episode.
@@ -5925,6 +5957,7 @@ struct LivePlayerView: View {
     @State private var detailStudio = ""
     @State private var detailRegion = "asia"
     @State private var detailEditActors: [String] = []
+    @State private var detailRemark = ""
     @State private var detailActorInput = ""
     @State private var detailActorRegionFilter = "all"
     @AppStorage("veActorSort") private var detailActorSort = "count"
@@ -6463,6 +6496,25 @@ struct LivePlayerView: View {
     private func pictureURL(for it: PlaylistItem,
                             quality: String,
                             startSec: Double) -> URL {
+        // Scott 2026-12-26: server 原画 goes through the
+        // loopback Range proxy (4 parallel prefetch lanes)
+        // -- one VLC connection at 455ms RTT stalls far
+        // below the 11.5Mbps parallel-aggregate nettest.
+        // Subtitle server-audio template is unchanged;
+        // SMB/local/album originals stay direct.
+        if quality == "original", isServerItem(it),
+           let rel = it.rel {
+            var fnv: UInt64 = 1469598103934665603
+            for b in "\(rel)|original".utf8 {
+                fnv = (fnv ^ UInt64(b)) &* 1099511628211
+            }
+            if let local = OriginalRangeProxy.shared.prepare(
+                remote: it.url,
+                cacheKey: String(format: "%016x", fnv)) {
+                return local
+            }
+            return vlcURL(for: it)
+        }
         guard quality != "original", isServerItem(it),
               let rel = it.rel,
               var comp = URLComponents(
@@ -6505,11 +6557,12 @@ struct LivePlayerView: View {
         if quality == "original" {
             // Build 83: original tier keeps server audio
             // stream too (see audioStreamTemplate).
-            vlcEngine.reloadPicture(url: vlcURL(for: item),
-                                    startTime: current,
-                                    playing: playing,
-                                    audioStreamTemplate: audioStreamTemplate(
-                                        for: item, quality: quality))
+            vlcEngine.reloadPicture(
+                url: pictureURL(for: item, quality: quality,
+                                startSec: current),
+                startTime: current, playing: playing,
+                audioStreamTemplate: audioStreamTemplate(
+                    for: item, quality: quality))
         } else {
             vlcEngine.reloadPicture(
                 url: pictureURL(for: item, quality: quality,
@@ -6524,12 +6577,20 @@ struct LivePlayerView: View {
     /// RemoteAdaptive.suggestedQualityKey); 480p floor
     /// for seek preview when nothing measured.
     private var bandwidthSupportedQuality: String {
-        RemoteAdaptive.shared.suggestedQualityKey ?? "480"
+        if let suggested = RemoteAdaptive.shared
+            .suggestedQualityKey { return suggested }
+        return Self.qualityTiers.contains(recommendedQuality)
+            ? recommendedQuality : "480"
     }
+    /// For 原画, anything measured below the 25Mbps
+    /// original threshold is a remote/constrained link,
+    /// including a 9.7Mbps chain that is fine for 1080p.
     private var isRemoteLink: Bool {
-        RemoteAdaptive.shared.currentTier == .firstFrame
-            || (RemoteAdaptive.shared.abrSnapshot.mbps > 0
-                && RemoteAdaptive.shared.abrSnapshot.mbps < 6)
+        let liveMbps = RemoteAdaptive.shared.abrSnapshot.mbps
+        return RemoteAdaptive.shared.currentTier == .firstFrame
+            || (liveMbps > 0 && liveMbps < 25)
+            || (storedNetTestDownloadMbps > 0
+                && storedNetTestDownloadMbps < 25)
     }
     /// Enter 480p seek preview, remembering the tier to
     /// upgrade back toward. Auto mode uses abrQuality so
@@ -6547,6 +6608,26 @@ struct LivePlayerView: View {
             seekPreviewQuality = "480"
         }
     }
+    /// Apply a stall downgrade without fighting the
+    /// selection mode: 自动 moves abrQuality, manual
+    /// moves the manual tier, and 锁定 uses the preview
+    /// override (then upgrades only if bandwidth later
+    /// supports the prior tier, e.g. >=25Mbps for 原画).
+    private func enterQualityPreview(target: String,
+                                     prior: String) {
+        if seekPreviewQuality == nil,
+           seekPreviewRestoreQuality == nil {
+            seekPreviewRestoreQuality = prior
+        }
+        if playerQuality == "auto", !qualityLocked {
+            abrQuality = target
+            abrLastSwitch = Date()
+        } else if qualityLocked {
+            seekPreviewQuality = target
+        } else {
+            playerQuality = target
+        }
+    }
     private func scheduleSeekPreviewUpgrade(delay: Double = 10) {
         guard seekPreviewQuality != nil else { return }
         seekPreviewUpgradeWork?.cancel()
@@ -6558,19 +6639,20 @@ struct LivePlayerView: View {
                 return
             }
             let tiers = Self.qualityTiers
+            let preview = seekPreviewQuality ?? "480"
             let prior = seekPreviewRestoreQuality ?? "original"
             let supported = bandwidthSupportedQuality
             guard let priorIdx = tiers.firstIndex(of: prior),
                   let supIdx = tiers.firstIndex(of: supported),
-                  let curIdx = tiers.firstIndex(of: "480")
+                  let curIdx = tiers.firstIndex(of: preview)
             else { return }
             // Upgrade only as far as bandwidth supports,
-            // never past the prior tier; on the current
-            // ~1.7Mbps link that means stay 480p and
-            // re-check, not bounce back to frozen original.
+            // never past the prior tier; below 25Mbps that
+            // means stay at 1080p/480p and re-check, not
+            // bounce back to frozen original.
             let targetIdx = max(priorIdx, supIdx)
             if targetIdx >= curIdx {
-                AppLog.write("player", "seek preview stay480 mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(supported) prior=\(prior)")
+                AppLog.write("player", "seek preview stay\(preview) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(supported) prior=\(prior)")
                 scheduleSeekPreviewUpgrade(delay: 30)
                 return
             }
@@ -6578,7 +6660,7 @@ struct LivePlayerView: View {
             seekPreviewQuality = nil
             seekPreviewRestoreQuality = nil
             seekPreviewUpgradeWork = nil
-            AppLog.write("player", "seek preview upgrade 480 -> \(target) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) t=\(String(format: "%.1f", current))")
+            AppLog.write("player", "seek preview upgrade \(preview) -> \(target) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) t=\(String(format: "%.1f", current))")
             announce("画面已恢复，码率：\(label(forQuality: target))")
             reloadPictureQuality(target)
         }
@@ -6675,8 +6757,13 @@ struct LivePlayerView: View {
         if abrCandidate == target { abrCandidateCount += 1 }
         else { abrCandidate = target; abrCandidateCount = 1 }
         if tgtIdx > curIdx {
-            // Downgrade: 2 consecutive ticks (20s).
-            if abrCandidateCount >= 2, since > 20 {
+            // Leaving 原画 below 25Mbps is immediate:
+            // waiting two ABR ticks is exactly the stall
+            // Scott saw at 9.7Mbps. Other downgrades keep
+            // the 2-tick confirmation.
+            if effectiveQuality == "original" {
+                apply(target, "original-below-25mbps")
+            } else if abrCandidateCount >= 2, since > 20 {
                 apply(target, "throughput-downgrade")
             }
         } else {
@@ -6712,7 +6799,7 @@ struct LivePlayerView: View {
             if let rec = UserDefaults.standard.string(
                 forKey: "netTestRecommendedQuality"),
                Self.qualityTiers.contains(rec) {
-                recommendedQuality = rec
+                storedRecommendedQuality = rec
             }
             guard playerQuality == "auto", !qualityLocked,
                   item.rel == relKey,
@@ -9708,6 +9795,15 @@ struct LivePlayerView: View {
                 .font(.footnote).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            // 备注 (Scott 2026-12-26: 写进视频文件
+            // comment/description 元数据, 服务端写 MP4 tags)
+            detailEditLabel("备注（写入视频文件）")
+            TextField("备注（可清空）", text: $detailRemark)
+                .textInputAutocapitalization(.never)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 10))
             // 封面
             detailEditLabel("封面")
             HStack(alignment: .top, spacing: 12) {
@@ -10340,6 +10436,7 @@ struct LivePlayerView: View {
               studioName: cur.name || '',
               studioRegion: cur.region,
               actors: (v.actors || []).slice(),
+              remark: v.remark || '',
               actorCandidates: actors,
               studioCandidates: studios,
               tagPool: (typeof allVideoTags === 'function'
@@ -10369,6 +10466,7 @@ struct LivePlayerView: View {
                 detailTagPool = payload.tagPool
                 detailHasCover = payload.hasCover
                 detailEditActors = payload.actors
+                detailRemark = payload.remark ?? ""
                 detailActorInput = ""
                 if !["count", "name", "rating"]
                     .contains(detailActorSort) {
@@ -12047,41 +12145,53 @@ struct LivePlayerView: View {
                 AppLog.write("player", "picture stall hint at=\(String(format: "%.1f", at))")
             }
         }
-        // Seek landed, engine reload still frozen: auto-
-        // downgrade by measured bandwidth (>=2.4Mbps ->
-        // 720p, else 480p, no sample -> 480p; manual
-        // quality lock is overridden only for this
-        // recovery and logged), or rebuild media at the
-        // current tier when already at/below target.
+        // Engine stall recovery: a seek-position mismatch
+        // still forces 480p first (position truth before
+        // quality), but a plain/true freeze during 原画
+        // playback downgrades by bandwidth -- 9.7Mbps ->
+        // 1080p, >=2.4Mbps -> 720p, below -> 480p -- and
+        // repeated stalls keep walking down one tier.
         // Playback resumes from the stall anchor;
         // subtitles share it via reloadPicture's
         // pacing/audio restart.
-        vlcEngine.onStallAutoDowngrade = { at, force480 in
+        vlcEngine.onStallAutoDowngrade = { at, reason in
             guard useVLC, isServerItem(item) else { return false }
             current = max(at, 0.5)
             seekAnchorFrom = current
             seekAnchorTarget = current
-            // Seek mismatch / true freeze force 480p
-            // regardless of bandwidth estimate.
-            let target = force480 ? "480" : stallDowngradeQuality
-            if force480 {
-                enterSeek480Preview(prior: effectiveQuality)
-            }
+            let prior = effectiveQuality
+            let target = reason == "seek-mismatch"
+                ? "480" : stallDowngradeQuality
             let curIdx = Self.qualityTiers
-                .firstIndex(of: effectiveQuality) ?? 0
+                .firstIndex(of: prior) ?? 0
             let targetIdx = Self.qualityTiers
                 .firstIndex(of: target) ?? 3
             if curIdx < targetIdx {
                 let mbps = RemoteAdaptive.shared
                     .abrSnapshot.mbps
-                AppLog.write("player", "stall auto-downgrade \(effectiveQuality) -> \(target) mbps=\(String(format: "%.2f", mbps)) at=\(String(format: "%.1f", at)) locked=\(qualityLocked)")
-                if !force480 { playerQuality = target }
+                AppLog.write("player", "stall auto-downgrade \(prior) -> \(target) reason=\(reason) mbps=\(String(format: "%.2f", mbps)) netTestMbps=\(String(format: "%.2f", storedNetTestDownloadMbps)) at=\(String(format: "%.1f", at)) locked=\(qualityLocked)")
+                if reason == "seek-mismatch" {
+                    enterSeek480Preview(prior: prior)
+                } else {
+                    enterQualityPreview(target: target,
+                                        prior: prior)
+                }
                 announce("画面卡顿，已自动切 \(target)p")
                 reloadPictureQuality(target)
+                if qualityLocked {
+                    scheduleSeekPreviewUpgrade()
+                }
+                // Finite downgrade ladder: if 1080p/720p
+                // freezes again, allow the next tier down
+                // instead of the once-per-anchor record
+                // trapping playback on a stalled tier.
+                if target != "480" {
+                    vlcEngine.allowNextStallDowngrade()
+                }
             } else {
-                AppLog.write("player", "stall auto-rebuild tier=\(effectiveQuality) at=\(String(format: "%.1f", at)) force480=\(force480)")
+                AppLog.write("player", "stall auto-rebuild tier=\(prior) at=\(String(format: "%.1f", at)) reason=\(reason)")
                 announce("画面卡顿，正在恢复播放")
-                reloadPictureQuality(effectiveQuality)
+                reloadPictureQuality(prior)
             }
             return true
         }
@@ -13392,6 +13502,8 @@ struct LivePlayerView: View {
         detailSaving = true
         detailEditMsg = "保存中…"
         let actors = detailEditActors
+        let remark = detailRemark.trimmingCharacters(
+            in: .whitespacesAndNewlines)
         let manual = detailStudio
             .trimmingCharacters(in: .whitespaces)
         let studio = manual.isEmpty
@@ -13404,7 +13516,7 @@ struct LivePlayerView: View {
                headers: {'Content-Type': 'application/json'},
                body: JSON.stringify({rel: rel,
                  studio: {name: studio, region: region},
-                 actors: actors})});
+                 actors: actors, remark: remark})});
             const d = await r.json().catch(() => null);
             if (!r.ok || !d || !d.ok) {
               return JSON.stringify({ok: false,
@@ -13422,7 +13534,8 @@ struct LivePlayerView: View {
             do {
                 let out = try await bridge.eval(js, arguments: [
                     "rel": rel, "studio": studio,
-                    "region": region, "actors": actors])
+                    "region": region, "actors": actors,
+                    "remark": remark])
                 let result = out.data(using: .utf8).flatMap {
                     try? JSONDecoder().decode(
                         DetailEditSaveResult.self, from: $0)

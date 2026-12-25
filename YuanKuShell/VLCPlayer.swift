@@ -139,14 +139,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Picture clock frozen while user wants playback
     /// (buffering stall): UI hint + subtitle hold.
     var onPictureStall: ((Bool, Double) -> Void)?
-    /// Seek landed but picture stayed frozen after an
-    /// engine reload: view auto-downgrades by bandwidth
-    /// (>=2.4Mbps 720p, else 480p; or
-    /// rebuilds media at the same tier) at this anchor.
-    /// (anchor, force480) -> handled by view (server item).
-    /// force480 is for seek-position mismatch / true raw
-    /// freeze: bandwidth choice must not pick 720p there.
-    var onStallAutoDowngrade: ((Double, Bool) -> Bool)?
+    /// Picture frozen: view auto-downgrades by bandwidth
+    /// at this anchor (原画 at 9.7Mbps -> 1080p,
+    /// >=2.4Mbps -> 720p, below -> 480p), or rebuilds
+    /// media at the same tier when already at the floor.
+    /// (anchor, reason) -> handled by view (server item).
+    /// Only "seek-mismatch" forces 480p, because position
+    /// truth comes before quality there; "true-freeze"
+    /// and "black-downgrade" use the bandwidth ladder.
+    var onStallAutoDowngrade: ((Double, String) -> Bool)?
     /// Drag/reload black-screen cover (build 85: seek
     /// landed, stall reload, raw clock 0, picture black
     /// until downgrade). View keeps last frame/cover
@@ -254,6 +255,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// must not reload the same anchor a second time.
     func noteSeekRecovery480(anchor: Double) {
         recordRecoveryReload(anchor: anchor)
+    }
+    /// A bandwidth downgrade landed on 1080p/720p: if
+    /// that tier freezes again, the finite ladder must be
+    /// allowed one more step down (720p/480p) rather than
+    /// being trapped by the once-per-anchor record. The
+    /// view only calls this when a lower tier remains,
+    /// and the next trigger still needs a fresh >8s
+    /// freeze after the seek grace, so it cannot cycle.
+    func allowNextStallDowngrade() {
+        recoveryReloadAnchor = nil
     }
     private func endPictureCover(reason: String) {
         guard pictureCoverNeeded else { return }
@@ -808,8 +819,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // those streams (that loop was the 卡壳).
         let isTranscodeStream = currentURL?.path.contains("/api/hls/")
             == true || currentURL?.path.contains("/api/transcode") == true
-            // Build 78 loopback HLS prefetch proxy playlist.
-            || currentURL?.host == "127.0.0.1"
+            // Build 78 loopback HLS prefetch proxy playlist
+            // (original-tier Range proxy keeps the strict
+            // original clock rules, not the transcode ones).
+            || (currentURL?.host == "127.0.0.1"
+                && currentURL?.path.hasSuffix(".m3u8") == true)
         if abs(delta) <= 5 || alignmentSuspended
             || (isTranscodeStream && abs(delta) <= 30) {
             // Natural advance / buffering / scrubbing
@@ -998,6 +1012,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.audio?.volume = 100
         loadedAt = Date()
         lastSeekAt = Date()
+        lastRawClock = -1
+        lastRawAdvanceAt = Date()
         lastVlcTime = 0
         lastVlcAdvanceAt = .distantPast
         if playing { player.play() } else {
@@ -1396,7 +1412,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 recordRecoveryReload(anchor: anchor)
                 AppLog.write("player", "vlc seek mismatch reload480 anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(seekArmedAt)))")
                 seekGraceUntil = tickNow0.addingTimeInterval(8)
-                if onStallAutoDowngrade?(anchor, true) != true,
+                if onStallAutoDowngrade?(anchor,
+                                         "seek-mismatch") != true,
                    let url = currentURL {
                     reloadPicture(url: url, startTime: anchor,
                                   playing: userPlaying,
@@ -1410,25 +1427,30 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // suppression (build 87 log 22:48:18: raw pinned
         // 16.7 frozenSec=8.2, suppressed as
         // playing-raw-at-anchor while audio advanced;
-        // picture only moved at 22:48:22). Audio
-        // advancing + raw not advancing >8s while
-        // .playing = picture truly frozen: downgrade
-        // 480p once per anchor episode. The build-86
-        // loop is still prevented by the once-per-anchor
-        // record + 8s threshold (not 2.5s).
+        // picture only moved at 22:48:22). Raw not
+        // advancing >8s while the user wants playback --
+        // whether subtitle audio is advancing or not --
+        // is a genuinely stuck picture (e.g. 原画 on a
+        // 9.7Mbps link): downgrade by bandwidth in the
+        // view (1080p/720p/480p), once per anchor episode
+        // with a finite ladder for repeat stalls. The
+        // build-86 loop is still prevented by the 8s
+        // threshold + seek grace (not 2.5s reloads).
         if userPlaying, !alignmentSuspended, rawBounded,
-           player.state == .playing,
-           subtitleAudioBox.audioAdvancingRecently(within: 5),
+           player.state == .playing
+            || player.state == .opening,
            tickNow0.timeIntervalSince(lastRawAdvanceAt) > 8,
+           tickNow0.timeIntervalSince(loadedAt) > 8,
            tickNow0 >= seekGraceUntil.addingTimeInterval(-0.5) {
             let anchor = max(rawNow, 0.5)
             let duration0 = Double(player.media?.length.intValue ?? 0) / 1000
             if !(duration0 > 0 && rawNow >= duration0 - 0.5),
                recoveryReloadAllowed(anchor: anchor) {
                 recordRecoveryReload(anchor: anchor)
-                AppLog.write("player", "vlc true freeze downgrade480 anchor=\(String(format: "%.1f", anchor)) rawFrozenSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(lastRawAdvanceAt))) audioAdvancing=true")
+                AppLog.write("player", "vlc true freeze downgrade anchor=\(String(format: "%.1f", anchor)) rawFrozenSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(lastRawAdvanceAt))) audioAdvancing=\(subtitleAudioBox.audioAdvancingRecently(within: 5))")
                 seekGraceUntil = tickNow0.addingTimeInterval(8)
-                if onStallAutoDowngrade?(anchor, true) != true,
+                if onStallAutoDowngrade?(anchor,
+                                         "true-freeze") != true,
                    let url = currentURL {
                     reloadPicture(url: url, startTime: anchor,
                                   playing: true,
@@ -1505,7 +1527,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     }
                     recordRecoveryReload(anchor: anchor)
                     AppLog.write("player", "black screen recovery stage=3 downgrade anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
-                    if onStallAutoDowngrade?(anchor, false) == true {
+                    if onStallAutoDowngrade?(anchor,
+                                             "black-downgrade") == true {
                         return
                     }
                     rebuildMediaPlayer(reason: "black-downgrade-fallback")
@@ -2092,6 +2115,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.player.audio?.volume = 100
             self.loadedAt = Date()
             self.lastSeekAt = Date()
+            self.lastRawClock = -1
+            self.lastRawAdvanceAt = Date()
             self.lastVlcTime = 0
             self.lastVlcAdvanceAt = Date()
             // Re-arm the load window from actual play
