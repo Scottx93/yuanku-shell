@@ -2178,7 +2178,7 @@ final class TapBox {
         // Boost lead 3s (was 8s): 8s-ahead audio produced
         // translations held so long the next seek superseded
         // them and no subtitle ever showed (log 2026-12-22).
-        let lead = boosting ? 2.5 : pacingLeadSec
+        let lead = boosting ? 4.0 : pacingLeadSec // seek recovery <=3s target (build 89: 9.736s at 2.5s lead)
         var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
         while let head = pacingQueue.first, head.end <= clock + lead {
             out.append(head)
@@ -6511,9 +6511,17 @@ struct LivePlayerView: View {
             if let local = OriginalRangeProxy.shared.prepare(
                 remote: it.url,
                 cacheKey: String(format: "%016x", fnv)) {
+                AppLog.write("player",
+                    "original via origproxy \(local.lastPathComponent)")
                 return local
             }
-            return vlcURL(for: it)
+            // Force-proxy: never silent direct original
+            // (build 89 stall source). Proxy down -> 480p
+            // HLS picture at same anchor, subtitles unchanged.
+            AppLog.write("player",
+                "original proxy unavailable -> 480p HLS (no direct)")
+            return pictureURL(for: it, quality: "480",
+                              startSec: startSec)
         }
         guard quality != "original", isServerItem(it),
               let rel = it.rel,
