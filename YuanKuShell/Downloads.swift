@@ -1130,11 +1130,98 @@ private enum HiddenAlbumCategories {
     }
 }
 
+/// Session cache so re-entering 相册 paints the last
+/// grids immediately while a background reload runs.
+/// Counts also persist (numbers only) for first launch.
+private enum AlbumAssetCache {
+    static var visible: [PHAsset] = []
+    static var hidden: [PHAsset] = []
+    static var hasLoaded = false
+    static var stems: [String: String] = [:]
+}
+
+/// IDs this app itself hid. PhotoKit list fetches
+/// (includeHiddenAssets + smartAlbumAllHidden) can
+/// both return 0 for a video that is still hidden
+/// (Scott log 2026-12-25 19:03: videos=570 hidden=0
+/// fetchedHidden=0 collectionHidden=0, after the
+/// same video showed hidden=1 via the optimistic
+/// move). Persisting the IDs lets reload fetch them
+/// back by localIdentifier across relaunches.
+private enum KnownHiddenAssets {
+    private static let key = "yuanku.hiddenAlbumAssetIDs.v1"
+    static func load() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+    static func save(_ ids: Set<String>) {
+        if ids.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(Array(ids), forKey: key)
+        }
+    }
+}
+
+/// Tap + 0.45s long-press without a Button. Build 84
+/// (Scott 2026-12-25 19:03 log): long-pressing album
+/// index 17 twice played it directly, no menu -- a
+/// Button inside a List row (grid nested in the row,
+/// swipeActions on added rows) lets the List/Button
+/// press handling swallow the simultaneous
+/// LongPressGesture, and the release then fires the
+/// Button action. A plain content shape with tap +
+/// simultaneous long-press has no Button/List press
+/// recognizer competing; scroll movement past
+/// maximumDistance cancels the long press, and the
+/// suppress window stops the release tap playing.
+private struct AlbumPressModifier: ViewModifier {
+    var onTap: () -> Void
+    var onLongPress: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard Date() >= suppressTapUntil else {
+                    AppLog.write("photos",
+                        "album tap suppressed after long press")
+                    return
+                }
+                onTap()
+            }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45,
+                                 maximumDistance: 14)
+                    .onEnded { _ in
+                        guard let onLongPress else { return }
+                        suppressTapUntil =
+                            Date().addingTimeInterval(0.6)
+                        UINotificationFeedbackGenerator()
+                            .notificationOccurred(.success)
+                        AppLog.write("photos",
+                            "album long press fired")
+                        onLongPress()
+                    })
+    }
+}
+
 struct PhotosBrowserView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
     @State private var status: PHAuthorizationStatus =
         PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    @State private var assets: [PHAsset] = []
+    @State private var assets: [PHAsset] =
+        AlbumAssetCache.visible
+    @State private var albumHasLoaded =
+        AlbumAssetCache.hasLoaded
+    @State private var albumLoading = false
+    @State private var cachedVisibleCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedVisibleCount")
+    @State private var cachedHiddenCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedHiddenCount")
+    @State private var albumDisplayLimit = 120
+    @State private var hiddenDisplayLimit = 120
     @State private var loadingID: String?
     @State private var errorText = ""
     @State private var changeObserver: PhotosChangeObserver?
@@ -1196,7 +1283,7 @@ struct PhotosBrowserView: View {
     // so watermark recovery on every reload does
     // not re-query PHAssetResource for every asset.
     @State private var originalStemCache:
-        [String: String] = [:]
+        [String: String] = AlbumAssetCache.stems
     // Build 82 (Scott 2026-12-25 「相册为什么初始
     // 状态是折叠的」): the album page exists to
     // browse videos, so the main grid starts
@@ -1208,7 +1295,8 @@ struct PhotosBrowserView: View {
     // 「增加」): hidden smart album, full access only,
     // collapsed entry below the album grid; optional
     // Face ID lock before expanding.
-    @State private var hiddenAssets: [PHAsset] = []
+    @State private var hiddenAssets: [PHAsset] =
+        AlbumAssetCache.hidden
     // Build 83: PhotoKit hide/unhide can succeed while
     // the smartAlbumAllHidden fetch still returns 0
     // (Scott log 2026-12-25 17:44: hide success, then
@@ -1220,6 +1308,8 @@ struct PhotosBrowserView: View {
         [String: PHAsset] = [:]
     @State private var pendingVisibilityHidden:
         [String: Bool] = [:]
+    @State private var knownHiddenAssetIDs:
+        Set<String> = KnownHiddenAssets.load()
     @State private var reloadGeneration = 0
     @State private var hiddenExpanded = false
     @State private var hiddenUnlocked = false
@@ -1267,8 +1357,6 @@ struct PhotosBrowserView: View {
     @State private var moveDestinationIsHidden = false
     @State private var moveDestinationNewDraft = ""
     @State private var moveDestinationError = ""
-    @State private var suppressCategoryChipTapUntil =
-        Date.distantPast
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -1646,6 +1734,17 @@ struct PhotosBrowserView: View {
                 // Build 70/71: no big empty state above the
                 // added list; toolbar + is the add entry.
                 EmptyView()
+            } else if assets.isEmpty,
+                      albumLoading || !albumHasLoaded {
+                VStack(spacing: 12) {
+                    ProgressView("正在读取相册…")
+                    if cachedVisibleCount > 0 {
+                        Text("相册（\(cachedVisibleCount)）")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 340)
             } else if assets.isEmpty {
                 ContentUnavailableView {
                     Label("相册里没有视频", systemImage: "photo.on.rectangle")
@@ -1697,7 +1796,7 @@ struct PhotosBrowserView: View {
                                         GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3)],
                               spacing: 3) {
-                    ForEach(assets, id: \.localIdentifier) { asset in
+                    ForEach(Array(assets.prefix(albumDisplayLimit)), id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
                                        displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
@@ -1710,6 +1809,15 @@ struct PhotosBrowserView: View {
                                            // object can lag.
                                            menuAssetIsHidden = false
                                        })
+                        .onAppear {
+                            if asset.localIdentifier
+                                == assets.prefix(
+                                    albumDisplayLimit).last?
+                                    .localIdentifier,
+                               albumDisplayLimit < assets.count {
+                                albumDisplayLimit += 120
+                            }
+                        }
                     }
                     }
                     .padding(3)
@@ -1760,7 +1868,7 @@ struct PhotosBrowserView: View {
                     HStack {
                         Image(systemName: "eye.slash")
                             .font(.subheadline.weight(.semibold))
-                        Text("隐藏相册（\(hiddenAssets.count)）")
+                        Text("隐藏相册（\(albumHasLoaded || !hiddenAssets.isEmpty ? hiddenAssets.count : cachedHiddenCount)）")
                             .font(.headline)
                         Spacer()
                         Image(systemName: hiddenExpanded
@@ -1799,7 +1907,11 @@ struct PhotosBrowserView: View {
                 // hidden section -- a collapsed section
                 // never shows category names.
                 hiddenCategoryBar
-                if hiddenAssets.isEmpty {
+                if hiddenAssets.isEmpty,
+                   albumLoading || !albumHasLoaded {
+                    ProgressView("正在读取隐藏相册…")
+                        .padding(.horizontal, 16)
+                } else if hiddenAssets.isEmpty {
                     Text("隐藏相册里没有视频。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -1814,7 +1926,7 @@ struct PhotosBrowserView: View {
                                     GridItem(.flexible(), spacing: 3),
                                     GridItem(.flexible(), spacing: 3)],
                           spacing: 3) {
-                    ForEach(filteredHiddenAssets,
+                    ForEach(Array(filteredHiddenAssets.prefix(hiddenDisplayLimit)),
                             id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
                                        displayName: displayName(for: asset),
@@ -1824,6 +1936,16 @@ struct PhotosBrowserView: View {
                                            menuAsset = asset
                                            menuAssetIsHidden = true
                                        })
+                        .onAppear {
+                            if asset.localIdentifier
+                                == filteredHiddenAssets.prefix(
+                                    hiddenDisplayLimit).last?
+                                    .localIdentifier,
+                               hiddenDisplayLimit
+                                < filteredHiddenAssets.count {
+                                hiddenDisplayLimit += 120
+                            }
+                        }
                     }
                 }
                 .padding(3)
@@ -1949,43 +2071,24 @@ struct PhotosBrowserView: View {
         title: String, count: Int, selected: Bool,
         onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void) -> some View {
-        Button {
-            // Release after a long press opens the
-            // rename/delete menu, not the filter tap.
-            guard Date() >= suppressCategoryChipTapUntil
-            else { return }
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.caption.weight(.semibold))
-                    .opacity(0.75)
-            }
-            .foregroundStyle(selected
-                             ? Color.black : Color.primary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
-            .background(selected
-                        ? Color.accentColor
-                        : Color.secondary.opacity(0.15),
-                        in: Capsule())
-            .contentShape(Capsule())
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Text("\(count)")
+                .font(.caption.weight(.semibold))
+                .opacity(0.75)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    guard let onLongPress else { return }
-                    suppressCategoryChipTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+        .foregroundStyle(selected
+                         ? Color.black : Color.primary)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 36)
+        .background(selected
+                    ? Color.accentColor
+                    : Color.secondary.opacity(0.15),
+                    in: Capsule())
+        .modifier(AlbumPressModifier(
+            onTap: action, onLongPress: onLongPress))
         .accessibilityLabel("\(title)，\(count) 个隐藏视频")
         .accessibilityHint(onLongPress == nil
                            ? "筛选隐藏视频"
@@ -2855,26 +2958,140 @@ struct PhotosBrowserView: View {
         }
     }
 
+    /// Publish one reload phase on the main actor.
+    /// Returns false for a stale generation.
+    @discardableResult
+    private func applyReload(
+        visible: [PHAsset], hidden: [PHAsset],
+        generation: Int, phase: String,
+        totalCount: Int, fetchedHiddenCount: Int,
+        collectionCount: Int, collectionHiddenCount: Int,
+        fetchMs: Int, knownHiddenRecovered: Int = 0,
+        pruneKnownHiddenIDs: Set<String> = []) -> Bool {
+        guard generation == reloadGeneration else {
+            AppLog.write("photos",
+                "stale reload dropped gen=\(generation) phase=\(phase)")
+            return false
+        }
+        let byCreationDesc: (PHAsset, PHAsset) -> Bool = {
+            ($0.creationDate ?? .distantPast)
+                > ($1.creationDate ?? .distantPast)
+        }
+        var visibleResult = visible
+        var hiddenResult = hidden
+        for (id, expectedHidden) in Array(
+            pendingVisibilityHidden) {
+            let inHidden = hiddenResult.contains {
+                $0.localIdentifier == id
+            }
+            let inVisible = visibleResult.contains {
+                $0.localIdentifier == id
+            }
+            if (expectedHidden && inHidden)
+                || (!expectedHidden && inVisible) {
+                pendingVisibilityHidden
+                    .removeValue(forKey: id)
+                pendingVisibilityAssets
+                    .removeValue(forKey: id)
+                continue
+            }
+            guard let asset =
+                pendingVisibilityAssets[id]
+                ?? visibleResult.first(where: {
+                    $0.localIdentifier == id
+                })
+                ?? hiddenResult.first(where: {
+                    $0.localIdentifier == id
+                })
+            else { continue }
+            visibleResult.removeAll {
+                $0.localIdentifier == id
+            }
+            hiddenResult.removeAll {
+                $0.localIdentifier == id
+            }
+            if expectedHidden {
+                hiddenResult.append(asset)
+            } else {
+                visibleResult.append(asset)
+            }
+            AppLog.write("photos",
+                "pending visibility applied hidden=\(expectedHidden)")
+        }
+        // An asset recovered by known ID must not
+        // also stay in the main grid.
+        let hiddenIDs = Set(hiddenResult.map {
+            $0.localIdentifier
+        })
+        visibleResult.removeAll {
+            hiddenIDs.contains($0.localIdentifier)
+        }
+        visibleResult.sort(by: byCreationDesc)
+        hiddenResult.sort(by: byCreationDesc)
+        // Persist every hidden ID we have ever
+        // confirmed (fetch, known-ID recovery, or
+        // optimistic move) so a later fetch returning
+        // hidden=0 cannot lose it again; prune only
+        // IDs a by-ID fetch proved visible again.
+        knownHiddenAssetIDs.formUnion(hiddenIDs)
+        knownHiddenAssetIDs.subtract(pruneKnownHiddenIDs)
+        KnownHiddenAssets.save(knownHiddenAssetIDs)
+        assets = visibleResult
+        hiddenAssets = hiddenResult
+        albumHasLoaded = true
+        albumLoading = false
+        cachedVisibleCount = visibleResult.count
+        cachedHiddenCount = hiddenResult.count
+        AlbumAssetCache.visible = visibleResult
+        AlbumAssetCache.hidden = hiddenResult
+        AlbumAssetCache.hasLoaded = true
+        UserDefaults.standard.set(
+            visibleResult.count,
+            forKey: "yuanku.albumCachedVisibleCount")
+        UserDefaults.standard.set(
+            hiddenResult.count,
+            forKey: "yuanku.albumCachedHiddenCount")
+        AppLog.write("photos",
+            "videos=\(visibleResult.count) hidden=\(hiddenResult.count) total=\(totalCount) fetchedHidden=\(fetchedHiddenCount) hiddenCollections=\(collectionCount) collectionHidden=\(collectionHiddenCount) knownHiddenRecovered=\(knownHiddenRecovered) knownHiddenIDs=\(knownHiddenAssetIDs.count) pendingVisibility=\(pendingVisibilityHidden.count) fetchMs=\(fetchMs) phase=\(phase)")
+        return true
+    }
+
     private func reload() {
-        guard status == .authorized || status == .limited else { return }
+        guard status == .authorized || status == .limited else {
+            albumLoading = false
+            return
+        }
+        albumLoading = true
         reloadGeneration += 1
         let generation = reloadGeneration
-        // Build 56: fetch off the main thread (enumerating a
-        // large library synchronously froze first paint) and
-        // log timing for on-device verification.
+        let stemSnapshot = originalStemCache
+        // Known hidden IDs from three sources: IDs
+        // this app hid (persisted), category relation
+        // keys, and watermark display-name records.
+        // Relations/watermarks can also name a main-
+        // album video categorized before hiding, so
+        // recovery below checks isHidden per asset.
+        var knownIDSnapshot = knownHiddenAssetIDs
+        knownIDSnapshot.formUnion(
+            hiddenCategoryRelations.keys)
+        for (id, stored) in assetDisplayNames
+        where !AlbumAssetDisplayNames
+            .parse(stored).categories.isEmpty {
+            knownIDSnapshot.insert(id)
+        }
+        // Phase 1 (main grid first): one includeHidden
+        // fetch partitioned by isHidden, published as
+        // soon as it lands. Phase 2: smartAlbum union.
+        // Phase 3: watermark recovery with stems computed
+        // off-main -- PHAssetResource for ~570 assets on
+        // the main actor used to block first paint after
+        // the fetch, behind a false empty state.
         Task.detached(priority: .userInitiated) {
             let t0 = Date()
             let authorized = PHPhotoLibrary
                 .authorizationStatus(for: .readWrite)
                 == .authorized
             let options = PHFetchOptions()
-            // Build 83: fetch every video including
-            // hidden ones and partition by isHidden.
-            // The smartAlbumAllHidden-only fetch
-            // returned 0 after a successful hide
-            // (Scott log 2026-12-25 17:44), so it is
-            // now only a union fallback, never the
-            // sole source for the hidden grid.
             options.includeHiddenAssets = authorized
             options.sortDescriptors = [
                 NSSortDescriptor(key: "creationDate", ascending: false)
@@ -2891,6 +3108,76 @@ struct PhotosBrowserView: View {
                 }
             }
             let fetchedHiddenCount = hiddenByID.count
+            // Known-ID recovery: list fetches can miss
+            // a still-hidden video entirely (main
+            // total drops by one, smartAlbum empty),
+            // but fetchAssets(withLocalIdentifiers:)
+            // with includeHiddenAssets resolves it.
+            var knownHiddenRecovered = 0
+            var pruneKnownIDs: Set<String> = []
+            if authorized, !knownIDSnapshot.isEmpty {
+                let knownOptions = PHFetchOptions()
+                knownOptions.includeHiddenAssets = true
+                let knownResult = PHAsset.fetchAssets(
+                    withLocalIdentifiers:
+                        Array(knownIDSnapshot),
+                    options: knownOptions)
+                let visibleIDs = Set(visible.map {
+                    $0.localIdentifier
+                })
+                knownResult.enumerateObjects {
+                    asset, _, _ in
+                    guard asset.mediaType == .video
+                    else { return }
+                    // Recover when PhotoKit says hidden
+                    // OR when a known ID is missing from
+                    // the visible fetch entirely -- the
+                    // isHidden flag itself is part of
+                    // what list fetches got wrong. A
+                    // known ID present in visible is a
+                    // categorized main-album video (or
+                    // externally unhidden): prune it.
+                    if asset.isHidden
+                        || !visibleIDs.contains(
+                            asset.localIdentifier) {
+                        if hiddenByID[
+                            asset.localIdentifier] == nil {
+                            knownHiddenRecovered += 1
+                        }
+                        hiddenByID[asset.localIdentifier]
+                            = asset
+                    } else {
+                        // Categorized main-album video,
+                        // or externally unhidden: not a
+                        // hidden asset, prune persisted.
+                        pruneKnownIDs.insert(
+                            asset.localIdentifier)
+                    }
+                }
+                if knownHiddenRecovered > 0 {
+                    visible.removeAll {
+                        hiddenByID[$0.localIdentifier]
+                            != nil
+                    }
+                }
+            }
+            let totalCount = result.count
+            let mainMs = Int(Date().timeIntervalSince(t0) * 1000)
+            let published = await MainActor.run {
+                applyReload(
+                    visible: visible,
+                    hidden: Array(hiddenByID.values),
+                    generation: generation, phase: "main",
+                    totalCount: totalCount,
+                    fetchedHiddenCount: fetchedHiddenCount,
+                    collectionCount: 0,
+                    collectionHiddenCount: 0,
+                    fetchMs: mainMs,
+                    knownHiddenRecovered:
+                        knownHiddenRecovered,
+                    pruneKnownHiddenIDs: pruneKnownIDs)
+            }
+            guard published else { return }
             var collectionCount = 0
             var collectionHiddenCount = 0
             if authorized {
@@ -2920,73 +3207,55 @@ struct PhotosBrowserView: View {
                             = asset
                     }
                 }
+                let unionMs = Int(
+                    Date().timeIntervalSince(t0) * 1000)
+                let stillCurrent = await MainActor.run {
+                    applyReload(
+                        visible: visible,
+                        hidden: Array(hiddenByID.values),
+                        generation: generation,
+                        phase: "hidden-union",
+                        totalCount: totalCount,
+                        fetchedHiddenCount: fetchedHiddenCount,
+                        collectionCount: collectionCount,
+                        collectionHiddenCount:
+                            collectionHiddenCount,
+                        fetchMs: unionMs,
+                        knownHiddenRecovered:
+                            knownHiddenRecovered,
+                        pruneKnownHiddenIDs:
+                            pruneKnownIDs)
+                }
+                guard stillCurrent else { return }
             }
-            let byCreationDesc: (PHAsset, PHAsset) -> Bool = {
-                ($0.creationDate ?? .distantPast)
-                    > ($1.creationDate ?? .distantPast)
+            // Watermark stems off-main, then apply.
+            let all = visible + Array(hiddenByID.values)
+            var stems = stemSnapshot
+            for asset in all
+            where stems[asset.localIdentifier] == nil {
+                let resources = PHAssetResource
+                    .assetResources(for: asset)
+                let resource = resources.first {
+                    $0.type == .video
+                } ?? resources.first {
+                    $0.type == .fullSizeVideo
+                } ?? resources.first
+                stems[asset.localIdentifier] =
+                    resource?.originalFilename.map {
+                        ($0 as NSString)
+                            .deletingPathExtension
+                    } ?? ""
             }
-            let hidden = Array(hiddenByID.values)
-                .sorted(by: byCreationDesc)
-            let totalCount = result.count
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let stemMs = Int(Date().timeIntervalSince(t0) * 1000)
             await MainActor.run {
-                // A slower older reload must not
-                // overwrite a newer move's grids.
                 guard generation == reloadGeneration
-                else {
-                    AppLog.write("photos",
-                        "stale reload dropped gen=\(generation)")
-                    return
-                }
-                var visibleResult = visible
-                var hiddenResult = hidden
-                for (id, expectedHidden) in Array(
-                    pendingVisibilityHidden) {
-                    let inHidden = hiddenResult.contains {
-                        $0.localIdentifier == id
-                    }
-                    let inVisible = visibleResult.contains {
-                        $0.localIdentifier == id
-                    }
-                    if (expectedHidden && inHidden)
-                        || (!expectedHidden && inVisible) {
-                        pendingVisibilityHidden
-                            .removeValue(forKey: id)
-                        pendingVisibilityAssets
-                            .removeValue(forKey: id)
-                        continue
-                    }
-                    guard let asset =
-                        pendingVisibilityAssets[id]
-                        ?? visibleResult.first(where: {
-                            $0.localIdentifier == id
-                        })
-                        ?? hiddenResult.first(where: {
-                            $0.localIdentifier == id
-                        })
-                    else { continue }
-                    visibleResult.removeAll {
-                        $0.localIdentifier == id
-                    }
-                    hiddenResult.removeAll {
-                        $0.localIdentifier == id
-                    }
-                    if expectedHidden {
-                        hiddenResult.append(asset)
-                    } else {
-                        visibleResult.append(asset)
-                    }
-                    AppLog.write("photos",
-                        "pending visibility applied hidden=\(expectedHidden)")
-                }
-                visibleResult.sort(by: byCreationDesc)
-                hiddenResult.sort(by: byCreationDesc)
-                assets = visibleResult
-                hiddenAssets = hiddenResult
+                else { return }
+                originalStemCache = stems
+                AlbumAssetCache.stems = stems
                 recoverWatermarkCategories(
-                    for: visibleResult + hiddenResult)
+                    for: all, stems: stems)
                 AppLog.write("photos",
-                    "videos=\(visibleResult.count) hidden=\(hiddenResult.count) total=\(totalCount) fetchedHidden=\(fetchedHiddenCount) hiddenCollections=\(collectionCount) collectionHidden=\(collectionHiddenCount) pendingVisibility=\(pendingVisibilityHidden.count) fetchMs=\(ms)")
+                    "watermark phase done assets=\(all.count) totalMs=\(stemMs)")
             }
         }
     }
@@ -3138,7 +3407,8 @@ struct PhotosBrowserView: View {
     /// never overrides a manual setting. Writes
     /// only on change, so reload cannot loop.
     private func recoverWatermarkCategories(
-        for fetched: [PHAsset]) {
+        for fetched: [PHAsset],
+        stems: [String: String]? = nil) {
         var createdCategories = 0
         var recoveredAssets = 0
         var syncedRecords = 0
@@ -3146,7 +3416,7 @@ struct PhotosBrowserView: View {
         var relationsChanged = false
         for asset in fetched {
             let id = asset.localIdentifier
-            let stem = originalStem(for: asset)
+            let stem = stems?[id] ?? originalStem(for: asset)
             if validCategoryIDs(for: asset).isEmpty {
                 var names: [String] = []
                 let stored = assetDisplayNames[id].map {
@@ -3228,6 +3498,7 @@ struct PhotosBrowserView: View {
         let stem = (filename as NSString)
             .deletingPathExtension
         originalStemCache[asset.localIdentifier] = stem
+        AlbumAssetCache.stems[asset.localIdentifier] = stem
         return stem
     }
 
@@ -3302,6 +3573,15 @@ struct PhotosBrowserView: View {
                         asset.localIdentifier] = asset
                     pendingVisibilityHidden[
                         asset.localIdentifier] = hidden
+                    if hidden {
+                        knownHiddenAssetIDs.insert(
+                            asset.localIdentifier)
+                    } else {
+                        knownHiddenAssetIDs.remove(
+                            asset.localIdentifier)
+                    }
+                    KnownHiddenAssets.save(
+                        knownHiddenAssetIDs)
                     assets.removeAll {
                         $0.localIdentifier
                             == asset.localIdentifier
@@ -3368,6 +3648,10 @@ struct PhotosBrowserView: View {
                         forKey: asset.localIdentifier)
                     pendingVisibilityHidden.removeValue(
                         forKey: asset.localIdentifier)
+                    knownHiddenAssetIDs.remove(
+                        asset.localIdentifier)
+                    KnownHiddenAssets.save(
+                        knownHiddenAssetIDs)
                     if assetDisplayNames.removeValue(
                         forKey: asset.localIdentifier) != nil {
                         AlbumAssetDisplayNames.save(
@@ -3501,7 +3785,6 @@ private struct AddedVideoRow: View {
     var onTap: () -> Void
     var onLongPress: () -> Void = {}
     @State private var durationSeconds: Double?
-    @State private var suppressTapUntil = Date.distantPast
 
     private var infoText: String {
         var parts: [String] = []
@@ -3526,12 +3809,7 @@ private struct AddedVideoRow: View {
     }
 
     var body: some View {
-        Button {
-            // Release after a long press must not also play.
-            guard Date() >= suppressTapUntil else { return }
-            onTap()
-        } label: {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
                 AddedVideoThumbnail(url: doc,
                                     aspect: 16.0 / 9.0,
                                     durationBinding:
@@ -3551,21 +3829,10 @@ private struct AddedVideoRow: View {
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    suppressTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+        .modifier(AlbumPressModifier(
+            onTap: onTap, onLongPress: onLongPress))
         .accessibilityLabel(
             "已添加视频，\(doc.lastPathComponent)")
         .accessibilityHint(
@@ -3738,7 +4005,6 @@ private struct PhotoAssetCell: View {
     var loading: Bool
     var onTap: () -> Void
     var onLongPress: () -> Void = {}
-    @State private var suppressTapUntil = Date.distantPast
     @State private var thumb: UIImage?
     @State private var requestID: PHImageRequestID?
     /// Build 56: shared thumbnail cache so scrolling back
@@ -3751,11 +4017,7 @@ private struct PhotoAssetCell: View {
     }
 
     var body: some View {
-        Button {
-            guard Date() >= suppressTapUntil else { return }
-            onTap()
-        } label: {
-            // Build 56 fix: the cell size must come from the
+        // Build 56 fix: the cell size must come from the
             // grid column, not the thumbnail. Previously
             // Image.scaledToFill with no frame let each
             // thumbnail's intrinsic aspect size the cell, so
@@ -3805,24 +4067,13 @@ private struct PhotoAssetCell: View {
                             .padding(4)
                     }
                 }
-                .clipped()
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    suppressTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+            .clipped()
+            .modifier(AlbumPressModifier(
+                onTap: onTap, onLongPress: onLongPress))
         .accessibilityLabel(displayName.map {
             "相册视频，\($0)，时长 \(durationText)"
         } ?? "相册视频，时长 \(durationText)")
-        .accessibilityHint("播放，带实时翻译")
+        .accessibilityHint("点按播放带实时翻译，长按重命名、移动到、设置分类或删除")
         .task(id: asset.localIdentifier) {
             let key = asset.localIdentifier as NSString
             if let cached = Self.cache.object(forKey: key) {
