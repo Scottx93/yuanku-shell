@@ -964,8 +964,11 @@ struct PhotosBrowserView: View {
     // added-list long-press menu.
     @State private var pendingRenameAdded: URL?
     @State private var renameDraft = ""
-    // Build 77: full-access grid collapsed by default
-    // when added list exists (full library floods page).
+    // Build 77/78: full-access grid collapsed by
+    // default always (Scott 2026-12-25 「相册文件里没
+    // 修复」: grid still flooded the page when the
+    // added list was empty); added list shows first,
+    // grid behind its collapse header.
     @State private var albumGridExpanded = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -974,16 +977,20 @@ struct PhotosBrowserView: View {
 
     var body: some View {
         List {
+            // Build 78: added list first; the album grid
+            // (collapsed) follows, never floods the top.
+            addedSection
             if showAlbumContent {
                 albumContent
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
             }
-            addedSection
         }
         .listStyle(.plain)
-        .contentMargins(.bottom, 104, for: .scrollContent)
+        // Clear the floating tab bar (+ prominent circle)
+        // so the last rows/grid row are never under it.
+        .contentMargins(.bottom, 128, for: .scrollContent)
         .bottomConfirmationDialog("删除文件？",
             isPresented: Binding(
                 get: { pendingDeleteAdded != nil },
@@ -1042,7 +1049,8 @@ struct PhotosBrowserView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .yuankuCardBackground(in: Capsule())
                     .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-                    .padding(.bottom, 16)
+                    // Above the floating tab bar, not under it.
+                    .padding(.bottom, 112)
             }
         }
         .task {
@@ -1132,25 +1140,32 @@ struct PhotosBrowserView: View {
                 // 相册; the toolbar + is the only add
                 // entry (no trailing + tile).
                 VStack(alignment: .leading, spacing: 10) {
-                    if !addedDocs.isEmpty {
-                        Button {
-                            albumGridExpanded.toggle()
-                        } label: {
-                            HStack {
-                                Text("相册（\(assets.count)）")
-                                    .font(.headline)
-                                Spacer()
-                                Image(systemName: albumGridExpanded
-                                      ? "chevron.up" : "chevron.down")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .contentShape(Rectangle())
+                    // Build 78: collapse header always, even
+                    // with no added list yet -- full-access
+                    // library must not flood the page.
+                    Button {
+                        albumGridExpanded.toggle()
+                    } label: {
+                        HStack {
+                            Text("相册（\(assets.count)）")
+                                .font(.headline)
+                            Spacer()
+                            Image(systemName: albumGridExpanded
+                                  ? "chevron.up" : "chevron.down")
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 18)
+                        .contentShape(Rectangle())
                     }
-                    if addedDocs.isEmpty || albumGridExpanded {
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 18)
+                    if !albumGridExpanded {
+                        Text("点开浏览相册视频，或点右上角 + 添加到源库后点列表播放。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 16)
+                    }
+                    if albumGridExpanded {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3)],

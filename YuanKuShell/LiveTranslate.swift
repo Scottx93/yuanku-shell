@@ -5547,6 +5547,10 @@ struct LivePlayerView: View {
     /// else original (a background speed test then refines
     /// it -- see maybeStartAutoNetTest).
     private var autoQuality: String {
+        if let abrQuality,
+           Self.qualityTiers.contains(abrQuality) {
+            return abrQuality
+        }
         if Self.qualityTiers.contains(recommendedQuality) {
             return recommendedQuality
         }
@@ -5561,6 +5565,11 @@ struct LivePlayerView: View {
     /// Background speed test for 自动 with no recommendation
     /// yet; cooldown stops a failing test looping per episode.
     @StateObject private var autoNetTestRunner = NetTestRunner()
+    // Build 78 ABR: live auto tier during playback.
+    @State private var abrQuality: String? = nil
+    @State private var abrCandidate: String? = nil
+    @State private var abrCandidateCount = 0
+    @State private var abrLastSwitch = Date.distantPast
     @State private var autoNetTestLastStart = Date.distantPast
     @State private var pinchScale: CGFloat = 1
     @State private var pinchLastScale: CGFloat = 1
@@ -6074,7 +6083,27 @@ struct LivePlayerView: View {
             "rel=\(encodedRelQuery(rel))"
             + "&quality=\(quality)"
             + "&startSec=\(String(format: "%.1f", max(startSec, 0)))"
-        return comp.url ?? vlcURL(for: it)
+        guard let remote = comp.url else {
+            return vlcURL(for: it)
+        }
+        // Build 78: hand VLC the loopback prefetch proxy
+        // (parallel segment lanes); direct URL if the
+        // proxy listener is not up yet.
+        var segComp = comp
+        segComp.path = "/api/hls/seg"
+        segComp.percentEncodedQuery =
+            "rel=\(encodedRelQuery(rel))&quality=\(quality)"
+        var fnv: UInt64 = 1469598103934665603
+        for b in "\(rel)|\(quality)".utf8 {
+            fnv = (fnv ^ UInt64(b)) &* 1099511628211
+        }
+        if let local = HLSPrefetchProxy.shared.prepare(
+            remotePlaylist: remote, segBase: segComp,
+            cacheKey: String(format: "%016x", fnv),
+            startSec: startSec) {
+            return local
+        }
+        return remote
     }
     /// Reload the picture stream for a resolved tier at the
     /// current position (transcode restart / back to file);
@@ -6127,6 +6156,50 @@ struct LivePlayerView: View {
     /// background, then switch to the recommended tier at
     /// the current position. No-op when locked (lock wins),
     /// when a recommendation exists, or within cooldown.
+    /// Build 78 ABR tick (10s): downgrade fast on stalls,
+    /// upgrade slow with debounce. HLS reload at position.
+    private func abrTick() {
+        guard playerQuality == "auto", !qualityLocked,
+              isServerItem(item), useVLC, isPlaying else { return }
+        let snap = RemoteAdaptive.shared.abrSnapshot
+        guard snap.mbps > 0,
+              let target = RemoteAdaptive.shared.suggestedQualityKey
+        else { return }
+        let tiers = Self.qualityTiers
+        guard let curIdx = tiers.firstIndex(of: effectiveQuality),
+              let tgtIdx = tiers.firstIndex(of: target)
+        else { return }
+        let since = Date().timeIntervalSince(abrLastSwitch)
+        func apply(_ q: String, _ why: String) {
+            let before = effectiveQuality
+            abrQuality = q; abrLastSwitch = Date()
+            abrCandidate = nil; abrCandidateCount = 0
+            AppLog.write("player",
+                "abr \(why) \(before) -> \(q) mbps=\(String(format: "%.1f", snap.mbps)) stalls=\(snap.stallsPerMin) t=\(String(format: "%.1f", current))")
+            announce("码率：自动 · \(qualityLabel)")
+            reloadPictureQuality(q)
+        }
+        if snap.stallsPerMin >= 2, curIdx < tiers.count - 1,
+           since > 20 {
+            apply(tiers[curIdx + 1], "stall-downgrade"); return
+        }
+        if tgtIdx == curIdx {
+            abrCandidate = nil; abrCandidateCount = 0; return
+        }
+        if abrCandidate == target { abrCandidateCount += 1 }
+        else { abrCandidate = target; abrCandidateCount = 1 }
+        if tgtIdx > curIdx {
+            // Downgrade: 2 consecutive ticks (20s).
+            if abrCandidateCount >= 2, since > 20 {
+                apply(target, "throughput-downgrade")
+            }
+        } else {
+            // Upgrade: 3 ticks + 60s dwell, one tier at a time.
+            if abrCandidateCount >= 3, since > 60 {
+                apply(tiers[curIdx - 1], "upgrade")
+            }
+        }
+    }
     private func maybeStartAutoNetTest() {
         guard playerQuality == "auto", !qualityLocked,
               !Self.qualityTiers.contains(recommendedQuality),
@@ -6239,13 +6312,13 @@ struct LivePlayerView: View {
                     }
                     ForEach([("original", "原画", "原始文件"),
                              ("1080", "1080p",
-                              "转码 · 约 4Mbps"),
+                              "转码 · 约 3.1Mbps"),
                              ("720", "720p",
-                              "转码 · 约 2.5Mbps"),
+                              "转码 · 约 1.9Mbps"),
                              ("480", "480p",
-                              "转码 · 约 1Mbps"),
+                              "转码 · 约 750kbps"),
                              ("360", "360p",
-                              "转码 · 约 600kbps 保底")],
+                              "转码 · 约 430kbps 保底")],
                             id: \.0) { q, label, sub in
                         optionRow(title: label, subtitle: sub,
                                   checked: qualityLocked
@@ -7124,6 +7197,7 @@ struct LivePlayerView: View {
                 }
             }
         }
+        .task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000_000); abrTick() } }
         .onDisappear { OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); waitingForSubtitles = false; clearDisplayQueue(); translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll() }
         .onChange(of: controller.original) { text in
             guard !text.isEmpty else { return }

@@ -415,6 +415,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // those streams (that loop was the 卡壳).
         let isTranscodeStream = currentURL?.path.contains("/api/hls/")
             == true || currentURL?.path.contains("/api/transcode") == true
+            // Build 78 loopback HLS prefetch proxy playlist.
+            || currentURL?.host == "127.0.0.1"
         if abs(delta) <= 5 || alignmentSuspended || isTranscodeStream {
             // Natural advance / buffering / scrubbing
             // (preview seeks mark expected targets, this

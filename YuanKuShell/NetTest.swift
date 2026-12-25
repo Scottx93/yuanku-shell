@@ -42,6 +42,13 @@ final class NetTestRunner: ObservableObject {
         running = true
         errorText = ""
         progress = 0
+        // Reset results so a failed re-run never mixes stale
+        // values from the previous run with a new error.
+        handshakeText = "测试中…"
+        latencyText = "—"
+        downloadText = "—"
+        uploadText = "—"
+        suggestionText = "—"
         defer { running = false; stage = "" }
         let cookies = await WKWebsiteDataStore.default()
             .httpCookieStore.allCookies()
@@ -99,8 +106,11 @@ final class NetTestRunner: ObservableObject {
                 let start = Date()
                 let (data, resp) = try await URLSession.shared.data(for: req)
                 let elapsed = Date().timeIntervalSince(start)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                      data.count == bytes, elapsed > 0 else { break }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, data.count == bytes,
+                      elapsed > 0 else {
+                    throw NetTestError.stage("下载测速", code)
+                }
                 downMbps = Double(bytes) * 8 / elapsed / 1_000_000
                 if elapsed >= 2 { break }
             }
@@ -112,6 +122,7 @@ final class NetTestRunner: ObservableObject {
             // 4. Upload 256KB (1MB if very fast)
             stage = "测上传吞吐…"
             var upMbps = 0.0
+            var uploadError = ""
             for bytes in [262144, 1048576] {
                 var req = request(base: base, path: "api/nettest/upload",
                                   cookies: cookies, timeout: 60)
@@ -123,8 +134,12 @@ final class NetTestRunner: ObservableObject {
                 let (data, resp) = try await URLSession.shared
                     .upload(for: req, from: payload)
                 let elapsed = Date().timeIntervalSince(start)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                      elapsed > 0 else { break }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, elapsed > 0 else {
+                    uploadError = NetTestError.stage(
+                        "上传测速", code).message
+                    break
+                }
                 if let root = (try? JSONSerialization.jsonObject(with: data))
                     as? [String: Any],
                    let serverMbps = (root["mbps"] as? NSNumber)?.doubleValue,
@@ -148,9 +163,9 @@ final class NetTestRunner: ObservableObject {
                 let qualityKey: String
                 switch downMbps {
                 case 6...: quality = "原画"; qualityKey = "original"
-                case 4.8...: quality = "1080p"; qualityKey = "1080"
-                case 3...: quality = "720p"; qualityKey = "720"
-                case 1.3...: quality = "480p"; qualityKey = "480"
+                case 3.9...: quality = "1080p"; qualityKey = "1080"
+                case 2.4...: quality = "720p"; qualityKey = "720"
+                case 1.0...: quality = "480p"; qualityKey = "480"
                 default: quality = "360p 保底"; qualityKey = "360"
                 }
                 suggestionText = quality
@@ -170,6 +185,10 @@ final class NetTestRunner: ObservableObject {
                     + "up=\(String(format: "%.1f", upMbps))Mbps "
                     + "suggest=\(quality)")
             }
+            if !uploadError.isEmpty {
+                errorText = uploadError
+                AppLog.write("nettest", "partial \(uploadError)")
+            }
             progress = 1
         } catch let e as NetTestError {
             errorText = e.message
@@ -182,11 +201,17 @@ final class NetTestRunner: ObservableObject {
 
     enum NetTestError: Error {
         case handshake(Int)
+        case stage(String, Int)
         var message: String {
             switch self {
             case .handshake(401): return "握手失败：未登录，先在资源库登录"
             case .handshake(403): return "握手失败：服务端拒绝（API key 不允许测速）"
+            case .handshake(503): return "握手失败：服务端维护中（HTTP 503），稍后再试"
             case .handshake(let code): return "握手失败：HTTP \(code)，服务端可能未更新"
+            case .stage(let name, 401): return "\(name)失败：未登录，先在资源库登录"
+            case .stage(let name, 429): return "\(name)失败：测速忙，稍后再试"
+            case .stage(let name, 503): return "\(name)失败：服务端维护中（HTTP 503），稍后再试"
+            case .stage(let name, let code): return "\(name)失败：HTTP \(code)"
             }
         }
     }

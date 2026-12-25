@@ -596,6 +596,12 @@ struct ContentView: View {
             }
             .accessibilityLabel(Text("新增储存位置"))
         }
+        // Build 78 (Scott 「底栏半透明压内容」): opaque tab
+        // bar on the page colour so scrolling content no
+        // longer shows through it; pages keep bottom
+        // scroll margins so last rows clear the bar.
+        .toolbarBackground(pageBg, for: .tabBar)
+        .toolbarBackground(.visible, for: .tabBar)
         .onChange(of: showLibraryTab) { _, on in
             if !on && selectedTab == .library { selectedTab = .settings }
         }
