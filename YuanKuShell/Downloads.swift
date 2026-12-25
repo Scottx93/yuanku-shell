@@ -2114,15 +2114,16 @@ struct PhotosBrowserView: View {
                     ProgressView("正在读取隐藏相册…")
                         .padding(.horizontal, 16)
                 } else if hiddenAssets.isEmpty {
-                    if unresolvedHiddenIDs.isEmpty {
-                        Text("隐藏相册里没有视频。")
-                    } else {
-                        Text("有 \(unresolvedHiddenIDs.count) 个隐藏视频暂时读不到（分类记录还在），下拉刷新重试。")
-                            .foregroundStyle(.secondary)
+                    Group {
+                        if unresolvedHiddenIDs.isEmpty {
+                            Text("隐藏相册里没有视频。")
+                        } else {
+                            Text("有 \(unresolvedHiddenIDs.count) 个隐藏视频暂时读不到（分类记录还在），下拉刷新重试。")
+                        }
                     }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
                 } else if filteredHiddenAssets.isEmpty {
                     Text("这个分类里没有隐藏视频。长按视频选「设置分类」可加入。")
                         .font(.footnote)
