@@ -5864,6 +5864,10 @@ struct LivePlayerView: View {
             ?? "original"
     }
     private var effectiveQuality: String {
+        // Seek-recovery 480p preview overrides even a
+        // locked original tier until picture lands and
+        // bandwidth supports upgrading again.
+        if let seekPreviewQuality { return seekPreviewQuality }
         if qualityLocked { return recommendedQuality }
         return playerQuality == "auto" ? autoQuality
             : playerQuality
@@ -5886,6 +5890,15 @@ struct LivePlayerView: View {
     @StateObject private var autoNetTestRunner = NetTestRunner()
     // Build 78 ABR: live auto tier during playback.
     @State private var abrQuality: String? = nil
+    /// Original-tier remote drag / seek mismatch / true
+    /// freeze: 480p first to get a picture, then upgrade
+    /// back toward the prior tier once landed + stable
+    /// and bandwidth supports it (build 87 log: original
+    /// seek 164.5 raw pinned, subtitle recovery 15.06s;
+    /// seek 16.7 raw stuck 255.5 to cover cap8 fail).
+    @State private var seekPreviewQuality: String? = nil
+    @State private var seekPreviewRestoreQuality: String? = nil
+    @State private var seekPreviewUpgradeWork: DispatchWorkItem? = nil
     @State private var abrCandidate: String? = nil
     @State private var abrCandidateCount = 0
     @State private var abrLastSwitch = Date.distantPast
@@ -6485,9 +6498,10 @@ struct LivePlayerView: View {
     /// Reload the picture stream for a resolved tier at the
     /// current position (transcode restart / back to file);
     /// subtitle pipeline keeps reading the original file.
-    private func reloadPictureQuality(_ quality: String) {
+    private func reloadPictureQuality(_ quality: String,
+                                      playing playingOverride: Bool? = nil) {
         guard useVLC, isServerItem(item) else { return }
-        let playing = vlcEngine.userWantsPlaying
+        let playing = playingOverride ?? vlcEngine.userWantsPlaying
         if quality == "original" {
             // Build 83: original tier keeps server audio
             // stream too (see audioStreamTemplate).
@@ -6506,6 +6520,91 @@ struct LivePlayerView: View {
             fetchTranscodeDuration()
         }
     }
+    /// Bandwidth-supported tier (same thresholds as
+    /// RemoteAdaptive.suggestedQualityKey); 480p floor
+    /// for seek preview when nothing measured.
+    private var bandwidthSupportedQuality: String {
+        RemoteAdaptive.shared.suggestedQualityKey ?? "480"
+    }
+    private var isRemoteLink: Bool {
+        RemoteAdaptive.shared.currentTier == .firstFrame
+            || (RemoteAdaptive.shared.abrSnapshot.mbps > 0
+                && RemoteAdaptive.shared.abrSnapshot.mbps < 6)
+    }
+    /// Enter 480p seek preview, remembering the tier to
+    /// upgrade back toward. Auto mode uses abrQuality so
+    /// the ABR tick owns the upgrade; manual/locked uses
+    /// the preview override + scheduled upgrade.
+    private func enterSeek480Preview(prior: String) {
+        if seekPreviewQuality == nil,
+           seekPreviewRestoreQuality == nil {
+            seekPreviewRestoreQuality = prior
+        }
+        if playerQuality == "auto", !qualityLocked {
+            abrQuality = "480"
+            abrLastSwitch = Date()
+        } else {
+            seekPreviewQuality = "480"
+        }
+    }
+    private func scheduleSeekPreviewUpgrade(delay: Double = 10) {
+        guard seekPreviewQuality != nil else { return }
+        seekPreviewUpgradeWork?.cancel()
+        let work = DispatchWorkItem { [self] in
+            guard seekPreviewQuality != nil,
+                  useVLC, isServerItem(item) else { return }
+            guard isPlaying, !pictureStalled else {
+                scheduleSeekPreviewUpgrade(delay: 10)
+                return
+            }
+            let tiers = Self.qualityTiers
+            let prior = seekPreviewRestoreQuality ?? "original"
+            let supported = bandwidthSupportedQuality
+            guard let priorIdx = tiers.firstIndex(of: prior),
+                  let supIdx = tiers.firstIndex(of: supported),
+                  let curIdx = tiers.firstIndex(of: "480")
+            else { return }
+            // Upgrade only as far as bandwidth supports,
+            // never past the prior tier; on the current
+            // ~1.7Mbps link that means stay 480p and
+            // re-check, not bounce back to frozen original.
+            let targetIdx = max(priorIdx, supIdx)
+            if targetIdx >= curIdx {
+                AppLog.write("player", "seek preview stay480 mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(supported) prior=\(prior)")
+                scheduleSeekPreviewUpgrade(delay: 30)
+                return
+            }
+            let target = tiers[targetIdx]
+            seekPreviewQuality = nil
+            seekPreviewRestoreQuality = nil
+            seekPreviewUpgradeWork = nil
+            AppLog.write("player", "seek preview upgrade 480 -> \(target) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) t=\(String(format: "%.1f", current))")
+            announce("画面已恢复，码率：\(label(forQuality: target))")
+            reloadPictureQuality(target)
+        }
+        seekPreviewUpgradeWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work)
+    }
+    /// Original-tier remote drag: reload 480p HLS at the
+    /// anchor first (picture + server audio restart at
+    /// anchor, subtitle recovery not held by original
+    /// buffering), upgrade after landing. Returns true
+    /// when the seek was handled by the reload.
+    private func beginOriginalRemoteSeek480(
+        target: Double, playing: Bool) -> Bool {
+        guard useVLC, isServerItem(item),
+              effectiveQuality == "original",
+              isRemoteLink else { return false }
+        let prior = effectiveQuality
+        current = target
+        enterSeek480Preview(prior: prior)
+        vlcEngine.noteSeekRecovery480(anchor: target)
+        AppLog.write("player", "original remote seek480 first anchor=\(String(format: "%.1f", target)) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) tier=\(RemoteAdaptive.shared.currentTier.key) playing=\(playing)")
+        announce("正在恢复画面 · 480p")
+        reloadPictureQuality("480", playing: playing)
+        return true
+    }
     /// Switch selection mid-playback: "auto" or a manual
     /// tier. Picture reloads only when the RESOLVED tier
     /// changes (manual 480 -> 自动 resolving to 480 is a
@@ -6522,6 +6621,10 @@ struct LivePlayerView: View {
             closeOptionPanel(); return
         }
         let before = effectiveQuality
+        seekPreviewUpgradeWork?.cancel()
+        seekPreviewUpgradeWork = nil
+        seekPreviewQuality = nil
+        seekPreviewRestoreQuality = nil
         playerQuality = quality
         if quality == "auto" { maybeStartAutoNetTest() }
         closeOptionPanel()
@@ -11848,6 +11951,7 @@ struct LivePlayerView: View {
                     seekAnchorTarget = nil
                     AppLog.write("player",
                         "seek anchor landed target=\(String(format: "%.1f", anchor)) vlc=\(String(format: "%.1f", vlcTime))")
+                    scheduleSeekPreviewUpgrade()
                     correctedClock.update(
                         corrected: vlcTime,
                         playing: vlcPlaying,
@@ -11957,12 +12061,17 @@ struct LivePlayerView: View {
         // Playback resumes from the stall anchor;
         // subtitles share it via reloadPicture's
         // pacing/audio restart.
-        vlcEngine.onStallAutoDowngrade = { at in
-            guard useVLC, isServerItem(item) else { return }
+        vlcEngine.onStallAutoDowngrade = { at, force480 in
+            guard useVLC, isServerItem(item) else { return false }
             current = max(at, 0.5)
             seekAnchorFrom = current
             seekAnchorTarget = current
-            let target = stallDowngradeQuality
+            // Seek mismatch / true freeze force 480p
+            // regardless of bandwidth estimate.
+            let target = force480 ? "480" : stallDowngradeQuality
+            if force480 {
+                enterSeek480Preview(prior: effectiveQuality)
+            }
             let curIdx = Self.qualityTiers
                 .firstIndex(of: effectiveQuality) ?? 0
             let targetIdx = Self.qualityTiers
@@ -11971,14 +12080,15 @@ struct LivePlayerView: View {
                 let mbps = RemoteAdaptive.shared
                     .abrSnapshot.mbps
                 AppLog.write("player", "stall auto-downgrade \(effectiveQuality) -> \(target) mbps=\(String(format: "%.2f", mbps)) at=\(String(format: "%.1f", at)) locked=\(qualityLocked)")
-                playerQuality = target
+                if !force480 { playerQuality = target }
                 announce("画面卡顿，已自动切 \(target)p")
                 reloadPictureQuality(target)
             } else {
-                AppLog.write("player", "stall auto-rebuild tier=\(effectiveQuality) at=\(String(format: "%.1f", at))")
+                AppLog.write("player", "stall auto-rebuild tier=\(effectiveQuality) at=\(String(format: "%.1f", at)) force480=\(force480)")
                 announce("画面卡顿，正在恢复播放")
                 reloadPictureQuality(effectiveQuality)
             }
+            return true
         }
         vlcEngine.onFailed = {
             // AVPlayer cannot open this format at all: falling
@@ -12084,6 +12194,10 @@ struct LivePlayerView: View {
             return
         }
         pictureStalled = false
+        seekPreviewUpgradeWork?.cancel()
+        seekPreviewUpgradeWork = nil
+        seekPreviewQuality = nil
+        seekPreviewRestoreQuality = nil
         // Build 83 (Scott): manual language pick survives
         // swipe/episode change for the whole player session
         // (log 2026-12-25: manual ja lost on swipe, probe
@@ -12594,16 +12708,16 @@ struct LivePlayerView: View {
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the
             // picture clock actually advances from the target.
-            if transcodeActive {
-                // HLS transcode (protocol 0.5): seek inside
-                // the playlist; the server generates the
-                // target segment on demand. No stream
-                // restart, clock stays on the original
-                // timeline (fixes 拖动卡壳 jump loop).
+            if beginOriginalRemoteSeek480(
+                target: scrubValue,
+                playing: wasPlayingBeforeScrub) {
+                // 480p reload handled picture + audio
+                // anchor; upgrade after landing/stable.
+            } else {
+                // HLS transcode seek stays in-playlist;
+                // original LAN seek stays in-file.
                 vlcEngine.seek(to: scrubValue,
                                resumePlaying: wasPlayingBeforeScrub)
-            } else {
-                vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
             }
             // Restart recognition at the new position: pre-seek PCM
             // in the box is cleared by applyTranslation's stop().

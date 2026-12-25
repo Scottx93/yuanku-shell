@@ -143,7 +143,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// engine reload: view auto-downgrades by bandwidth
     /// (>=2.4Mbps 720p, else 480p; or
     /// rebuilds media at the same tier) at this anchor.
-    var onStallAutoDowngrade: ((Double) -> Void)?
+    /// (anchor, force480) -> handled by view (server item).
+    /// force480 is for seek-position mismatch / true raw
+    /// freeze: bandwidth choice must not pick 720p there.
+    var onStallAutoDowngrade: ((Double, Bool) -> Bool)?
     /// Drag/reload black-screen cover (build 85: seek
     /// landed, stall reload, raw clock 0, picture black
     /// until downgrade). View keeps last frame/cover
@@ -239,6 +242,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func recordRecoveryReload(anchor: Double) {
         recoveryReloadAnchor = anchor
         recoveryReloadAt = Date()
+    }
+    /// View already reloaded 480p for this seek anchor
+    /// (original remote drag preview): mismatch watchdog
+    /// must not reload the same anchor a second time.
+    func noteSeekRecovery480(anchor: Double) {
+        recordRecoveryReload(anchor: anchor)
     }
     private func endPictureCover(reason: String) {
         guard pictureCoverNeeded else { return }
@@ -1357,6 +1366,72 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         } else if rawBounded, lastRawClock < 0 {
             lastRawClock = rawNow
         }
+        // Build 87 log 22:47:34: seek anchor 16.7, raw
+        // stayed 255.5 (paused preview position), expected
+        // grace extended and cover only failed at cap8 --
+        // 16s after the drag. A bounded raw clock >10s
+        // from the seek anchor and not travelling toward
+        // it is a missed seek, not buffering: reload
+        // transcode 480p at the anchor immediately (1.2s
+        // confirmation, once per anchor), whatever the
+        // seek grace / paused state says.
+        let tickNow0 = Date()
+        if !alignmentSuspended, rawBounded, rawNow > 1,
+           let anchor = seekTarget ?? pausedSeekTarget,
+           abs(rawNow - anchor) > 10,
+           tickNow0.timeIntervalSince(seekArmedAt) >= 1.2,
+           recoveryReloadAllowed(anchor: anchor) {
+            let startRaw = seekStartClock ?? rawNow
+            let travelling = abs(rawNow - anchor)
+                < abs(startRaw - anchor) - 2
+            let openingWait = player.state == .opening
+                && tickNow0.timeIntervalSince(seekArmedAt) < 3
+            if !travelling, !openingWait {
+                recordRecoveryReload(anchor: anchor)
+                AppLog.write("player", "vlc seek mismatch reload480 anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(seekArmedAt)))")
+                seekGraceUntil = tickNow0.addingTimeInterval(8)
+                if onStallAutoDowngrade?(anchor, true) != true,
+                   let url = currentURL {
+                    reloadPicture(url: url, startTime: anchor,
+                                  playing: userPlaying,
+                                  audioStreamTemplate: audioStreamTemplate,
+                                  seekRecovery: true)
+                }
+                return
+            }
+        }
+        // True freeze must not be masked by stall
+        // suppression (build 87 log 22:48:18: raw pinned
+        // 16.7 frozenSec=8.2, suppressed as
+        // playing-raw-at-anchor while audio advanced;
+        // picture only moved at 22:48:22). Audio
+        // advancing + raw not advancing >8s while
+        // .playing = picture truly frozen: downgrade
+        // 480p once per anchor episode. The build-86
+        // loop is still prevented by the once-per-anchor
+        // record + 8s threshold (not 2.5s).
+        if userPlaying, !alignmentSuspended, rawBounded,
+           player.state == .playing,
+           subtitleAudioBox.audioAdvancingRecently(within: 5),
+           tickNow0.timeIntervalSince(lastRawAdvanceAt) > 8,
+           tickNow0 >= seekGraceUntil.addingTimeInterval(-0.5) {
+            let anchor = max(rawNow, 0.5)
+            let duration0 = Double(player.media?.length.intValue ?? 0) / 1000
+            if !(duration0 > 0 && rawNow >= duration0 - 0.5),
+               recoveryReloadAllowed(anchor: anchor) {
+                recordRecoveryReload(anchor: anchor)
+                AppLog.write("player", "vlc true freeze downgrade480 anchor=\(String(format: "%.1f", anchor)) rawFrozenSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(lastRawAdvanceAt))) audioAdvancing=true")
+                seekGraceUntil = tickNow0.addingTimeInterval(8)
+                if onStallAutoDowngrade?(anchor, true) != true,
+                   let url = currentURL {
+                    reloadPicture(url: url, startTime: anchor,
+                                  playing: true,
+                                  audioStreamTemplate: audioStreamTemplate,
+                                  seekRecovery: true)
+                }
+                return
+            }
+        }
         if pictureCoverNeeded {
             let coverAge = Date().timeIntervalSince(
                 pictureCoverSince)
@@ -1398,7 +1473,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             let audioAdvancing = subtitleAudioBox
                 .audioAdvancingRecently(within: 5)
             let rawAtAnchor = abs(rawNow - pictureCoverAnchor) <= 2
+            let rawFrozenSec = ladderNow
+                .timeIntervalSince(lastRawAdvanceAt)
             let healthyPlaying = player.state == .playing
+                && rawFrozenSec <= 8
                 && (audioAdvancing || rawAtAnchor)
             let ladderAge = ladderNow.timeIntervalSince(
                 max(pictureCoverSince, seekGraceUntil))
@@ -1421,8 +1499,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     }
                     recordRecoveryReload(anchor: anchor)
                     AppLog.write("player", "black screen recovery stage=3 downgrade anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
-                    if let onStallAutoDowngrade {
-                        onStallAutoDowngrade(anchor)
+                    if onStallAutoDowngrade?(anchor, false) == true {
                         return
                     }
                     rebuildMediaPlayer(reason: "black-downgrade-fallback")
