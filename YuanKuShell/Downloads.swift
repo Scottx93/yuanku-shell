@@ -1482,7 +1482,6 @@ enum VideoRemarkMetadata {
         let common = (try? await asset.load(.commonMetadata)) ?? []
         for item in items + common where isRemarkItem(item) {
             if let value = try? await item.load(.stringValue),
-               let value,
                !value.trimmingCharacters(
                    in: .whitespacesAndNewlines).isEmpty {
                 return value.trimmingCharacters(
@@ -1631,7 +1630,7 @@ enum VideoRemarkMetadata {
             (cont: CheckedContinuation<Void, Error>) in
             PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest
-                    .forVideoAtFileURL(copy)
+                    .creationRequestForAssetFromVideo(atFileURL: copy)
                 request?.creationDate = asset.creationDate
                 request?.location = asset.location
                 request?.isFavorite = asset.isFavorite
@@ -2040,7 +2039,7 @@ struct PhotosBrowserView: View {
         .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .overlay(alignment: .bottom) {
-            if importingPicked || !errorText.isEmpty {
+            if importingPicked || errorText.isEmpty == false {
                 Text(errorText)
                     .font(.footnote)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -2798,7 +2797,7 @@ struct PhotosBrowserView: View {
                     selectedHiddenCategory =
                         Self.uncategorizedSelection
                 }
-                ForEach(hiddenCategories) { category in
+                ForEach(Array(hiddenCategories)) { category in
                     hiddenCategoryChip(
                         title: category.name,
                         count: hiddenCategoryCount(category),
@@ -2880,7 +2879,7 @@ struct PhotosBrowserView: View {
                         .frame(minHeight: 44)
                         .padding(.horizontal, 12)
                 } else {
-                    ForEach(hiddenCategories) { category in
+                    ForEach(Array(hiddenCategories)) { category in
                         let id = category.id.uuidString
                         let checked = categoryPickerSelection
                             .contains(id)
@@ -2967,7 +2966,7 @@ struct PhotosBrowserView: View {
                         moveToDestination(nil)
                     }
                 }
-                ForEach(hiddenCategories) { category in
+                ForEach(Array(hiddenCategories)) { category in
                     let id = category.id.uuidString
                     OptionPanelRow(
                         icon: "folder",
@@ -4509,6 +4508,41 @@ struct PhotosBrowserView: View {
         fileRemarks.removeValue(forKey: oldID)
     }
 
+    private func refreshVaultItems() {
+        let loaded = HiddenVault.load()
+        if loaded != vaultItems { vaultItems = loaded }
+        AlbumAssetCache.vaultItems = loaded
+    }
+    private func deleteVaultItem(_ item: HiddenVaultItem) {
+        HiddenVault.removeFiles(item)
+        vaultItems.removeAll { $0.id == item.id }
+        HiddenVault.save(vaultItems)
+        AlbumAssetCache.vaultItems = vaultItems
+        showStatus("已删除保险箱视频")
+    }
+    private func moveVaultItem(_ item: HiddenVaultItem, to category: HiddenAlbumCategory) {
+        hiddenCategoryRelations[item.id] = [category.id.uuidString]
+        HiddenAlbumCategories.saveRelations(hiddenCategoryRelations)
+        syncWatermark(forID: item.id)
+        activeAlbumCategorySheet = nil
+        moveDestinationVaultItem = nil
+        showStatus("已移动到「\(category.name)」")
+    }
+    private func moveVaultItemToAddedList() {
+        guard let item = moveDestinationVaultItem else { return }
+        let dest = LocalFilesView.docsDir().appendingPathComponent(item.originalFilename)
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.copyItem(at: item.fileURL, to: dest)
+        deleteVaultItem(item)
+        refreshAddedDocs()
+        activeAlbumCategorySheet = nil
+        moveDestinationVaultItem = nil
+    }
+    private func playVault(_ item: HiddenVaultItem, in context: [HiddenVaultItem]) {
+        let list = context.map { PlaylistItem(url: $0.fileURL, title: displayName(forID: $0.id) ?? $0.originalStem, photoAssetID: $0.id) }
+        onPlay(item.fileURL, list)
+    }
+
     /// Vault remark: write into the vault file itself.
     private func saveVaultDisplayName(
         _ item: HiddenVaultItem, to raw: String) {
@@ -5346,5 +5380,30 @@ struct DownloadTasksSection: View {
             parts.append(DownloadManager.sizeText(Int64(speed)) + "/s")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct VaultVideoCell: View {
+    let item: HiddenVaultItem
+    let displayName: String?
+    let onTap: () -> Void
+    let onLongPress: (CGRect) -> Void
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if let thumb = item.thumbURL, let img = UIImage(contentsOfFile: thumb.path) {
+                    Image(uiImage: img).resizable().scaledToFill()
+                } else { Color.gray.opacity(0.3) }
+                Text(displayName ?? item.originalStem)
+                    .font(.caption2).lineLimit(1).foregroundStyle(.white)
+                    .padding(4)
+            }
+            .frame(width: geo.size.width, height: geo.size.width)
+            .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture { onTap() }
+            .onLongPressGesture { onLongPress(geo.frame(in: .global)) }
+        }
+        .aspectRatio(1, contentMode: .fit)
     }
 }
