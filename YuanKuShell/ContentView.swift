@@ -1178,7 +1178,7 @@ struct SettingsTabView: View {
     // Build 74 网络自适应: auto (default) measures the link
     // and picks 首帧优先/均衡/深缓冲; manual pins a tier.
     @AppStorage("remoteAdaptiveMode") private var remoteAdaptiveMode: String = "auto"
-    @State private var netAdaptSummary: String = 
+    @State private var netAdaptSummary: String = ""
     private var seekForwardBinding: Binding<Int> {
         Binding(
             get: { [3, 5, 10, 15, 20, 30, 45, 60]
