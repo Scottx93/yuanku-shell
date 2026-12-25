@@ -61,7 +61,7 @@ final class NetTestRunner: ObservableObject {
                 throw NetTestError.handshake(
                     (hsResp as? HTTPURLResponse)?.statusCode ?? 0)
             }
-            let proto = (hs["protocolVersion"] as? NSNumber)?.stringValue ?? "?"
+            let proto = (hs["protocolVersion"] as? String) ?? (hs["protocolVersion"] as? NSNumber)?.stringValue ?? "?"
             handshakeText = "握手成功 · 协议 \(proto)"
             progress = 0.2
             AppLog.write("nettest", "handshake ok protocol=\(proto)")
