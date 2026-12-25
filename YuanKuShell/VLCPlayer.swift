@@ -457,8 +457,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.stop()
         AppLog.write("player", "vlc stopped+muted for AVPlayer fallback (single audio)")
     }
+    /// Build 75 码率选择: url is the picture stream (may be a
+    /// server transcode), audioURL is the ORIGINAL file the
+    /// FFmpeg subtitle pipeline reads, so subtitle PTS stay
+    /// on the original timeline whatever quality plays.
     func sync(url: URL, time: Double, playing: Bool, rate: Float,
-              smb: SMBMediaDescriptor? = nil) {
+              smb: SMBMediaDescriptor? = nil,
+              audioURL: URL? = nil) {
         if fallbackStopped {
             // Same video: fallback owns it, never restart VLC.
             // New video: explicit sync re-enters VLC mode.
@@ -502,7 +507,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             holdDisabledUntil = .distantPast
             lastVlcTime = 0
             lastVlcAdvanceAt = .distantPast
-            load(url: url, startTime: max(time, 0))
+            load(url: url, startTime: max(time, 0), audioURL: audioURL)
             return
         }
         // Same video: sync never seeks (build 42) -- a
@@ -517,6 +522,68 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if !playing && !isHoldingAV && player.isPlaying {
             player.pause()
         }
+    }
+
+
+    /// Build 75 transcode seek / quality switch: the picture
+    /// is a live MPEG-TS pipe with no byte Range, so seeking
+    /// reloads it from startSec (server restarts ffmpeg,
+    /// output_ts_offset keeps the clock absolute). The
+    /// FFmpeg subtitle pipeline is NOT restarted -- it seeks
+    /// inside the original file exactly like a normal seek,
+    /// so recognition/PTS handling is the build-33 path.
+    func reloadPicture(url: URL, startTime: Double,
+                       playing: Bool) {
+        guard !fallbackStopped else { return }
+        let seconds = max(startTime, 0.5)
+        pendingTime = seconds
+        pendingPlaying = playing
+        userPlaying = playing
+        subtitleAudioBox.resetPacing(baseTime: seconds,
+                                     seekBoost: true)
+        subtitleAudioBox.buffering = true
+        seekTarget = seconds
+        markExpectedSeek(to: seconds, grace: 12)
+        seekArmedAt = Date(); seekStage = 0
+        seekResumeLogged = false
+        lastClockValue = -1
+        lastClockAdvanceAt = Date()
+        loadingURL = nil
+        currentURL = url
+        let cacheMs = RemoteAdaptive.shared.params.vlcCacheMs
+        guard let media = VLCMedia(url: url) else { return }
+        if let host = url.host {
+            for cookie in Self.cookieCache[host] ?? [] {
+                _ = media.storeCookie(
+                    "\(cookie.name)=\(cookie.value)",
+                    forHost: host,
+                    path: cookie.path.isEmpty ? "/" : cookie.path)
+            }
+        }
+        media.addOption(":network-caching=\(cacheMs)")
+        media.addOption(":file-caching=\(cacheMs)")
+        media.addOption(":live-caching=\(cacheMs)")
+        media.addOption(":avcodec-hw=any")
+        // Back-to-original reloads the file itself: it needs
+        // :start-time. Transcode URLs carry startSec +
+        // output_ts_offset already -- adding it would seek
+        // twice.
+        if !url.path.contains("/api/transcode"), seconds > 1 {
+            media.addOption(":start-time=\(Int(seconds))")
+        }
+        applyDrawableSelection()
+        player.media = media
+        player.rate = pendingRate
+        player.audio?.isMuted = false
+        player.audio?.volume = 100
+        loadedAt = Date()
+        lastSeekAt = Date()
+        lastVlcTime = 0
+        lastVlcAdvanceAt = .distantPast
+        if playing { player.play() } else { player.pause() }
+        if ffmpegActive { ffmpegAudio.seek(to: seconds) }
+        AppLog.write("player",
+            "vlc reload picture t=\(String(format: "%.1f", seconds)) quality-switch/seek transcode")
     }
 
     /// Manual play/pause from the UI. Also drives VLC directly,
@@ -1093,7 +1160,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// time (build 42): the async cookie fetch must not
     /// pick up a pendingTime some later sync overwrote,
     /// which would apply a resume position late.
-    private func load(url: URL, startTime: Double) {
+    private func load(url: URL, startTime: Double, audioURL: URL? = nil) {
         Task { @MainActor in
             let isHTTP = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
             var cookies: [HTTPCookie] = []
@@ -1237,7 +1304,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             startFFmpeg = { [weak self] attempt in
                 guard let self else { return }
                 self.ffmpegAudio.start(
-                    url: url, headers: headers,
+                    url: audioURL ?? url, headers: headers,
                     startTime: attempt == 0 ? startAt : max(Double(self.player.time.intValue) / 1000, startAt),
                     smb: self.pendingSMB) { [weak self] ok in
                     Task { @MainActor in

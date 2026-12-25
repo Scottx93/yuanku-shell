@@ -5520,6 +5520,11 @@ struct LivePlayerView: View {
     /// 画面比例 submenu: original / 4:3 / 5:4 / 16:9 /
     /// 16:10 / 18:9 / 21:9 / 2.35:1, persisted.
     @AppStorage("playerAspectRatio") private var aspectRatio = "original"
+    /// Build 75 码率选择 (Scott 2026-12-25「原画 1080 720
+    /// 480」+ 360 保底档): manual, persisted, default original. Slow
+    /// link only SUGGESTS a lower tier in the panel -- never
+    /// auto-downgrades picture quality on its own.
+    @AppStorage("playerQuality") private var playerQuality = "original"
     @State private var pinchScale: CGFloat = 1
     @State private var pinchLastScale: CGFloat = 1
     @State private var pinchOffset: CGSize = .zero
@@ -5728,7 +5733,7 @@ struct LivePlayerView: View {
     /// 下方浮出，选集/倍速从底栏按钮上方浮出，缩窄、
     /// 手指范围、按内容自适应高度。同一时间只开一个。
     private enum PlayerOptionPanel {
-        case more, aspect, topSlot, episodes, speed
+        case more, aspect, topSlot, episodes, speed, quality
     }
     @State private var optionPanel: PlayerOptionPanel? = nil
     @State private var moreButtonFrame: CGRect = .zero
@@ -5958,6 +5963,151 @@ struct LivePlayerView: View {
     /// contention. UI clock comes from VLC. vlcOnly now only
     /// marks formats AVPlayer could not open as a fallback.
     private var vlcOnly: Bool { useVLC && avUnsupportedFormat }
+
+    // MARK: - Build 75 码率选择 (原画/1080/720/480/360)
+    /// Server items only (rel + http): SMB/local have no
+    /// transcode endpoint and always play original.
+    private func isServerItem(_ it: PlaylistItem) -> Bool {
+        it.rel != nil
+            && ["http", "https"].contains(
+                it.url.scheme?.lowercased() ?? "")
+    }
+    private var qualityLabel: String {
+        switch playerQuality {
+        case "1080": return "1080p"
+        case "720": return "720p"
+        case "480": return "480p"
+        case "360": return "360p"
+        default: return "原画"
+        }
+    }
+    private var transcodeActive: Bool {
+        playerQuality != "original" && isServerItem(item)
+    }
+    /// Picture URL for a quality at a start position.
+    /// Original = the file itself; tiers = live server
+    /// transcode (MPEG-TS, seek by startSec restart).
+    private func pictureURL(for it: PlaylistItem,
+                            quality: String,
+                            startSec: Double) -> URL {
+        guard quality != "original", isServerItem(it),
+              let rel = it.rel,
+              var comp = URLComponents(
+                url: it.url, resolvingAgainstBaseURL: false)
+        else { return vlcURL(for: it) }
+        comp.path = "/api/transcode"
+        comp.queryItems = [
+            URLQueryItem(name: "rel", value: rel),
+            URLQueryItem(name: "quality", value: quality),
+            URLQueryItem(name: "startSec",
+                         value: String(format: "%.1f",
+                                       max(startSec, 0))),
+        ]
+        return comp.url ?? vlcURL(for: it)
+    }
+    /// Switch quality mid-playback at the current position.
+    /// Picture reloads (transcode restart / back to file);
+    /// subtitle pipeline keeps reading the original file.
+    private func switchQuality(_ quality: String) {
+        guard quality != playerQuality else {
+            closeOptionPanel(); return
+        }
+        playerQuality = quality
+        closeOptionPanel()
+        announce("码率：\(qualityLabel)")
+        AppLog.write("player",
+            "quality switch -> \(quality) t=\(String(format: "%.1f", current))")
+        guard useVLC, isServerItem(item) else { return }
+        let playing = vlcEngine.userWantsPlaying
+        if quality == "original" {
+            vlcEngine.reloadPicture(url: vlcURL(for: item),
+                                    startTime: current,
+                                    playing: playing)
+        } else {
+            vlcEngine.reloadPicture(
+                url: pictureURL(for: item, quality: quality,
+                                startSec: current),
+                startTime: current, playing: playing)
+            fetchTranscodeDuration()
+        }
+    }
+    /// Transcode TS has no duration; fetch it from meta so
+    /// the scrub bar spans the whole film.
+    private func fetchTranscodeDuration() {
+        guard isServerItem(item), let rel = item.rel,
+              var comp = URLComponents(
+                url: item.url, resolvingAgainstBaseURL: false)
+        else { return }
+        comp.path = "/api/transcode"
+        comp.queryItems = [
+            URLQueryItem(name: "rel", value: rel),
+            URLQueryItem(name: "meta", value: "1"),
+        ]
+        guard let url = comp.url else { return }
+        let relKey = rel
+        Task {
+            guard let (data, _) = try? await URLSession.shared
+                    .data(from: url),
+                  let obj = try? JSONSerialization
+                    .jsonObject(with: data) as? [String: Any],
+                  let tc = obj["transcode"] as? [String: Any],
+                  let dur = (tc["durationSec"] as? NSNumber)?
+                    .doubleValue, dur > 0
+            else { return }
+            await MainActor.run {
+                if item.rel == relKey, duration <= 0 {
+                    duration = dur
+                }
+            }
+        }
+    }
+    private var qualityPanel: some View {
+        FloatingPanel(title: "码率",
+                      maxWidth: 320, widthFraction: 0.58,
+                      trailingAnchored: true, topAnchored: true,
+                      anchorFrame: moreButtonFrame,
+                      preferredContentHeight: 380,
+                      onClose: { optionPanel = nil }) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    if RemoteAdaptive.shared.currentTier
+                        == .firstFrame,
+                       playerQuality == "original" {
+                        Text("当前链路较慢，建议切 480p 或 360p 保底")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 8)
+                    }
+                    ForEach([("original", "原画", "原始文件"),
+                             ("1080", "1080p",
+                              "转码 · 约 4Mbps"),
+                             ("720", "720p",
+                              "转码 · 约 2.5Mbps"),
+                             ("480", "480p",
+                              "转码 · 约 1Mbps"),
+                             ("360", "360p",
+                              "转码 · 约 600kbps 保底")],
+                            id: \.0) { q, label, sub in
+                        optionRow(title: label, subtitle: sub,
+                                  checked: playerQuality == q) {
+                            switchQuality(q)
+                        }
+                    }
+                    Text("转码为单路，切换/拖动需重新起播几秒；字幕仍按原文件同步。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                }
+                .padding(.bottom, 8)
+            }
+        }
+    }
     var body: some View {
         GeometryReader { proxy in
         let topInset = proxy.safeAreaInsets.top
@@ -6720,6 +6870,7 @@ struct LivePlayerView: View {
                 case .topSlot: topSlotReplacePanel
                 case .episodes: episodesPanel
                 case .speed: speedPanel
+                case .quality: qualityPanel
                 }
             }
             if showReport {
@@ -7670,6 +7821,16 @@ struct LivePlayerView: View {
                     }
                     .frame(maxWidth: .infinity)
                     Divider().padding(.horizontal, 20)
+                    if isServerItem(item) {
+                        optionRow(icon: "speedometer",
+                                  title: "码率",
+                                  subtitle: qualityLabel,
+                                  chevron: true) {
+                            withAnimation(chromeAnimation) {
+                                optionPanel = .quality
+                            }
+                        }
+                    }
                     optionRow(icon: "info.circle",
                               title: "影片详情",
                               chevron: true) {
@@ -7876,7 +8037,7 @@ struct LivePlayerView: View {
                       maxWidth: 220, widthFraction: 0.46,
                       trailingAnchored: true,
                       anchorFrame: speedButtonFrame,
-                      preferredContentHeight: 320,
+                      preferredContentHeight: 380,
                       onClose: { optionPanel = nil }) {
             VStack(spacing: 0) {
                 ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2],
@@ -11022,7 +11183,8 @@ struct LivePlayerView: View {
             player?.pause() // single engine: AVPlayer never streams
             player?.isMuted = true
             player?.volume = 0
-            vlcEngine.sync(url: vlcURL(for: it), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it))
+            vlcEngine.sync(url: pictureURL(for: it, quality: playerQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it))
+            if transcodeActive { fetchTranscodeDuration() }
         }
         armInfoToast()
         loadResolution(it.url)
@@ -11386,6 +11548,14 @@ struct LivePlayerView: View {
     /// stopped until endScrub's full seek restarts it, so
     /// preview frames never pollute subtitles.
     private func performVLCPreviewSeek(to seconds: Double) {
+        // Transcode pipe cannot preview-seek; the frame
+        // lands on release via stream restart.
+        if transcodeActive {
+            lastPreviewSeek = Date()
+            lastPreviewSeekTarget = seconds
+            previewSeekCount += 1
+            return
+        }
         lastPreviewSeek = Date()
         lastPreviewSeekTarget = seconds
         previewSeekCount += 1
@@ -11461,7 +11631,18 @@ struct LivePlayerView: View {
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the
             // picture clock actually advances from the target.
-            vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
+            if transcodeActive {
+                // Live transcode pipe: seek = restart stream
+                // at target (server kills old ffmpeg).
+                vlcEngine.reloadPicture(
+                    url: pictureURL(for: item,
+                                    quality: playerQuality,
+                                    startSec: scrubValue),
+                    startTime: scrubValue,
+                    playing: wasPlayingBeforeScrub)
+            } else {
+                vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
+            }
             // Restart recognition at the new position: pre-seek PCM
             // in the box is cleared by applyTranslation's stop().
             if pregenCues.isEmpty,
