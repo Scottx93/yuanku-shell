@@ -5639,6 +5639,12 @@ struct LivePlayerView: View {
     @State private var scrubSessionActive = false
     @State private var scrubDuration: Double = 0
     @State private var pictureStalled = false
+    /// Drag/reload black-screen cover: last cover image
+    /// stays over the drawable until the engine
+    /// confirms the first frame (incl. after 480p
+    /// downgrade reload). Never a bare black screen.
+    @State private var pictureCoverShown = false
+    @State private var pictureCoverImage: UIImage? = nil
     /// Seek anchor (Scott 2026-12-25 拖动回弹/时间不对):
     /// after release the target is the clock until VLC
     /// actually lands there. Old-position ticks must
@@ -6771,6 +6777,32 @@ struct LivePlayerView: View {
                                  y: aspectScale.height * pinchZoom)
                     .offset(pinchOffset)
                     .allowsHitTesting(false)
+                if pictureCoverShown {
+                    ZStack {
+                        Color.black
+                        if let img = pictureCoverImage
+                            ?? detailCoverImage {
+                            Image(uiImage: img)
+                                .resizable()
+                                .scaledToFill()
+                        }
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .progressViewStyle(.circular)
+                                .tint(.white)
+                            Text("正在恢复画面…")
+                                .font(.footnote)
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.black.opacity(0.55),
+                                    in: Capsule())
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
             } else if let player {
                 PlayerLayerView(player: player).ignoresSafeArea()
                     .scaleEffect(x: aspectScale.width * pinchZoom,
@@ -8277,7 +8309,8 @@ struct LivePlayerView: View {
             HStack(spacing: 12) {
                 if let icon {
                     Image(systemName: icon).font(.title3)
-                        .foregroundColor(checked ? .white
+                        .foregroundColor(destructive ? .red
+                                         : checked ? AppTheme.accent
                                          : .primary)
                         .frame(width: 26)
                 }
@@ -8297,7 +8330,7 @@ struct LivePlayerView: View {
                 if checked {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(AppTheme.accent)
                 }
                 if chevron {
                     Image(systemName: "chevron.right")
@@ -11773,6 +11806,28 @@ struct LivePlayerView: View {
             // after a pause tap, so pause looked dead
             // and every tap re-paused (build 83).
             isPlaying = engine?.userWantsPlaying ?? vlcPlaying
+        }
+        vlcEngine.onPictureCover = { shown, at in
+            pictureCoverShown = shown
+            if shown, let rel = item.rel {
+                pictureCoverImage = nil
+                if let url = PersistentImageCache.shared
+                    .cachedCoverURL(rel: rel),
+                   let img = UIImage(
+                    contentsOfFile: url.path) {
+                    pictureCoverImage = img
+                } else {
+                    Task {
+                        if let url = await PersistentImageCache
+                            .shared.ensureCoverCached(rel: rel),
+                           let img = UIImage(
+                            contentsOfFile: url.path) {
+                            pictureCoverImage = img
+                        }
+                    }
+                }
+            }
+            AppLog.write("player", "picture cover shown=\(shown) at=\(String(format: "%.1f", at))")
         }
         vlcEngine.onPictureStall = { stalled, at in
             pictureStalled = stalled

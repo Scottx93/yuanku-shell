@@ -136,6 +136,8 @@ private struct YuankuPageBackground: ViewModifier {
             .toolbarBackground(page, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .presentationBackground(page)
+            .presentationCornerRadius(28)
+            .tint(AppTheme.accent)
     }
 }
 
@@ -312,6 +314,7 @@ private struct SettingsSegmentedControl: View {
 private struct SeekDurationRow: View {
     var title: String
     @Binding var selection: Int
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         HStack(spacing: 12) {
             Text(title).font(.body).foregroundStyle(.primary)
@@ -332,8 +335,8 @@ private struct SeekDurationRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12)
-                .frame(minHeight: 36)
-                .background(Color(.tertiarySystemFill),
+                .frame(minHeight: 44)
+                .background(AppTheme.cardSecondaryBackground(colorScheme),
                             in: RoundedRectangle(cornerRadius: 10,
                                                  style: .continuous))
                 .contentShape(Rectangle())

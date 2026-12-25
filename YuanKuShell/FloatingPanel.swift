@@ -60,6 +60,8 @@ private struct FloatingPanelStyle: ViewModifier {
                         ? AppTheme.line(.dark)
                         : .white.opacity(0.18)))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
+            .foregroundStyle(.primary)
+            .tint(AppTheme.accent)
     }
 }
 
@@ -80,6 +82,71 @@ extension View {
         expandedProgress: CGFloat = 0) -> some View {
         modifier(FloatingPanelStyle(
             expandedProgress: expandedProgress))
+    }
+    /// Global option surfaces (player, album long-press,
+    /// move/category, rename/delete): one frosted panel,
+    /// accent selection (#FF9F0A dark / #f5b301 light),
+    /// primary/white text and linear icons.
+    func optionPanelStyle() -> some View {
+        floatingPanelStyle()
+            .foregroundStyle(.primary)
+            .tint(AppTheme.accent)
+    }
+}
+
+/// Shared 44pt option row. Selected = deep-grey pill,
+/// white title, accent linear icon/check; destructive red.
+struct OptionPanelRow: View {
+    var icon: String? = nil
+    var title: String
+    var subtitle: String? = nil
+    var trailing: String? = nil
+    var selected = false
+    var destructive = false
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(destructive ? .red
+                            : selected ? AppTheme.accent : .primary)
+                        .frame(width: 26)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body)
+                        .foregroundStyle(destructive ? .red
+                            : selected ? .white : .primary)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle).font(.caption)
+                            .foregroundStyle(selected
+                                ? .white.opacity(0.75) : .secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                if let trailing {
+                    Text(trailing).font(.footnote)
+                        .foregroundStyle(selected
+                            ? .white.opacity(0.75) : .secondary)
+                        .monospacedDigit()
+                }
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(AppTheme.accent)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(selected ? Color.panelSelection : .clear,
+                        in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -259,7 +326,7 @@ struct FloatingPanel<Content: View>: View {
                                 }
                         }
                         HStack {
-                            Text(title).font(.headline)
+                            Text(title).font(.headline).foregroundStyle(.primary)
                             Spacer()
                             // Full-screen detail returns by
                             // pull-down (grabber tap is the
@@ -269,6 +336,7 @@ struct FloatingPanel<Content: View>: View {
                             Button { close() } label: {
                                 Image(systemName: "chevron.down")
                                     .font(.body.weight(.semibold))
+                                    .foregroundStyle(AppTheme.accent)
                                     .frame(width: 44, height: 44)
                                     .contentShape(Rectangle())
                             }
@@ -313,6 +381,8 @@ struct FloatingPanel<Content: View>: View {
                 .padding(.top, fullScreen
                          ? geo.safeAreaInsets.top : 0)
                 .floatingPanelStyle(expandedProgress: progress)
+                .foregroundStyle(.primary)
+                .tint(AppTheme.accent)
                 .padding(.trailing, trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
                 .padding(.top, topAnchored ? anchoredTop : 0)
