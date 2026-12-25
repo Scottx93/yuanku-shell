@@ -2137,11 +2137,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // unauthenticated, returns the login page, and
             // FFmpeg open fails with invalid data (log
             // 2026-12-25 15:14, cookies=0).
-            let isTranscodePicture = (audioURL != nil && audioURL != url)
-                || url.path.contains("/api/hls/")
+            let isTranscodePicture = url.path.contains("/api/hls/")
                 || url.path.contains("/api/transcode")
                 || url.lastPathComponent == "index.m3u8"
-                || url.host == "127.0.0.1"
+                || (url.host == "127.0.0.1"
+                    && !url.path.hasPrefix("/original."))
             var audioCookies = cookies
             if let audioURL, audioURL.host != url.host {
                 audioCookies = Self.cookieCache[audioURL.host ?? ""]
@@ -2211,6 +2211,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         of: "__STARTSEC__",
                         with: String(format: "%.1f", max(target, 0))))
                 }
+                SubtitleAudioPriority.note(seconds: 4)
                 AppLog.write("player",
                     "subtitle audio start source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) attempt=\(attempt) gen=\(audioGen)")
                 self.ffmpegAudio.start(

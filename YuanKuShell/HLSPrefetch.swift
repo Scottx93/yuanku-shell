@@ -53,7 +53,9 @@ final class HLSPrefetchProxy {
 
     // MARK: Listener
 
+    static func warmUp() { _ = shared }
     private func startListener() {
+        guard listener == nil else { return }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint =
             .hostPort(host: "127.0.0.1", port: .any)
@@ -84,6 +86,7 @@ final class HLSPrefetchProxy {
     /// connection, the more parallel lanes pay off. LAN-fast
     /// links need no parallelism.
     private var laneCount: Int {
+        if Date() < SubtitleAudioPriority.until { return 1 }
         let mbps = RemoteAdaptive.shared.abrSnapshot.mbps
         switch mbps {
         case ..<0.1: return 3          // reserve conn for subtitle audio
@@ -437,6 +440,18 @@ final class HLSPrefetchProxy {
 // oldest first). Subtitle server-audio (/api/audio) is
 // untouched. Any proxy failure at prepare time falls back
 // to the direct server URL.
+/// Shared subtitle-audio priority window: set on seek/load
+/// audio restart; both prefetch proxies cap lanes while active.
+enum SubtitleAudioPriority {
+    private static let lock = NSLock()
+    private static var _until = Date.distantPast
+    static var until: Date { lock.lock(); defer { lock.unlock() }; return _until }
+    static func note(seconds: Double = 4) {
+        lock.lock(); _until = max(_until, Date().addingTimeInterval(seconds)); lock.unlock()
+        AppLog.write("subtitle", "audio priority window \(String(format: "%.0f", seconds))s prefetch lanes capped")
+    }
+}
+
 final class OriginalRangeProxy {
     static let shared = OriginalRangeProxy()
 
@@ -458,6 +473,8 @@ final class OriginalRangeProxy {
     private var misses = 0
     private var probing = false
     private var cookieWaited = false
+    private let readySemaphore = DispatchSemaphore(value: 0)
+    private var listenerReady = false
 
     private let chunkSize: Int64 = 2 * 1024 * 1024
     private let cacheCapBytes: Int64 = 192 * 1024 * 1024
@@ -472,7 +489,9 @@ final class OriginalRangeProxy {
 
     private init() { startListener() }
 
+    static func warmUp() { _ = shared }
     private func startListener() {
+        guard listener == nil else { return }
         let params = NWParameters.tcp
         params.requiredLocalEndpoint =
             .hostPort(host: "127.0.0.1", port: .any)
@@ -490,8 +509,19 @@ final class OriginalRangeProxy {
             if case .ready = s, let p = l.port {
                 self.queue.async {
                     self.port = p.rawValue
+                    if !self.listenerReady {
+                        self.listenerReady = true
+                        self.readySemaphore.signal()
+                    }
                     AppLog.write("origproxy",
                         "listening 127.0.0.1:\(p.rawValue)")
+                }
+            } else if case .failed(let err) = s {
+                AppLog.write("origproxy", "listener failed \(err)")
+                self.queue.async {
+                    self.listener = nil; self.port = 0
+                    self.listenerReady = false
+                    self.readySemaphore.signal()
                 }
             }
         }
@@ -501,6 +531,11 @@ final class OriginalRangeProxy {
     /// 4 lanes on high-latency links (the whole point),
     /// fewer when the link is fast AND low-latency (LAN).
     private var laneCount: Int {
+        // Subtitle-audio priority window (seek/load): cap
+        // prefetch lanes so 32kbps server-audio is not queued
+        // behind HLS segments on the same host (build 89 log:
+        // recovery 9.736s while 3 lanes saturated 1.7Mbps).
+        if Date() < SubtitleAudioPriority.until { return 1 }
         let lat = max(RemoteAdaptive.shared.latencySnapshot,
                       UserDefaults.standard.double(
                         forKey: "netTestLatencyMs"))
@@ -517,9 +552,26 @@ final class OriginalRangeProxy {
     /// Idempotent for the same remote file so quality
     /// reloads / seek recovery keep the warm cache.
     func prepare(remote: URL, cacheKey: String) -> URL? {
+        // Build 89: listener starts async in init; first
+        // original prepare raced it, port was still 0 and
+        // pictureURL silently fell back to direct single-
+        // connection (origproxy 0 lines, stall/recovery
+        // 9.736s). Force: restart if needed and wait
+        // briefly for ready; never silent-direct.
+        if port == 0 {
+            queue.sync { startListener() }
+            let waited = readySemaphore.wait(
+                timeout: .now() + 1.5)
+            AppLog.write("origproxy",
+                "prepare wait ready=\(waited == .success) port=\(port)")
+        }
         var result: URL?
         queue.sync {
-            guard port != 0 else { return }
+            guard port != 0 else {
+                AppLog.write("origproxy",
+                    "prepare FAILED port=0 fallback-direct")
+                return
+            }
             let ext = remote.pathExtension.isEmpty
                 ? "mp4" : remote.pathExtension
             if self.remote == remote, sessionID > 0 {
