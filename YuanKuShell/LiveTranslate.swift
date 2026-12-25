@@ -1288,6 +1288,12 @@ final class LiveTranslateController: ObservableObject {
                   leader.score > other.score + 4 {
             // First complete sentence already separates them.
             lockProbe(winner: leader.lang, reason: "first-final")
+        } else if elapsed >= 5, leader.score >= 5,
+                  leader.score >= other.score + 3 {
+            // Build 83: score leader locks early (log
+            // 2026-12-25: ja=5 en=2 at ~8s still unlocked,
+            // swipe cancelled probe and guess=en stood).
+            lockProbe(winner: leader.lang, reason: "leader5s")
         } else if elapsed >= 12, leader.score >= 6,
                   leader.score != other.score {
             lockProbe(winner: leader.lang, reason: "elapsed12s")
@@ -1807,6 +1813,14 @@ final class TapBox {
         }
     }
     var onSpeechEnergy: (() -> Void)?
+    /// Build 83: PCM content lagging picture clock >5s
+    /// (late audio open): stale buffers are dropped here
+    /// and the engine is asked to restart subtitle audio
+    /// at the picture clock instead of recognising ~35s
+    /// old speech (log 2026-12-25 lag 10.2/8.8s).
+    var onPacingCatchup: ((Double) -> Void)?
+    private var catchupDropped = 0
+    private var lastCatchupAt = Date.distantPast
     private var lastEnergyReport = Date.distantPast
     private var sawBuffer = false
     /// While true and no consumer is attached yet, keep up to
@@ -1898,6 +1912,7 @@ final class TapBox {
             ? Date().addingTimeInterval(12) : .distantPast
         pacingReceived = 0
         pacingDropped = 0
+        catchupDropped = 0
         sawBuffer = false
         pacingTimer?.cancel(); pacingTimer = nil
         pacingLock.unlock()
@@ -2247,6 +2262,26 @@ final class TapBox {
             pacingLock.unlock()
             return
         }
+        if let pts, let clock = clockProvider?(),
+           clock.isFinite, clock - (pts + duration) > 5,
+           !clockAnchorPending {
+            // Build 83 catch-up: content >5s behind picture
+            // is stale; never feed it to the recognizer.
+            // Ask engine (throttled) to restart audio at
+            // the picture clock; sequential decode alone
+            // cannot close a 35s gap on a slow link.
+            catchupDropped += 1
+            let now = Date()
+            let fire = now.timeIntervalSince(lastCatchupAt) > 5
+            if fire { lastCatchupAt = now }
+            let dropped = catchupDropped
+            pacingLock.unlock()
+            if fire || dropped % 25 == 0 {
+                AppLog.write("subtitle", "pcm pacing catchup lagSec=\(String(format: "%.1f", clock - pts)) clock=\(String(format: "%.1f", clock)) dropped=\(dropped) restart=\(fire)")
+            }
+            if fire { onPacingCatchup?(clock) }
+            return
+        }
         if let pts {
             // Real PTS: trust it over the cumulative timeline.
             // A backward jump means a seek the queue has not
@@ -2262,28 +2297,47 @@ final class TapBox {
             // picture clock.
             pacingNextContent = max(clockProvider?() ?? 0, 0)
         }
+        // Build 83 backpressure: queue at cap (picture clock
+        // travelling/stalled, e.g. swipe-back resume) pauses
+        // the producer instead of dropping the OLDEST audio
+        // (log 2026-12-25: 30 buffers dropped). Release timer
+        // drains meanwhile; wait outside pacingLock, bounded
+        // 3s, then drop the NEWEST buffer only.
+        let expectedNext = pacingNextContent
+        let waitDeadline = Date().addingTimeInterval(3)
+        while let first = pacingQueue.first,
+              let last = pacingQueue.last,
+              last.end - first.start > pacingCapSec,
+              Date() < waitDeadline {
+            pacingLock.unlock()
+            Thread.sleep(forTimeInterval: 0.05)
+            pacingLock.lock()
+            // Timeline re-anchored while waiting: this buffer
+            // belongs to the old position, drop it.
+            if pacingNextContent != expectedNext {
+                pacingLock.unlock()
+                return
+            }
+        }
+        if let first = pacingQueue.first,
+           let last = pacingQueue.last,
+           last.end - first.start > pacingCapSec + duration {
+            pacingDropped += 1
+            let dropped = pacingDropped
+            pacingLock.unlock()
+            AppLog.write("subtitle", "pcm pacing backpressure drop-newest totalDropped=\(dropped) queueSec=\(String(format: "%.1f", last.end - first.start))")
+            return
+        }
         let start = pacingNextContent!
         let end = start + duration
         pacingNextContent = end
         pacingQueue.append((buffer, start, end))
         pacingReceived += 1
-        // Bound the held queue: picture stalled beyond the cap
-        // drops the oldest audio; the timeline stays truthful
-        // for what remains.
-        var droppedNow = 0
-        while let first = pacingQueue.first, let last = pacingQueue.last,
-              last.end - first.start > pacingCapSec, pacingQueue.count > 1 {
-            pacingQueue.removeFirst()
-            droppedNow += 1
-        }
-        if droppedNow > 0 {
-            pacingDropped += droppedNow
-            AppLog.write("subtitle", "pcm pacing dropped oldest count=\(droppedNow) totalDropped=\(pacingDropped) queueSec=\(String(format: "%.1f", (pacingQueue.last?.end ?? end) - (pacingQueue.first?.start ?? start)))")
-        }
         if pacingReceived % 25 == 0 {
             let queueSec = (pacingQueue.last?.end ?? end)
                 - (pacingQueue.first?.start ?? end)
-            AppLog.write("subtitle", "pcm pacing received=\(pacingReceived) queueSec=\(String(format: "%.1f", max(queueSec, 0))) clock=\(String(format: "%.1f", clockProvider?() ?? -1)) nextContent=\(String(format: "%.1f", end))")
+            let clockNow = clockProvider?() ?? -1
+            AppLog.write("subtitle", "pcm pacing received=\(pacingReceived) queueSec=\(String(format: "%.1f", max(queueSec, 0))) clock=\(String(format: "%.1f", clockNow)) nextContent=\(String(format: "%.1f", end)) lagSec=\(String(format: "%.1f", clockNow - end))")
         }
         let releasable = collectReleasableLocked()
         ensurePacingTimerLocked()
@@ -5904,6 +5958,21 @@ struct LivePlayerView: View {
     @State private var showAspectRatioOptions = false
     @State private var showFontOptions = false
     @State private var showReportIssueOptions = false
+    /// Any floating panel / modal choice currently open.
+    /// The root vertical-swipe episode switch must stay
+    /// inert while one is up, so scrolling a panel list
+    /// (e.g. AI 字幕 language choices) never switches
+    /// video underneath it (Scott 2026-12-25).
+    private var anyPlayerPanelOpen: Bool {
+        showSubtitleMenu
+            || optionPanel != nil
+            || showReport
+            || showVideoDetail
+            || showFaceCapture
+            || pregenManager.modelChoiceHost == .player
+            || showDeleteSubtitleConfirm
+            || detailCoverPicking
+    }
     /// 长按顶栏按钮开替换面板后，松手那一下不触发按钮
     /// 本身的点按动作（长按先于松手触发，置抑制窗口）。
     @State private var suppressTopSlotTapUntil = Date.distantPast
@@ -6201,19 +6270,20 @@ struct LivePlayerView: View {
     private var transcodeActive: Bool {
         effectiveQuality != "original" && isServerItem(item)
     }
-    /// Build 81: subtitle-audio stream template for
-    /// transcode playback. Server extracts 32kbps mono AAC
+    /// Build 81/83: subtitle-audio stream template for
+    /// server playback at EVERY tier, original included
+    /// (Scott 2026-12-25: remote original AVI took ~46s
+    /// to first PCM and pacing lagged picture ~35s, lag
+    /// 10.2/8.8s). Server extracts 32kbps mono AAC
     /// starting at __STARTSEC__ (protocol 0.3 /api/audio);
     /// the engine substitutes the seek target and restarts
-    /// the stream on seek. Replaces FFmpeg opening the
-    /// original AVI over the slow link, which took 71s
-    /// before first PCM (log 2026-12-25 15:54: picture
-    /// playing, audio=false, energy=false, no subtitles).
-    /// Original tier / SMB / local keep the build-33
-    /// original-file pipeline untouched.
+    /// the stream on seek/quality switch. Original-file
+    /// FFmpeg is fallback only if the stream fails.
+    /// SMB / local / album keep the build-33 original-file
+    /// pipeline untouched (no rel -> nil template).
     private func audioStreamTemplate(for it: PlaylistItem,
                                      quality: String) -> String? {
-        guard quality != "original", isServerItem(it),
+        guard isServerItem(it),
               let rel = it.rel,
               var comp = URLComponents(
                 url: it.url, resolvingAgainstBaseURL: false)
@@ -6269,10 +6339,13 @@ struct LivePlayerView: View {
         guard useVLC, isServerItem(item) else { return }
         let playing = vlcEngine.userWantsPlaying
         if quality == "original" {
+            // Build 83: original tier keeps server audio
+            // stream too (see audioStreamTemplate).
             vlcEngine.reloadPicture(url: vlcURL(for: item),
                                     startTime: current,
                                     playing: playing,
-                                    audioStreamTemplate: nil)
+                                    audioStreamTemplate: audioStreamTemplate(
+                                        for: item, quality: quality))
         } else {
             vlcEngine.reloadPicture(
                 url: pictureURL(for: item, quality: quality,
@@ -7308,7 +7381,7 @@ struct LivePlayerView: View {
         // chrome overlay cannot swallow it; scrub area /
         // panels / pinch-zoom / locked excluded.
         .simultaneousGesture(DragGesture(minimumDistance: 60).onEnded { v in
-            guard !controlsLocked, !scrubbing, optionPanel == nil else { return }
+            guard !controlsLocked, !scrubbing, !anyPlayerPanelOpen else { return }
             guard !(aspectMode == 3 && pinchScale > 1.01) else { return }
             guard v.startLocation.y < UIScreen.main.bounds.height - 150 else { return }
             guard abs(v.translation.height) > abs(v.translation.width) * 1.5,
@@ -11276,6 +11349,24 @@ struct LivePlayerView: View {
             // language never holds a slot into the new session.
             AppLog.write("subtitle", "language switch clean \(controller.sourceLang)->\(lang)")
             controller.resetPipeline(reason: "language-switch")
+            // Build 83 watchdog: language switch starved the
+            // new analyzer ~14s (log 2026-12-25) because
+            // FFmpeg stayed ahead-paused on the kept pacing
+            // queue and emitted nothing. If no PCM arrives
+            // within 2s, restart subtitle audio at the
+            // picture clock.
+            if useVLC {
+                let gen = translateGeneration
+                let engine = vlcEngine
+                let ctl = controller
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard translateGeneration == gen,
+                          ctl.enabled, !ctl.audioReceived else { return }
+                    AppLog.write("subtitle", "language switch audio watchdog: no PCM in 2s, restarting audio at clock=\(String(format: "%.1f", current))")
+                    engine.restartSubtitleAudioNow(at: current)
+                }
+            }
         } else if controller.enabled { controller.stop() }
         // Fresh pipeline: translation must re-prepare before
         // 字幕就绪再播放 can release (stale ready flags made the
@@ -11595,10 +11686,12 @@ struct LivePlayerView: View {
             resolvePhotoItem(at: index)
             return
         }
-        // Manual language override ends on swipe/episode change;
-        // manual off stays off for the whole player session.
-        // Audio-probe lock is per-video too: next video re-probes.
-        manualLang = nil
+        // Build 83 (Scott): manual language pick survives
+        // swipe/episode change for the whole player session
+        // (log 2026-12-25: manual ja lost on swipe, probe
+        // re-ran and guessed en again). Manual off likewise.
+        // Audio-probe lock stays per-video: next video
+        // re-probes unless a manual pick is in force.
         probeLockedLang = nil
         seekSubtitleStartAt = nil
         if controller.enabled { controller.stop() }

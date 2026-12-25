@@ -1198,6 +1198,18 @@ struct PhotosBrowserView: View {
     // collapsed entry below the album grid; optional
     // Face ID lock before expanding.
     @State private var hiddenAssets: [PHAsset] = []
+    // Build 83: PhotoKit hide/unhide can succeed while
+    // the smartAlbumAllHidden fetch still returns 0
+    // (Scott log 2026-12-25 17:44: hide success, then
+    // repeated videos=571 hidden=0). Remember the
+    // expected visibility for assets moved in-app
+    // until a fetch confirms it, so the grid never
+    // loses a just-moved video.
+    @State private var pendingVisibilityAssets:
+        [String: PHAsset] = [:]
+    @State private var pendingVisibilityHidden:
+        [String: Bool] = [:]
+    @State private var reloadGeneration = 0
     @State private var hiddenExpanded = false
     @State private var hiddenUnlocked = false
     @AppStorage("yuanku.hiddenAlbumFaceIDLock")
@@ -2766,52 +2778,136 @@ struct PhotosBrowserView: View {
 
     private func reload() {
         guard status == .authorized || status == .limited else { return }
+        reloadGeneration += 1
+        let generation = reloadGeneration
         // Build 56: fetch off the main thread (enumerating a
         // large library synchronously froze first paint) and
         // log timing for on-device verification.
         Task.detached(priority: .userInitiated) {
             let t0 = Date()
+            let authorized = PHPhotoLibrary
+                .authorizationStatus(for: .readWrite)
+                == .authorized
             let options = PHFetchOptions()
+            // Build 83: fetch every video including
+            // hidden ones and partition by isHidden.
+            // The smartAlbumAllHidden-only fetch
+            // returned 0 after a successful hide
+            // (Scott log 2026-12-25 17:44), so it is
+            // now only a union fallback, never the
+            // sole source for the hidden grid.
+            options.includeHiddenAssets = authorized
             options.sortDescriptors = [
                 NSSortDescriptor(key: "creationDate", ascending: false)
             ]
             let result = PHAsset.fetchAssets(with: .video, options: options)
-            var out: [PHAsset] = []
-            out.reserveCapacity(result.count)
-            result.enumerateObjects { asset, _, _ in out.append(asset) }
-            // Build 81: hidden album videos (full access
-            // only; main fetch excludes hidden by default).
-            var hidden: [PHAsset] = []
-            if PHPhotoLibrary.authorizationStatus(for: .readWrite)
-                == .authorized {
-                let cols = PHAssetCollection.fetchAssetCollections(
-                    with: .smartAlbum,
-                    subtype: .smartAlbumAllHidden, options: nil)
-                if let col = cols.firstObject {
+            var visible: [PHAsset] = []
+            visible.reserveCapacity(result.count)
+            var hiddenByID: [String: PHAsset] = [:]
+            result.enumerateObjects { asset, _, _ in
+                if authorized && asset.isHidden {
+                    hiddenByID[asset.localIdentifier] = asset
+                } else {
+                    visible.append(asset)
+                }
+            }
+            let fetchedHiddenCount = hiddenByID.count
+            var collectionCount = 0
+            var collectionHiddenCount = 0
+            if authorized {
+                let collectionOptions = PHFetchOptions()
+                collectionOptions.includeHiddenAssets = true
+                let cols = PHAssetCollection
+                    .fetchAssetCollections(
+                        with: .smartAlbum,
+                        subtype: .smartAlbumAllHidden,
+                        options: collectionOptions)
+                collectionCount = cols.count
+                cols.enumerateObjects { col, _, _ in
                     let ho = PHFetchOptions()
                     ho.includeHiddenAssets = true
-                    ho.predicate = NSPredicate(
-                        format: "mediaType == %d",
-                        PHAssetMediaType.video.rawValue)
                     ho.sortDescriptors = [
-                        NSSortDescriptor(key: "creationDate",
-                                         ascending: false)
+                        NSSortDescriptor(
+                            key: "creationDate",
+                            ascending: false)
                     ]
-                    let hr = PHAsset.fetchAssets(in: col, options: ho)
-                    hidden.reserveCapacity(hr.count)
+                    let hr = PHAsset.fetchAssets(
+                        in: col, options: ho)
                     hr.enumerateObjects { asset, _, _ in
-                        hidden.append(asset)
+                        guard asset.mediaType == .video
+                        else { return }
+                        collectionHiddenCount += 1
+                        hiddenByID[asset.localIdentifier]
+                            = asset
                     }
                 }
             }
+            let byCreationDesc: (PHAsset, PHAsset) -> Bool = {
+                ($0.creationDate ?? .distantPast)
+                    > ($1.creationDate ?? .distantPast)
+            }
+            let hidden = Array(hiddenByID.values)
+                .sorted(by: byCreationDesc)
+            let totalCount = result.count
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             await MainActor.run {
-                assets = out
-                hiddenAssets = hidden
+                // A slower older reload must not
+                // overwrite a newer move's grids.
+                guard generation == reloadGeneration
+                else {
+                    AppLog.write("photos",
+                        "stale reload dropped gen=\(generation)")
+                    return
+                }
+                var visibleResult = visible
+                var hiddenResult = hidden
+                for (id, expectedHidden) in Array(
+                    pendingVisibilityHidden) {
+                    let inHidden = hiddenResult.contains {
+                        $0.localIdentifier == id
+                    }
+                    let inVisible = visibleResult.contains {
+                        $0.localIdentifier == id
+                    }
+                    if (expectedHidden && inHidden)
+                        || (!expectedHidden && inVisible) {
+                        pendingVisibilityHidden
+                            .removeValue(forKey: id)
+                        pendingVisibilityAssets
+                            .removeValue(forKey: id)
+                        continue
+                    }
+                    guard let asset =
+                        pendingVisibilityAssets[id]
+                        ?? visibleResult.first(where: {
+                            $0.localIdentifier == id
+                        })
+                        ?? hiddenResult.first(where: {
+                            $0.localIdentifier == id
+                        })
+                    else { continue }
+                    visibleResult.removeAll {
+                        $0.localIdentifier == id
+                    }
+                    hiddenResult.removeAll {
+                        $0.localIdentifier == id
+                    }
+                    if expectedHidden {
+                        hiddenResult.append(asset)
+                    } else {
+                        visibleResult.append(asset)
+                    }
+                    AppLog.write("photos",
+                        "pending visibility applied hidden=\(expectedHidden)")
+                }
+                visibleResult.sort(by: byCreationDesc)
+                hiddenResult.sort(by: byCreationDesc)
+                assets = visibleResult
+                hiddenAssets = hiddenResult
                 recoverWatermarkCategories(
-                    for: out + hidden)
+                    for: visibleResult + hiddenResult)
                 AppLog.write("photos",
-                    "videos=\(out.count) hidden=\(hidden.count) fetchMs=\(ms)")
+                    "videos=\(visibleResult.count) hidden=\(hiddenResult.count) total=\(totalCount) fetchedHidden=\(fetchedHiddenCount) hiddenCollections=\(collectionCount) collectionHidden=\(collectionHiddenCount) pendingVisibility=\(pendingVisibilityHidden.count) fetchMs=\(ms)")
             }
         }
     }
@@ -3123,6 +3219,31 @@ struct PhotosBrowserView: View {
                 if success {
                     AppLog.write("photos",
                                  "asset \(action) success")
+                    pendingVisibilityAssets[
+                        asset.localIdentifier] = asset
+                    pendingVisibilityHidden[
+                        asset.localIdentifier] = hidden
+                    assets.removeAll {
+                        $0.localIdentifier
+                            == asset.localIdentifier
+                    }
+                    hiddenAssets.removeAll {
+                        $0.localIdentifier
+                            == asset.localIdentifier
+                    }
+                    if hidden {
+                        hiddenAssets.append(asset)
+                    } else {
+                        assets.append(asset)
+                    }
+                    let byCreationDesc:
+                        (PHAsset, PHAsset) -> Bool = {
+                        ($0.creationDate ?? .distantPast)
+                            > ($1.creationDate
+                               ?? .distantPast)
+                    }
+                    assets.sort(by: byCreationDesc)
+                    hiddenAssets.sort(by: byCreationDesc)
                     onSuccess?()
                     reload()
                     showStatus(successStatus)
@@ -3164,6 +3285,10 @@ struct PhotosBrowserView: View {
                 if success {
                     PhotoAssetCell.evictThumbnail(
                         id: asset.localIdentifier)
+                    pendingVisibilityAssets.removeValue(
+                        forKey: asset.localIdentifier)
+                    pendingVisibilityHidden.removeValue(
+                        forKey: asset.localIdentifier)
                     if assetDisplayNames.removeValue(
                         forKey: asset.localIdentifier) != nil {
                         AlbumAssetDisplayNames.save(

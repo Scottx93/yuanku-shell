@@ -257,6 +257,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// the stream at the new startSec (debounced).
     private var audioStreamTemplate: String?
     private var restartSubtitleAudio: ((Double) -> Void)?
+    /// Build 83: external restart request (language-switch
+    /// watchdog / pacing catch-up) at the picture clock.
+    func restartSubtitleAudioNow(at seconds: Double) {
+        guard !fallbackStopped else { return }
+        scheduleAudioStreamRestart(to: max(seconds, 0))
+    }
     private var audioStreamRestartWork: DispatchWorkItem?
     private func scheduleAudioStreamRestart(to seconds: Double) {
         audioStreamRestartWork?.cancel()
@@ -644,11 +650,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if playing { player.play() } else { player.pause() }
         // Always: pendingSeek survives FFmpeg still opening.
         latestFFmpegSeekTarget = seconds
-        if audioStreamTemplate != self.audioStreamTemplate {
-            // Mode change (original <-> transcode tier):
-            // restart subtitle audio in the new mode at the
-            // current position. Same template (tier->tier)
-            // keeps the running stream untouched.
+        if audioStreamTemplate != nil {
+            // Build 83: EVERY quality switch restarts
+            // subtitle audio at the target (log 2026-12-25:
+            // switch to 360p left pacing ~35s behind).
+            // Debounced, so ABR bursts collapse to one.
             self.audioStreamTemplate = audioStreamTemplate
             scheduleAudioStreamRestart(to: seconds)
         } else if audioStreamTemplate == nil {
@@ -1424,21 +1430,31 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.ffmpegAudio.onPCM = { data, pts in
                 box.emitPCM16(data, pts: pts)
             }
+            // Build 83: pacing content >5s behind picture ->
+            // restart subtitle audio at the picture clock.
+            box.onPacingCatchup = { [weak self] clock in
+                DispatchQueue.main.async { [weak self] in
+                    self?.restartSubtitleAudioNow(at: clock)
+                }
+            }
             let startAt = startTime
+            // Build 83: server-audio stream failure falls back
+            // to original-file FFmpeg (never sout picture
+            // reload for server items).
+            var streamFellBack = false
             var startFFmpeg: ((Int) -> Void)!
             startFFmpeg = { [weak self] attempt in
                 guard let self else { return }
                 let target = self.latestFFmpegSeekTarget ?? startAt
+                let openStart = Date()
                 var streamURL: URL?
-                if let template = self.audioStreamTemplate {
+                if !streamFellBack, let template = self.audioStreamTemplate {
                     streamURL = URL(string: template.replacingOccurrences(
                         of: "__STARTSEC__",
                         with: String(format: "%.1f", max(target, 0))))
                 }
-                if let streamURL {
-                    AppLog.write("player",
-                        "ffmpeg audio stream startSec=\(String(format: "%.1f", target)) attempt=\(attempt)")
-                }
+                AppLog.write("player",
+                    "subtitle audio start source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) attempt=\(attempt)")
                 self.ffmpegAudio.start(
                     url: streamURL ?? audioURL ?? url,
                     headers: headers,
@@ -1451,8 +1467,26 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                               !self.fallbackStopped else { return }
                         self.ffmpegActive = ok
                         AppLog.write("player",
-                            "subtitle audio source=\(ok ? "ffmpeg-pts" : (isTranscodePicture ? "ffmpeg-retry" : "sout-fallback")) file=\(url.lastPathComponent)")
+                            "subtitle audio source=\(streamURL != nil ? "server-audio" : "original-file") ok=\(ok) openMs=\(Int(Date().timeIntervalSince(openStart) * 1000)) attempt=\(attempt)")
                         if ok { return }
+                        // Build 83: server stream failed ->
+                        // retry stream twice, then original
+                        // file fallback. Picture untouched.
+                        if streamURL != nil {
+                            if attempt < 2 {
+                                DispatchQueue.main.asyncAfter(
+                                    deadline: .now() + Double(attempt + 1)) { [weak self] in
+                                    guard let self, self.currentURL == url,
+                                          !self.fallbackStopped else { return }
+                                    startFFmpeg(attempt + 1)
+                                }
+                            } else {
+                                streamFellBack = true
+                                AppLog.write("player", "subtitle audio server-audio failed, fallback original-file")
+                                startFFmpeg(0)
+                            }
+                            return
+                        }
                         // Build 79: transcode/HLS picture must
                         // NEVER take the sout reload below --
                         // reloading index.m3u8 with a sout
@@ -1545,6 +1579,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                       !self.fallbackStopped else { return }
                 self.latestFFmpegSeekTarget = max(target, 0)
                 self.ffmpegActive = false
+                streamFellBack = false // seek/switch retries stream first
                 startFFmpeg(0)
             }
             // Build 50 gate: do not feed the recognizer
@@ -1554,7 +1589,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // loops (log 2026-12-24). Paused-intent loads
             // start immediately as before; sync params
             // and recognition logic are untouched.
-            if self.pendingPlaying && self.player.state != .playing {
+            if self.audioStreamTemplate != nil {
+                // Build 83: server audio stream starts in
+                // parallel with picture (buffered by pacing),
+                // not after first frame -- remote original
+                // first frame took 11.9s and audio then
+                // another ~37s (log 2026-12-25).
+                AppLog.write("player", "subtitle audio parallel start (server-audio, no picture gate)")
+                startFFmpeg(0)
+            } else if self.pendingPlaying && self.player.state != .playing {
                 let gateGen = self.ffmpegGateGeneration
                 let gateStart = Date()
                 func waitForPicture() {
