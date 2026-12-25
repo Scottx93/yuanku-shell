@@ -195,7 +195,6 @@ final class NetTestRunner: ObservableObject {
 struct NetTestSettingsContent: View {
     let serverURL: String
     @StateObject private var runner = NetTestRunner()
-    @AppStorage("netTestAutoRun") private var autoRun: Bool = false
     /// Build 76: lock playback quality to the latest
     /// speed-test recommendation; player manual switching
     /// is disabled while on (Scott 2026-12-25).
@@ -241,9 +240,6 @@ struct NetTestSettingsContent: View {
                 }
             }
             .disabled(runner.running)
-            Toggle("打开此页自动测试", isOn: $autoRun)
-                .font(.body)
-                .sensoryFeedback(.selection, trigger: autoRun)
             Toggle(isOn: $lockRecommended) {
                 HStack(spacing: 8) {
                     Image(systemName: lockRecommended
@@ -271,9 +267,9 @@ struct NetTestSettingsContent: View {
         }
         .padding(.vertical, 2)
         .onAppear {
-            if autoRun {
-                Task { await runner.run(serverURL: serverURL) }
-            }
+            // Build 77 (Scott): always auto-test on open,
+            // no switch.
+            Task { await runner.run(serverURL: serverURL) }
         }
     }
 
