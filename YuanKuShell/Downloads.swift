@@ -964,6 +964,9 @@ struct PhotosBrowserView: View {
     // added-list long-press menu.
     @State private var pendingRenameAdded: URL?
     @State private var renameDraft = ""
+    // Build 77: full-access grid collapsed by default
+    // when added list exists (full library floods page).
+    @State private var albumGridExpanded = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -980,6 +983,7 @@ struct PhotosBrowserView: View {
             addedSection
         }
         .listStyle(.plain)
+        .contentMargins(.bottom, 104, for: .scrollContent)
         .bottomConfirmationDialog("删除文件？",
             isPresented: Binding(
                 get: { pendingDeleteAdded != nil },
@@ -1129,11 +1133,24 @@ struct PhotosBrowserView: View {
                 // entry (no trailing + tile).
                 VStack(alignment: .leading, spacing: 10) {
                     if !addedDocs.isEmpty {
-                        Text("相册")
-                            .font(.headline)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 18)
+                        Button {
+                            albumGridExpanded.toggle()
+                        } label: {
+                            HStack {
+                                Text("相册（\(assets.count)）")
+                                    .font(.headline)
+                                Spacer()
+                                Image(systemName: albumGridExpanded
+                                      ? "chevron.up" : "chevron.down")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 18)
                     }
+                    if addedDocs.isEmpty || albumGridExpanded {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3)],
@@ -1154,6 +1171,7 @@ struct PhotosBrowserView: View {
                     }
                     }
                     .padding(3)
+                    }
                 }
             }
         case .denied, .restricted:
