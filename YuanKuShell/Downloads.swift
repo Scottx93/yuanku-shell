@@ -1202,6 +1202,7 @@ private final class AlbumSession: ObservableObject {
     @Published var gridExpanded = true
     @Published var hiddenExpanded = false
     @Published var selectedCategory: String?
+    @Published var unresolvedHiddenIDs: [String] = []
 }
 
 /// IDs this app itself hid. PhotoKit list fetches
@@ -1415,6 +1416,12 @@ struct PhotosBrowserView: View {
     private var hiddenAssets: [PHAsset] {
         get { session.hiddenAssets }
         nonmutating set { session.hiddenAssets = newValue }
+    }
+    private var unresolvedHiddenIDs: [String] {
+        get { session.unresolvedHiddenIDs }
+        nonmutating set {
+            session.unresolvedHiddenIDs = newValue
+        }
     }
     // Build 83: PhotoKit hide/unhide can succeed while
     // the smartAlbumAllHidden fetch still returns 0
@@ -2063,7 +2070,7 @@ struct PhotosBrowserView: View {
                     HStack {
                         Image(systemName: "eye.slash")
                             .font(.subheadline.weight(.semibold))
-                        Text("隐藏相册（\(albumHasLoaded || !hiddenAssets.isEmpty ? hiddenAssets.count : cachedHiddenCount)）")
+                        Text("隐藏相册（\(albumHasLoaded || !hiddenAssets.isEmpty ? hiddenAssets.count + unresolvedHiddenIDs.count : cachedHiddenCount)）")
                             .font(.headline)
                         Spacer()
                         Image(systemName: hiddenExpanded
@@ -2107,7 +2114,12 @@ struct PhotosBrowserView: View {
                     ProgressView("正在读取隐藏相册…")
                         .padding(.horizontal, 16)
                 } else if hiddenAssets.isEmpty {
-                    Text("隐藏相册里没有视频。")
+                    if unresolvedHiddenIDs.isEmpty {
+                        Text("隐藏相册里没有视频。")
+                    } else {
+                        Text("有 \(unresolvedHiddenIDs.count) 个隐藏视频暂时读不到（分类记录还在），下拉刷新重试。")
+                            .foregroundStyle(.secondary)
+                    }
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 16)
@@ -3058,7 +3070,8 @@ struct PhotosBrowserView: View {
         totalCount: Int, fetchedHiddenCount: Int,
         collectionCount: Int, collectionHiddenCount: Int,
         fetchMs: Int, knownHiddenRecovered: Int = 0,
-        pruneKnownHiddenIDs: Set<String> = []) -> Bool {
+        pruneKnownHiddenIDs: Set<String> = [],
+        unresolvedHiddenIDs: [String] = []) -> Bool {
         guard generation == reloadGeneration else {
             AppLog.write("photos",
                 "stale reload dropped gen=\(generation) phase=\(phase)")
@@ -3164,6 +3177,14 @@ struct PhotosBrowserView: View {
         if cachedHiddenCount != hiddenResult.count {
             cachedHiddenCount = hiddenResult.count
         }
+        let unresolved = unresolvedHiddenIDs.filter {
+            id in !hiddenResult.contains {
+                $0.localIdentifier == id
+            }
+        }
+        if self.unresolvedHiddenIDs != unresolved {
+            self.unresolvedHiddenIDs = unresolved
+        }
         AlbumAssetCache.visible = visibleResult
         AlbumAssetCache.hidden = hiddenResult
         AlbumAssetCache.hasLoaded = true
@@ -3246,6 +3267,7 @@ struct PhotosBrowserView: View {
                 == .authorized
             let options = PHFetchOptions()
             options.includeHiddenAssets = authorized
+            options.includeAllBurstAssets = true
             options.sortDescriptors = [
                 NSSortDescriptor(key: "creationDate", ascending: false)
             ]
@@ -3269,31 +3291,74 @@ struct PhotosBrowserView: View {
             var knownHiddenRecovered = 0
             var pruneKnownIDs: Set<String> = []
             if authorized, !knownIDSnapshot.isEmpty {
-                let knownOptions = PHFetchOptions()
-                knownOptions.includeHiddenAssets = true
-                var knownResult = PHAsset.fetchAssets(
+                // Multi-path known-ID fetch: by-ID alone
+                // returned 0 for still-hidden assets
+                // (build 87 log fetched=0 wanted=2).
+                // Try by-ID, predicate (all media, no
+                // .video restriction), smartAlbumAllHidden
+                // full scan, and userLibrary scan, all
+                // with includeHidden+includeAllBurst.
+                var knownFound: [String: PHAsset] = [:]
+                func knownOpts() -> PHFetchOptions {
+                    let o = PHFetchOptions()
+                    o.includeHiddenAssets = true
+                    o.includeAllBurstAssets = true
+                    return o
+                }
+                let byID = PHAsset.fetchAssets(
                     withLocalIdentifiers:
                         Array(knownIDSnapshot),
-                    options: knownOptions)
-                if knownResult.count == 0 {
-                    // Fallback: predicate fetch (some
-                    // hidden assets resolve here when the
-                    // by-identifier fetch returns empty).
-                    let predOptions = PHFetchOptions()
-                    predOptions.includeHiddenAssets = true
-                    predOptions.predicate = NSPredicate(
+                    options: knownOpts())
+                byID.enumerateObjects { a, _, _ in
+                    knownFound[a.localIdentifier] = a
+                }
+                if knownFound.count < knownIDSnapshot.count {
+                    let po = knownOpts()
+                    po.predicate = NSPredicate(
                         format: "localIdentifier IN %@",
                         Array(knownIDSnapshot))
-                    knownResult = PHAsset.fetchAssets(
-                        with: .video, options: predOptions)
+                    let pred = PHAsset.fetchAssets(
+                        with: po)
+                    pred.enumerateObjects { a, _, _ in
+                        knownFound[a.localIdentifier] = a
+                    }
                 }
+                if knownFound.count < knownIDSnapshot.count {
+                    for subtype in [
+                        PHAssetCollectionSubtype
+                            .smartAlbumAllHidden,
+                        .smartAlbumUserLibrary,
+                    ] {
+                        let cols = PHAssetCollection
+                            .fetchAssetCollections(
+                                with: .smartAlbum,
+                                subtype: subtype,
+                                options: knownOpts())
+                        cols.enumerateObjects { col, _, _ in
+                            let r = PHAsset.fetchAssets(
+                                in: col,
+                                options: knownOpts())
+                            r.enumerateObjects { a, _, _ in
+                                if knownIDSnapshot.contains(
+                                    a.localIdentifier) {
+                                    knownFound[
+                                        a.localIdentifier] = a
+                                }
+                            }
+                        }
+                        if knownFound.count
+                            >= knownIDSnapshot.count {
+                            break
+                        }
+                    }
+                }
+                let knownResult = Array(knownFound.values)
                 AppLog.write("photos",
                     "known hidden byID fetched=\(knownResult.count) wanted=\(knownIDSnapshot.count)")
                 let visibleIDs = Set(visible.map {
                     $0.localIdentifier
                 })
-                knownResult.enumerateObjects {
-                    asset, _, _ in
+                for asset in knownResult {
                     guard asset.mediaType == .video
                     else { return }
                     // Recover when PhotoKit says hidden
@@ -3344,7 +3409,15 @@ struct PhotosBrowserView: View {
                     fetchMs: mainMs,
                     knownHiddenRecovered:
                         knownHiddenRecovered,
-                    pruneKnownHiddenIDs: pruneKnownIDs)
+                    pruneKnownHiddenIDs: pruneKnownIDs,
+                    unresolvedHiddenIDs:
+                        Array(knownIDSnapshot.filter {
+                            id in !hiddenByID.keys
+                                .contains(id)
+                                && !visible.contains {
+                                    $0.localIdentifier == id
+                                }
+                        }))
             }
             guard published else { return }
             var collectionCount = 0
@@ -3352,6 +3425,7 @@ struct PhotosBrowserView: View {
             if authorized {
                 let collectionOptions = PHFetchOptions()
                 collectionOptions.includeHiddenAssets = true
+                collectionOptions.includeAllBurstAssets = true
                 let cols = PHAssetCollection
                     .fetchAssetCollections(
                         with: .smartAlbum,
@@ -3361,6 +3435,7 @@ struct PhotosBrowserView: View {
                 cols.enumerateObjects { col, _, _ in
                     let ho = PHFetchOptions()
                     ho.includeHiddenAssets = true
+                    ho.includeAllBurstAssets = true
                     ho.sortDescriptors = [
                         NSSortDescriptor(
                             key: "creationDate",
@@ -3393,7 +3468,16 @@ struct PhotosBrowserView: View {
                         knownHiddenRecovered:
                             knownHiddenRecovered,
                         pruneKnownHiddenIDs:
-                            pruneKnownIDs)
+                            pruneKnownIDs,
+                        unresolvedHiddenIDs:
+                            Array(knownIDSnapshot.filter {
+                                id in !hiddenByID.keys
+                                    .contains(id)
+                                    && !visible.contains {
+                                        $0.localIdentifier
+                                            == id
+                                    }
+                            }))
                 }
                 guard stillCurrent else { return }
             }
