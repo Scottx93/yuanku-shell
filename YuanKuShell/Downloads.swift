@@ -1061,6 +1061,17 @@ private enum AlbumAssetDisplayNames {
 /// Hidden keeps its relations, so moving it back
 /// restores its categories. Nothing here changes
 /// the system Photos library structure.
+/// One presentation slot for both album sheets.
+/// Two sibling .sheet modifiers on the same List can
+/// swallow each other in SwiftUI (Scott 2026-12-25:
+/// 「选择移动到不能选择分类到哪」), so 设置分类 and
+/// 移动到 share a single item-based sheet.
+private enum AlbumCategorySheet: String, Identifiable {
+    case categoryPicker
+    case moveDestination
+    var id: String { rawValue }
+}
+
 private struct HiddenAlbumCategory: Codable,
     Identifiable, Equatable {
     var id: UUID
@@ -1215,9 +1226,11 @@ struct PhotosBrowserView: View {
     @AppStorage("yuanku.hiddenAlbumFaceIDLock")
     private var hiddenFaceIDLock = false
     // Build 82 hidden-album categories (源库-local
-    // only). Selection: nil = 全部, the sentinel
-    // below = 未分类, otherwise a category UUID
-    // string. Category names render only while the
+    // only). Selection: the sentinel below = 未分类,
+    // otherwise a category UUID string. There is no
+    // 全部 chip (Scott 2026-12-25): the default is
+    // the first custom category, or 未分类 when none
+    // exists. Category names render only while the
     // hidden section is expanded (and unlocked when
     // the Face ID lock is on), so a collapsed or
     // locked section never leaks them.
@@ -1230,6 +1243,8 @@ struct PhotosBrowserView: View {
         [String: [String]] =
         HiddenAlbumCategories.loadRelations()
     @State private var selectedHiddenCategory: String?
+    @State private var activeAlbumCategorySheet:
+        AlbumCategorySheet?
     @State private var creatingCategory = false
     @State private var newCategoryDraft = ""
     @State private var menuCategory: HiddenAlbumCategory?
@@ -1512,17 +1527,20 @@ struct PhotosBrowserView: View {
         } message: {
             Text("只删除分类和它与视频的关系，不删除任何视频。没有其他分类的视频会变成未分类。")
         }
-        .sheet(isPresented: Binding(
-            get: { categoryPickerAsset != nil },
-            set: { if !$0 { categoryPickerAsset = nil } })) {
-            categoryPickerSheet
-                .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: Binding(
-            get: { moveDestinationAsset != nil },
-            set: { if !$0 { moveDestinationAsset = nil } })) {
-            moveDestinationSheet
-                .presentationDetents([.medium, .large])
+        .sheet(item: $activeAlbumCategorySheet,
+               onDismiss: {
+                   categoryPickerAsset = nil
+                   moveDestinationAsset = nil
+               }) { sheet in
+            Group {
+                switch sheet {
+                case .categoryPicker:
+                    categoryPickerSheet
+                case .moveDestination:
+                    moveDestinationSheet
+                }
+            }
+            .presentationDetents([.medium, .large])
         }
         .navigationTitle("相册")
         .toolbar {
@@ -1583,6 +1601,7 @@ struct PhotosBrowserView: View {
             pendingDeleteCategory = nil
             categoryPickerAsset = nil
             moveDestinationAsset = nil
+            activeAlbumCategorySheet = nil
             if let changeObserver {
                 PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
                 self.changeObserver = nil
@@ -1592,6 +1611,10 @@ struct PhotosBrowserView: View {
             if phase == .active { reload(); refreshAddedDocs() }
         }
         .refreshable { reload(); refreshAddedDocs() }
+        .onAppear { normalizeHiddenCategorySelection() }
+        .onChange(of: hiddenCategories) { _ in
+            normalizeHiddenCategorySelection()
+        }
         .photosPicker(isPresented: $pickingPhotos,
                       selection: $photoItems,
                       maxSelectionCount: 20, matching: .videos)
@@ -1681,8 +1704,11 @@ struct PhotosBrowserView: View {
                                        onTap: { play(asset, in: assets) },
                                        onLongPress: {
                                            menuAsset = asset
-                                           menuAssetIsHidden =
-                                               asset.isHidden
+                                           // Grid context, not
+                                           // asset.isHidden: a
+                                           // just-moved asset
+                                           // object can lag.
+                                           menuAssetIsHidden = false
                                        })
                     }
                     }
@@ -1796,8 +1822,7 @@ struct PhotosBrowserView: View {
                                        onTap: { play(asset, in: filteredHiddenAssets) },
                                        onLongPress: {
                                            menuAsset = asset
-                                           menuAssetIsHidden =
-                                               asset.isHidden
+                                           menuAssetIsHidden = true
                                        })
                     }
                 }
@@ -1835,9 +1860,30 @@ struct PhotosBrowserView: View {
         }.count
     }
 
+    private var defaultHiddenCategorySelection: String {
+        hiddenCategories.first?.id.uuidString
+            ?? Self.uncategorizedSelection
+    }
+
+    /// Keep selection on a visible chip: first
+    /// category by default, 未分类 when no category
+    /// exists, and fall back the same way when the
+    /// selected category is deleted.
+    private func normalizeHiddenCategorySelection() {
+        guard let selected = selectedHiddenCategory,
+              selected == Self.uncategorizedSelection
+                || hiddenCategories.contains(
+                    where: { $0.id.uuidString == selected })
+        else {
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
+            return
+        }
+    }
+
     private var filteredHiddenAssets: [PHAsset] {
-        guard let selected = selectedHiddenCategory
-        else { return hiddenAssets }
+        let selected = selectedHiddenCategory
+            ?? defaultHiddenCategorySelection
         if selected == Self.uncategorizedSelection {
             return hiddenAssets.filter {
                 validCategoryIDs(for: $0).isEmpty
@@ -1852,12 +1898,6 @@ struct PhotosBrowserView: View {
     private var hiddenCategoryBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                hiddenCategoryChip(
-                    title: "全部",
-                    count: hiddenAssets.count,
-                    selected: selectedHiddenCategory == nil) {
-                    selectedHiddenCategory = nil
-                }
                 hiddenCategoryChip(
                     title: "未分类",
                     count: uncategorizedHiddenCount,
@@ -2045,7 +2085,7 @@ struct PhotosBrowserView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        categoryPickerAsset = nil
+                        activeAlbumCategorySheet = nil
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -2072,24 +2112,42 @@ struct PhotosBrowserView: View {
         return NavigationStack {
             List {
                 Section {
-                    if !moveDestinationIsHidden {
-                        Button {
+                    Button {
+                        if moveDestinationIsHidden {
+                            moveHiddenAssetToUncategorized()
+                        } else {
                             moveToDestination(nil)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "eye.slash")
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "tray")
+                                .foregroundStyle(
+                                    Color.accentColor)
+                            Text(moveDestinationIsHidden
+                                 ? "未分类"
+                                 : "隐藏相册（未分类）")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if moveDestinationIsHidden
+                                && currentIDs.isEmpty {
+                                Text("当前")
+                                    .font(.footnote)
                                     .foregroundStyle(
                                         Color.accentColor)
-                                Text("隐藏相册（未分类）")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text("\(uncategorizedHiddenCount)")
-                                    .foregroundStyle(.secondary)
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline
+                                        .weight(.semibold))
+                                    .foregroundStyle(
+                                        Color.accentColor)
                             }
-                            .contentShape(Rectangle())
+                            Text("\(uncategorizedHiddenCount)")
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("未分类")
                     ForEach(hiddenCategories) { category in
                         let id = category.id.uuidString
                         Button {
@@ -2125,6 +2183,7 @@ struct PhotosBrowserView: View {
                                 Text("\(hiddenCategoryCount(category))")
                                     .foregroundStyle(.secondary)
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2154,6 +2213,7 @@ struct PhotosBrowserView: View {
                                     .foregroundStyle(.primary)
                                 Spacer()
                             }
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -2193,7 +2253,7 @@ struct PhotosBrowserView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        moveDestinationAsset = nil
+                        activeAlbumCategorySheet = nil
                     }
                 }
             }
@@ -2292,7 +2352,8 @@ struct PhotosBrowserView: View {
         suppressOriginalWatermark(forAssetIDs: affected)
         syncWatermarks(forAssetIDs: affected)
         if selectedHiddenCategory == id {
-            selectedHiddenCategory = nil
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
         }
         AppLog.write("photos",
             "hidden category deleted total=\(hiddenCategories.count)")
@@ -2307,6 +2368,9 @@ struct PhotosBrowserView: View {
             categoryPickerNewDraft = ""
             categoryPickerError = ""
             categoryPickerAsset = asset
+            activeAlbumCategorySheet = .categoryPicker
+            AppLog.write("photos",
+                "category picker presented categories=\(hiddenCategories.count)")
         }
         // The picker lists category names, so with
         // the Face ID lock on it needs the same
@@ -2345,7 +2409,7 @@ struct PhotosBrowserView: View {
             clearWatermarkSuppression(for: asset)
         }
         syncWatermark(for: asset)
-        categoryPickerAsset = nil
+        activeAlbumCategorySheet = nil
         AppLog.write("photos",
             "asset categories saved count=\(ordered.count)")
         showStatus(ordered.isEmpty
@@ -2361,6 +2425,9 @@ struct PhotosBrowserView: View {
             moveDestinationNewDraft = ""
             moveDestinationError = ""
             moveDestinationAsset = asset
+            activeAlbumCategorySheet = .moveDestination
+            AppLog.write("photos",
+                "move destination presented hidden=\(isHidden) categories=\(hiddenCategories.count)")
         }
         // The sheet lists category names, so with the
         // Face ID lock on it needs the same
@@ -2408,7 +2475,7 @@ struct PhotosBrowserView: View {
         _ category: HiddenAlbumCategory?) {
         guard let asset = moveDestinationAsset,
               !moveDestinationIsHidden else { return }
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         setHidden(
             asset, hidden: true,
             successStatus: category.map {
@@ -2429,10 +2496,21 @@ struct PhotosBrowserView: View {
         _ asset: PHAsset, to category: HiddenAlbumCategory) {
         setMoveRelation(asset,
                         categoryID: category.id.uuidString)
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         AppLog.write("photos",
             "asset moved destination categorized=true")
         showStatus("已移动到「\(category.name)」")
+    }
+
+    /// Hidden -> 未分类: relation only, stays hidden.
+    private func moveHiddenAssetToUncategorized() {
+        guard let asset = moveDestinationAsset,
+              moveDestinationIsHidden else { return }
+        setMoveRelation(asset, categoryID: nil)
+        activeAlbumCategorySheet = nil
+        AppLog.write("photos",
+            "asset moved destination categorized=false")
+        showStatus("已移动到未分类")
     }
 
     /// Hidden -> main album. Relations are kept, so
@@ -2440,7 +2518,7 @@ struct PhotosBrowserView: View {
     private func moveOutOfHidden() {
         guard let asset = moveDestinationAsset,
               moveDestinationIsHidden else { return }
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         setHidden(asset, hidden: false,
                   successStatus: "已移出隐藏相册")
     }
@@ -2456,7 +2534,7 @@ struct PhotosBrowserView: View {
         if moveDestinationIsHidden {
             moveHiddenAsset(asset, to: category)
         } else {
-            moveDestinationAsset = nil
+            activeAlbumCategorySheet = nil
             setHidden(
                 asset, hidden: true,
                 successStatus: "已移动到「\(category.name)」",
@@ -2492,7 +2570,8 @@ struct PhotosBrowserView: View {
             hiddenCategoryRelations)
         syncWatermarks(forAssetIDs: affected)
         if selectedHiddenCategory == id {
-            selectedHiddenCategory = nil
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
         }
     }
 

@@ -1820,6 +1820,23 @@ final class TapBox {
     /// old speech (log 2026-12-25 lag 10.2/8.8s).
     var onPacingCatchup: ((Double) -> Void)?
     private var catchupDropped = 0
+    /// Picture frozen (stall) or user-paused: hold PCM
+    /// release so subtitles cannot walk ahead of a
+    /// stuck picture (build 83). Seek-boost wall-clock
+    /// estimate is also gated by this.
+    private var pictureHeld = false
+    func setPictureHeld(_ held: Bool) {
+        pacingLock.lock()
+        let changed = pictureHeld != held
+        pictureHeld = held
+        let releasable = held ? [] : collectReleasableLocked()
+        if !held { ensurePacingTimerLocked() }
+        pacingLock.unlock()
+        if changed {
+            AppLog.write("subtitle", "pcm pacing picture held=\(held)")
+        }
+        for item in releasable { deliver(item.buffer, stamp: item.start) }
+    }
     private var lastCatchupAt = Date.distantPast
     private var lastEnergyReport = Date.distantPast
     private var sawBuffer = false
@@ -1913,6 +1930,7 @@ final class TapBox {
         pacingReceived = 0
         pacingDropped = 0
         catchupDropped = 0
+        pictureHeld = false
         sawBuffer = false
         pacingTimer?.cancel(); pacingTimer = nil
         pacingLock.unlock()
@@ -2041,6 +2059,7 @@ final class TapBox {
     /// Caller holds pacingLock.
     private func collectReleasableLocked()
         -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
+        if pictureHeld { return [] }
         var clock = clockProvider?() ?? .infinity
         // Discontinuity clamp (build 42): see clockAnchor.
         // Rate is at most 2x, so natural advance between
@@ -5553,6 +5572,13 @@ struct LivePlayerView: View {
     @State private var duration: Double = 0
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
+    /// One endScrub per drag/jump session; duration
+    /// frozen at drag start so preview/end targets
+    /// cannot drift when VLC reports length late.
+    @State private var scrubSessionActive = false
+    @State private var scrubDuration: Double = 0
+    @State private var pictureStalled = false
+    @State private var stallHintAt = Date.distantPast
     @State private var wasPlayingBeforeScrub = false
     @State private var wasSubtitleEnabledBeforeScrub = false
     @State private var seekGeneration = 0
@@ -6829,6 +6855,31 @@ struct LivePlayerView: View {
                         .padding(12)
                         .background(.black.opacity(PlayerChrome.overlayOpacity), in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 24).padding(.bottom, bottomInset + PlayerChrome.errorBottom)
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+            }
+            if pictureStalled, effectiveQuality == "original",
+               isServerItem(item) {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        Text("原画卡顿，字幕已暂停推进")
+                            .font(.footnote).foregroundColor(.white)
+                        Button("切 720p") {
+                            tapHaptic()
+                            pictureStalled = false
+                            switchQuality("720")
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color(red: 0.96, green: 0.71, blue: 0.01),
+                                    in: Capsule())
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.black.opacity(PlayerChrome.overlayOpacity),
+                                in: Capsule())
+                    .padding(.bottom, bottomInset + PlayerChrome.errorBottom + 44)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
             }
@@ -11593,7 +11644,19 @@ struct LivePlayerView: View {
             guard engine?.avUnsupported == true, !scrubbing,
                   !vlcFallbackToAV else { return }
             if vlcTime.isFinite { current = vlcTime }
-            isPlaying = vlcPlaying
+            // UI play/pause mirrors USER intent, never
+            // VLC's transient .playing-while-buffering:
+            // the tick used to flip isPlaying back true
+            // after a pause tap, so pause looked dead
+            // and every tap re-paused (build 83).
+            isPlaying = engine?.userWantsPlaying ?? vlcPlaying
+        }
+        vlcEngine.onPictureStall = { stalled, at in
+            pictureStalled = stalled
+            if stalled {
+                stallHintAt = Date()
+                AppLog.write("player", "picture stall hint at=\(String(format: "%.1f", at))")
+            }
         }
         vlcEngine.onFailed = {
             // AVPlayer cannot open this format at all: falling
@@ -11686,6 +11749,7 @@ struct LivePlayerView: View {
             resolvePhotoItem(at: index)
             return
         }
+        pictureStalled = false
         // Build 83 (Scott): manual language pick survives
         // swipe/episode change for the whole player session
         // (log 2026-12-25: manual ja lost on swipe, probe
@@ -11988,7 +12052,7 @@ struct LivePlayerView: View {
     /// dragging, endScrub on release.
     private var scrubBar: some View {
         GeometryReader { geo in
-            let total = max(duration, 1)
+            let total = max(scrubbing && scrubDuration > 0 ? scrubDuration : duration, 1)
             let value = min(max(scrubbing ? scrubValue : current, 0), total)
             let fraction = CGFloat(value / total)
             ZStack(alignment: .leading) {
@@ -12042,6 +12106,8 @@ struct LivePlayerView: View {
             AppLog.write("subtitle", "scrub begin deduped (same target <600ms, recognizer kept)")
         }
         scrubbing = true
+        scrubSessionActive = true
+        scrubDuration = max(duration, current, 1)
         previewSeekWork?.cancel(); previewSeekWork = nil
         lastPreviewSeek = .distantPast
         lastPreviewSeekTarget = current
@@ -12146,6 +12212,14 @@ struct LivePlayerView: View {
         }
     }
     private func endScrub() {
+        // Release fires once per drag/jump session:
+        // duplicate onEnded / jump re-entry must not
+        // issue a second full seek at the same target.
+        guard scrubSessionActive else {
+            AppLog.write("player", "seek end ignored reason=no-active-scrub-session target=\(String(format: "%.1f", scrubValue))")
+            return
+        }
+        scrubSessionActive = false
         previewSeekWork?.cancel(); previewSeekWork = nil
         scrubbing = false
         vlcEngine.alignmentSuspended = false
@@ -12285,6 +12359,8 @@ struct LivePlayerView: View {
         wasPlayingBeforeScrub = useVLC
             ? vlcEngine.userWantsPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
+        scrubSessionActive = true
+        scrubDuration = max(duration, target, 1)
         scrubValue = target
         seekFeedbackSeq += 1
         let seq = seekFeedbackSeq
@@ -12484,10 +12560,22 @@ struct LivePlayerView: View {
         if useVLC {
             // Single engine: only VLC plays/pauses; AV stays
             // paused+muted so the two never sound together.
+            // Toggle from user INTENT (engine), not the
+            // isPlaying mirror: during a stall VLC still
+            // reports playing and the mirror lagged, so
+            // pause taps re-paused instead of toggling.
             player.pause(); player.isMuted = true; player.volume = 0
-            let target = !isPlaying
+            let target = scrubbing ? !wasPlayingBeforeScrub
+                : !vlcEngine.userWantsPlaying
+            if scrubbing { wasPlayingBeforeScrub = target }
             _isPlaying.wrappedValue = target
-            vlcEngine.setUserPlaying(target)
+            // Mid-drag: only record intent for release;
+            // playing now would fight preview seeks.
+            // Pause still applies immediately.
+            if !scrubbing || !target {
+                vlcEngine.setUserPlaying(target)
+            }
+            AppLog.write("player", "toggle play target=\(target) scrubbing=\(scrubbing) stalled=\(pictureStalled)")
             return
         }
         if player.rate > 0 {
