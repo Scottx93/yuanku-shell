@@ -6357,7 +6357,7 @@ struct LivePlayerView: View {
         GeometryReader { proxy in
         let topInset = proxy.safeAreaInsets.top
         let bottomInset = proxy.safeAreaInsets.bottom
-        let isLandscape = proxy.size.width > proxy.size.height
+        let isLandscape = proxy.size.width > UIScreen.main.bounds.height
         let subtitleBottom = showControls && isLandscape
             ? PlayerChrome.subtitleAboveControlsLandscape
             : bottomInset + (showControls
@@ -6413,7 +6413,7 @@ struct LivePlayerView: View {
                                   !controlsLocked else { return }
                             let maxX = proxy.size.width
                                 * (pinchScale - 1) / 2
-                            let maxY = proxy.size.height
+                            let maxY = UIScreen.main.bounds.height
                                 * (pinchScale - 1) / 2
                             pinchOffset = CGSize(
                                 width: min(max(pinchLastOffset.width
@@ -6714,7 +6714,7 @@ struct LivePlayerView: View {
                         Ellipse()
                             .fill(.white.opacity(0.16))
                             .frame(width: proxy.size.width * 0.66,
-                                   height: proxy.size.height * 0.92)
+                                   height: UIScreen.main.bounds.height * 0.92)
                             .offset(x: seekFeedbackForward
                                     ? proxy.size.width * 0.16
                                     : -proxy.size.width * 0.16)
@@ -7143,7 +7143,7 @@ struct LivePlayerView: View {
         .simultaneousGesture(DragGesture(minimumDistance: 60).onEnded { v in
             guard !controlsLocked, !scrubbing, optionPanel == nil else { return }
             guard !(aspectMode == 3 && pinchScale > 1.01) else { return }
-            guard v.startLocation.y < proxy.size.height - 150 else { return }
+            guard v.startLocation.y < UIScreen.main.bounds.height - 150 else { return }
             guard abs(v.translation.height) > abs(v.translation.width) * 1.5,
                   abs(v.translation.height) > 60 else { return }
             AppLog.write("player", "swipe switch dy=\(Int(v.translation.height)) index=\(index)/\(items.count)")
