@@ -1170,6 +1170,40 @@ private enum AlbumAssetCache {
     static var addedDocs: [URL] = []
 }
 
+/// Keep-alive album session (Scott build 86: entering
+/// 相册 still flashed). NavigationLink push/pop
+/// recreates PhotosBrowserView and every @State in
+/// it, so first paint depended on cache re-seeding,
+/// display limits reset to 120, hidden/category
+/// selection reset and onAppear normalization moved
+/// chips. Flash-relevant state now lives in this
+/// shared session: re-entering paints the exact last
+/// grids/counts/expansion synchronously, reload only
+/// replaces grids whose ID order actually changed.
+private final class AlbumSession: ObservableObject {
+    static let shared = AlbumSession()
+    @Published var status: PHAuthorizationStatus =
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @Published var assets: [PHAsset] = AlbumAssetCache.visible
+    @Published var hiddenAssets: [PHAsset] =
+        AlbumAssetCache.hidden
+    @Published var hasLoaded = AlbumAssetCache.hasLoaded
+    @Published var loading = false
+    @Published var cachedVisibleCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedVisibleCount")
+    @Published var cachedHiddenCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedHiddenCount")
+    @Published var displayLimit = 120
+    @Published var hiddenDisplayLimit = 120
+    @Published var addedDocs: [URL] =
+        AlbumAssetCache.addedDocs
+    @Published var gridExpanded = true
+    @Published var hiddenExpanded = false
+    @Published var selectedCategory: String?
+}
+
 /// IDs this app itself hid. PhotoKit list fetches
 /// (includeHiddenAssets + smartAlbumAllHidden) can
 /// both return 0 for a video that is still hidden
@@ -1206,11 +1240,30 @@ private enum KnownHiddenAssets {
 /// suppress window stops the release tap playing.
 private struct AlbumPressModifier: ViewModifier {
     var onTap: () -> Void
-    var onLongPress: (() -> Void)?
+    /// Long-press reports the pressed cell's global
+    /// frame so the menu anchors at the finger/cell
+    /// instead of the screen bottom (Scott: 长按选项
+    /// 不跟手).
+    var onLongPress: ((CGRect) -> Void)?
     @State private var suppressTapUntil = Date.distantPast
+    @State private var cellFrame: CGRect = .zero
 
     func body(content: Content) -> some View {
         content
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            cellFrame =
+                                geo.frame(in: .global)
+                        }
+                        .onChange(
+                            of: geo.frame(in: .global)) {
+                            _, frame in
+                            cellFrame = frame
+                        }
+                }
+            }
             .contentShape(Rectangle())
             .onTapGesture {
                 guard Date() >= suppressTapUntil else {
@@ -1231,28 +1284,55 @@ private struct AlbumPressModifier: ViewModifier {
                             .notificationOccurred(.success)
                         AppLog.write("photos",
                             "album long press fired")
-                        onLongPress()
+                        onLongPress(cellFrame)
                     })
     }
 }
 
 struct PhotosBrowserView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
-    @State private var status: PHAuthorizationStatus =
-        PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    @State private var assets: [PHAsset] =
-        AlbumAssetCache.visible
-    @State private var albumHasLoaded =
-        AlbumAssetCache.hasLoaded
-    @State private var albumLoading = false
-    @State private var cachedVisibleCount =
-        UserDefaults.standard.integer(
-            forKey: "yuanku.albumCachedVisibleCount")
-    @State private var cachedHiddenCount =
-        UserDefaults.standard.integer(
-            forKey: "yuanku.albumCachedHiddenCount")
-    @State private var albumDisplayLimit = 120
-    @State private var hiddenDisplayLimit = 120
+    /// Keep-alive session: grids/counts/expansion
+    /// survive push/pop, first paint is synchronous.
+    @ObservedObject private var session =
+        AlbumSession.shared
+    private var status: PHAuthorizationStatus {
+        get { session.status }
+        nonmutating set { session.status = newValue }
+    }
+    private var assets: [PHAsset] {
+        get { session.assets }
+        nonmutating set { session.assets = newValue }
+    }
+    private var albumHasLoaded: Bool {
+        get { session.hasLoaded }
+        nonmutating set { session.hasLoaded = newValue }
+    }
+    private var albumLoading: Bool {
+        get { session.loading }
+        nonmutating set { session.loading = newValue }
+    }
+    private var cachedVisibleCount: Int {
+        get { session.cachedVisibleCount }
+        nonmutating set {
+            session.cachedVisibleCount = newValue
+        }
+    }
+    private var cachedHiddenCount: Int {
+        get { session.cachedHiddenCount }
+        nonmutating set {
+            session.cachedHiddenCount = newValue
+        }
+    }
+    private var albumDisplayLimit: Int {
+        get { session.displayLimit }
+        nonmutating set { session.displayLimit = newValue }
+    }
+    private var hiddenDisplayLimit: Int {
+        get { session.hiddenDisplayLimit }
+        nonmutating set {
+            session.hiddenDisplayLimit = newValue
+        }
+    }
     @State private var loadingID: String?
     @State private var errorText = ""
     @State private var changeObserver: PhotosChangeObserver?
@@ -1282,7 +1362,10 @@ struct PhotosBrowserView: View {
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importingPicked = false
-    @State private var addedDocs: [URL] = AlbumAssetCache.addedDocs
+    private var addedDocs: [URL] {
+        get { session.addedDocs }
+        nonmutating set { session.addedDocs = newValue }
+    }
     @State private var statusSeq = 0
     @State private var pendingDeleteAdded: URL?
     // Build 76: rename + transfer-to-server from the
@@ -1321,13 +1404,18 @@ struct PhotosBrowserView: View {
     // expanded; the header can still collapse it.
     // Added list remains first when present. Hidden
     // album stays collapsed separately for privacy.
-    @State private var albumGridExpanded = true
+    private var albumGridExpanded: Bool {
+        get { session.gridExpanded }
+        nonmutating set { session.gridExpanded = newValue }
+    }
     // Build 81 (Scott 2026-12-25 「相册能访问隐藏相册吗」
     // 「增加」): hidden smart album, full access only,
     // collapsed entry below the album grid; optional
     // Face ID lock before expanding.
-    @State private var hiddenAssets: [PHAsset] =
-        AlbumAssetCache.hidden
+    private var hiddenAssets: [PHAsset] {
+        get { session.hiddenAssets }
+        nonmutating set { session.hiddenAssets = newValue }
+    }
     // Build 83: PhotoKit hide/unhide can succeed while
     // the smartAlbumAllHidden fetch still returns 0
     // (Scott log 2026-12-25 17:44: hide success, then
@@ -1342,7 +1430,10 @@ struct PhotosBrowserView: View {
     @State private var knownHiddenAssetIDs:
         Set<String> = KnownHiddenAssets.load()
     @State private var reloadGeneration = 0
-    @State private var hiddenExpanded = false
+    private var hiddenExpanded: Bool {
+        get { session.hiddenExpanded }
+        nonmutating set { session.hiddenExpanded = newValue }
+    }
     @State private var hiddenUnlocked = false
     @AppStorage("yuanku.hiddenAlbumFaceIDLock")
     private var hiddenFaceIDLock = false
@@ -1363,7 +1454,15 @@ struct PhotosBrowserView: View {
     @State private var hiddenCategoryRelations:
         [String: [String]] =
         HiddenAlbumCategories.loadRelations()
-    @State private var selectedHiddenCategory: String?
+    private var selectedHiddenCategory: String? {
+        get { session.selectedCategory }
+        nonmutating set {
+            session.selectedCategory = newValue
+        }
+    }
+    /// Global frame of the long-pressed cell; menus
+    /// and their move/category sub-panels anchor here.
+    @State private var menuAnchor: CGRect = .zero
     @State private var activeAlbumCategorySheet:
         AlbumCategorySheet?
     @State private var creatingCategory = false
@@ -1413,6 +1512,10 @@ struct PhotosBrowserView: View {
         }
         .listStyle(.plain)
         .transaction { $0.animation = nil }
+        .animation(nil, value: albumGridExpanded)
+        .animation(nil, value: hiddenExpanded)
+        .animation(nil, value: assets.count)
+        .animation(nil, value: hiddenAssets.count)
         // Clear the floating tab bar (+ prominent circle)
         // so the last rows/grid row are never under it.
         .contentMargins(.bottom, 128, for: .scrollContent)
@@ -1436,130 +1539,6 @@ struct PhotosBrowserView: View {
         // page -- the toolbar "+" at top right. No
         // empty-state add button, no grid trailing + tile,
         // no added-list trailing + row.
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuAdded != nil },
-                set: { if !$0 { menuAdded = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let doc = menuAdded else { return }
-                renameDraft = doc.deletingPathExtension()
-                    .lastPathComponent
-                menuAdded = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameAdded = doc
-                }
-            } label: {
-                Label("重命名", systemImage: "pencil")
-            }
-            Button(role: .destructive) {
-                guard let doc = menuAdded else { return }
-                menuAdded = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingDeleteAdded = doc
-                }
-            } label: {
-                Label("删除文件", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuAdded = nil }
-        } message: { EmptyView() }
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuAsset != nil },
-                set: { if !$0 { menuAsset = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let asset = menuAsset else { return }
-                assetRenameDraft = displayName(for: asset)
-                    ?? AlbumAssetDisplayNames
-                        .parse(originalStem(for: asset)).base
-                menuAsset = nil
-                // Let the bottom menu finish dismissing
-                // before the alert, same as added rename.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameAsset = asset
-                }
-            } label: {
-                Label("重命名", systemImage: "pencil")
-            }
-            Button {
-                guard let asset = menuAsset else { return }
-                let isHidden = menuAssetIsHidden
-                menuAsset = nil
-                // Same 0.35s dismissal chain as rename /
-                // 设置分类 so the destination sheet is
-                // never swallowed by the bottom menu.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    openMoveDestination(asset,
-                                        isHidden: isHidden)
-                }
-            } label: {
-                Label("移动到…", systemImage: "folder")
-            }
-            Button {
-                guard let asset = menuAsset else { return }
-                menuAsset = nil
-                // Let the bottom menu finish dismissing
-                // before the sheet, same 0.35s chain as
-                // rename, so they never swallow each
-                // other. Setting categories on a main-
-                // album video does not hide it; the
-                // relations apply when it is moved to
-                // Hidden later.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    openCategoryPicker(asset)
-                }
-            } label: {
-                Label("设置分类", systemImage: "tag")
-            }
-            Button(role: .destructive) {
-                guard let asset = menuAsset else { return }
-                menuAsset = nil
-                delete(asset)
-            } label: {
-                Label("删除原视频", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuAsset = nil }
-        } message: { EmptyView() }
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuCategory != nil },
-                set: { if !$0 { menuCategory = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let category = menuCategory else { return }
-                categoryRenameDraft = category.name
-                menuCategory = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameCategory = category
-                }
-            } label: {
-                Label("重命名分类", systemImage: "pencil")
-            }
-            Button(role: .destructive) {
-                guard let category = menuCategory else { return }
-                menuCategory = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingDeleteCategory = category
-                }
-            } label: {
-                Label("删除分类", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuCategory = nil }
-        } message: { EmptyView() }
         .bottomConfirmationDialog("删除分类？",
             isPresented: Binding(
                 get: { pendingDeleteCategory != nil },
@@ -1633,7 +1612,12 @@ struct PhotosBrowserView: View {
             refreshAddedDocs()
         }
         .onDisappear {
-            hiddenExpanded = false
+            // Keep-alive: expansion/selection survive
+            // leaving. Only the Face ID lock re-collapses
+            // hidden for privacy; without the lock the
+            // section stays as the user left it (no
+            // re-entry jump/flash).
+            if hiddenFaceIDLock { hiddenExpanded = false }
             hiddenUnlocked = false
             creatingCategory = false
             menuCategory = nil
@@ -1684,11 +1668,121 @@ struct PhotosBrowserView: View {
     /// colours must match; global option style).
     @ViewBuilder
     private var albumOptionOverlay: some View {
-        if let sheet = activeAlbumCategorySheet {
+        if let asset = menuAsset {
+            // Long-press menu anchored at the pressed
+            // cell (flips above/below at edges), same
+            // frosted option style; move/category
+            // sub-panels reuse the same anchor.
+            FloatingPanel(
+                title: "视频选项",
+                maxWidth: 320,
+                preferredContentHeight: 232,
+                pointAnchor: menuAnchor,
+                onClose: { menuAsset = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "重命名") {
+                        assetRenameDraft =
+                            displayName(for: asset)
+                            ?? AlbumAssetDisplayNames
+                                .parse(originalStem(
+                                    for: asset)).base
+                        menuAsset = nil
+                        pendingRenameAsset = asset
+                    }
+                    OptionPanelRow(icon: "folder",
+                                   title: "移动到…") {
+                        let isHidden = menuAssetIsHidden
+                        menuAsset = nil
+                        openMoveDestination(
+                            asset, isHidden: isHidden)
+                    }
+                    OptionPanelRow(icon: "tag",
+                                   title: "设置分类") {
+                        menuAsset = nil
+                        openCategoryPicker(asset)
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除原视频",
+                                   destructive: true) {
+                        menuAsset = nil
+                        delete(asset)
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuAsset = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let doc = menuAdded {
+            FloatingPanel(
+                title: "视频选项",
+                maxWidth: 320,
+                preferredContentHeight: 144,
+                pointAnchor: menuAnchor,
+                onClose: { menuAdded = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "重命名") {
+                        renameDraft = doc
+                            .deletingPathExtension()
+                            .lastPathComponent
+                        menuAdded = nil
+                        pendingRenameAdded = doc
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除文件",
+                                   destructive: true) {
+                        menuAdded = nil
+                        pendingDeleteAdded = doc
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuAdded = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let category = menuCategory {
+            FloatingPanel(
+                title: "分类选项",
+                maxWidth: 320,
+                preferredContentHeight: 144,
+                pointAnchor: menuAnchor,
+                onClose: { menuCategory = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "重命名分类") {
+                        categoryRenameDraft = category.name
+                        menuCategory = nil
+                        pendingRenameCategory = category
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除分类",
+                                   destructive: true) {
+                        menuCategory = nil
+                        pendingDeleteCategory = category
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuCategory = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let sheet = activeAlbumCategorySheet {
             FloatingPanel(
                 title: sheet == .categoryPicker
                     ? "设置分类" : "移动到",
-                bottomPadding: 24,
+                maxWidth: 360,
+                preferredContentHeight: min(
+                    460, 176 + CGFloat(
+                        hiddenCategories.count) * 50),
+                pointAnchor: menuAnchor,
                 onClose: {
                     activeAlbumCategorySheet = nil
                     categoryPickerAsset = nil
@@ -1764,8 +1858,9 @@ struct PhotosBrowserView: View {
         text: Binding<String>, message: String,
         onCancel: @escaping () -> Void,
         onSave: @escaping () -> Void) -> some View {
-        FloatingPanel(title: title, bottomPadding: 24,
+        FloatingPanel(title: title, maxWidth: 360,
                       preferredContentHeight: 216,
+                      pointAnchor: menuAnchor,
                       onClose: onCancel) {
             VStack(alignment: .leading, spacing: 10) {
                 TextField(placeholder, text: text)
@@ -1900,7 +1995,8 @@ struct PhotosBrowserView: View {
                                        displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
                                        onTap: { play(asset, in: assets) },
-                                       onLongPress: {
+                                       onLongPress: { frame in
+                                           menuAnchor = frame
                                            menuAsset = asset
                                            // Grid context, not
                                            // asset.isHidden: a
@@ -2031,7 +2127,8 @@ struct PhotosBrowserView: View {
                                        displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
                                        onTap: { play(asset, in: filteredHiddenAssets) },
-                                       onLongPress: {
+                                       onLongPress: { frame in
+                                           menuAnchor = frame
                                            menuAsset = asset
                                            menuAssetIsHidden = true
                                        })
@@ -2133,7 +2230,8 @@ struct PhotosBrowserView: View {
                         count: hiddenCategoryCount(category),
                         selected: selectedHiddenCategory
                             == category.id.uuidString,
-                        onLongPress: {
+                        onLongPress: { frame in
+                            menuAnchor = frame
                             menuCategory = category
                         }) {
                         selectedHiddenCategory =
@@ -2168,7 +2266,7 @@ struct PhotosBrowserView: View {
 
     private func hiddenCategoryChip(
         title: String, count: Int, selected: Bool,
-        onLongPress: (() -> Void)? = nil,
+        onLongPress: ((CGRect) -> Void)? = nil,
         action: @escaping () -> Void) -> some View {
         HStack(spacing: 5) {
             Text(title)
@@ -2754,7 +2852,10 @@ struct PhotosBrowserView: View {
                             PlaylistItem(url: $0,
                                          title: $0.lastPathComponent)
                         })
-                    }, onLongPress: { menuAdded = doc })
+                    }, onLongPress: { frame in
+                        menuAnchor = frame
+                        menuAdded = doc
+                    })
                     .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                               bottom: 6, trailing: 16))
                     .listRowBackground(Color.clear)
@@ -3055,10 +3156,14 @@ struct PhotosBrowserView: View {
             != hiddenResult.map(\.localIdentifier) {
             hiddenAssets = hiddenResult
         }
-        albumHasLoaded = true
-        albumLoading = false
-        cachedVisibleCount = visibleResult.count
-        cachedHiddenCount = hiddenResult.count
+        if !albumHasLoaded { albumHasLoaded = true }
+        if albumLoading { albumLoading = false }
+        if cachedVisibleCount != visibleResult.count {
+            cachedVisibleCount = visibleResult.count
+        }
+        if cachedHiddenCount != hiddenResult.count {
+            cachedHiddenCount = hiddenResult.count
+        }
         AlbumAssetCache.visible = visibleResult
         AlbumAssetCache.hidden = hiddenResult
         AlbumAssetCache.hasLoaded = true
@@ -3078,7 +3183,12 @@ struct PhotosBrowserView: View {
             albumLoading = false
             return
         }
-        albumLoading = true
+        // Background reload over a painted grid must
+        // not toggle loading UI (entry flash): only a
+        // genuinely empty first load shows progress.
+        if assets.isEmpty && !albumHasLoaded {
+            albumLoading = true
+        }
         reloadGeneration += 1
         let generation = reloadGeneration
         let stemSnapshot = originalStemCache
@@ -3096,11 +3206,13 @@ struct PhotosBrowserView: View {
         // so a later visible fetch cannot prune it.
         let freshRelations =
             HiddenAlbumCategories.loadRelations()
-        if !freshRelations.isEmpty {
+        if !freshRelations.isEmpty,
+           freshRelations != hiddenCategoryRelations {
             hiddenCategoryRelations = freshRelations
         }
         let freshNames = AlbumAssetDisplayNames.load()
-        if !freshNames.isEmpty {
+        if !freshNames.isEmpty,
+           freshNames != assetDisplayNames {
             assetDisplayNames = freshNames
         }
         var knownIDSnapshot = knownHiddenAssetIDs
@@ -3114,7 +3226,9 @@ struct PhotosBrowserView: View {
             watermarkIDs.insert(id)
         }
         knownIDSnapshot.formUnion(watermarkIDs)
-        knownHiddenAssetIDs = knownIDSnapshot
+        if knownIDSnapshot != knownHiddenAssetIDs {
+            knownHiddenAssetIDs = knownIDSnapshot
+        }
         KnownHiddenAssets.save(knownHiddenAssetIDs)
         AppLog.write("photos",
             "known hidden snapshot total=\(knownIDSnapshot.count) relations=\(relationIDs.count) watermarks=\(watermarkIDs.count)")
@@ -3838,7 +3952,7 @@ struct PhotosBrowserView: View {
 private struct AddedVideoRow: View {
     var doc: URL
     var onTap: () -> Void
-    var onLongPress: () -> Void = {}
+    var onLongPress: (CGRect) -> Void = { _ in }
     @State private var durationSeconds: Double?
 
     private var infoText: String {
@@ -3913,6 +4027,24 @@ private struct AddedVideoThumbnail: View {
     var durationBinding: Binding<Double?>? = nil
     @State private var thumb: UIImage?
     @State private var durationSeconds: Double?
+    init(url: URL, aspect: CGFloat = 1,
+         durationBinding: Binding<Double?>? = nil) {
+        self.url = url
+        self.aspect = aspect
+        self.durationBinding = durationBinding
+        // Synchronous memory hit on first frame: no
+        // placeholder -> image flash on re-entry.
+        let v = try? url.resourceValues(
+            forKeys: [.fileSizeKey,
+                      .contentModificationDateKey])
+        let key = "\(url.path)|\(v?.fileSize ?? 0)|\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+            as NSString
+        _thumb = State(initialValue:
+            Self.cache.object(forKey: key))
+        _durationSeconds = State(initialValue:
+            Self.durationCache.object(forKey: key)?
+                .doubleValue)
+    }
     private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 120
@@ -4059,13 +4191,13 @@ private struct PhotoAssetCell: View {
     var displayName: String? = nil
     var loading: Bool
     var onTap: () -> Void
-    var onLongPress: () -> Void = {}
+    var onLongPress: (CGRect) -> Void = { _ in }
     @State private var thumb: UIImage?
     @State private var requestID: PHImageRequestID?
     @Environment(\.colorScheme) private var colorScheme
     init(asset: PHAsset, displayName: String? = nil,
          loading: Bool, onTap: @escaping () -> Void,
-         onLongPress: @escaping () -> Void = {}) {
+         onLongPress: @escaping (CGRect) -> Void = { _ in }) {
         self.asset = asset
         self.displayName = displayName
         self.loading = loading
@@ -4076,7 +4208,16 @@ private struct PhotoAssetCell: View {
     }
     /// Build 56: shared thumbnail cache so scrolling back
     /// does not re-request (and re-decode) every cell.
-    private static let cache = NSCache<NSString, UIImage>()
+    /// Sized to hold several screens of grid thumbs:
+    /// the default NSCache evicted under memory
+    /// pressure, so re-entering 相册 repainted
+    /// placeholders then images -- the entry flash.
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 600
+        c.totalCostLimit = 128 << 20
+        return c
+    }()
     /// Build 57: drop the cached thumbnail when a video is
     /// removed from the 源库 album list.
     static func evictThumbnail(id: String) {
@@ -4163,8 +4304,19 @@ private struct PhotoAssetCell: View {
                 guard let image else { return }
                 let degraded = (info?[PHImageResultIsDegradedKey]
                                 as? Bool) ?? false
+                // Cache degraded too (first paint on
+                // re-entry must hit memory synchronously,
+                // no placeholder); the full image
+                // replaces it when it lands.
+                let cost = Int(image.size.width
+                    * image.size.height
+                    * image.scale * image.scale * 4)
+                if !degraded
+                    || Self.cache.object(forKey: key) == nil {
+                    Self.cache.setObject(image, forKey: key,
+                                         cost: cost)
+                }
                 if !degraded {
-                    Self.cache.setObject(image, forKey: key)
                     AppLog.write("photos",
                         "thumbMs=\(Int(Date().timeIntervalSince(t0) * 1000))")
                 }

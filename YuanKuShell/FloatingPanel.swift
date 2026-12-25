@@ -176,6 +176,12 @@ struct FloatingPanel<Content: View>: View {
     /// 触发按钮的全局 frame：非零时面板底边浮在按钮
     /// 上方 8pt（选项就在手指上方），不用固定底距。
     var anchorFrame: CGRect = .zero
+    /// Long-press anchor (album cell / finger): panel
+    /// floats beside the pressed cell, flipping above/
+    /// below at screen edges and clamping horizontally
+    /// so it never leaves the screen or covers the
+    /// finger. Zero = legacy bottom/top anchoring.
+    var pointAnchor: CGRect = .zero
     /// 浮现 scale 锚点（朝向触发按钮，bottomTrailing
     /// 附近）；仅 trailingAnchored 时用。
     var transitionAnchor: UnitPoint = .bottomTrailing
@@ -293,7 +299,44 @@ struct FloatingPanel<Content: View>: View {
                               - geo.frame(in: .global).minY + 6,
                           56),
                       geo.size.height * 0.35)
-            ZStack(alignment: topAnchored
+            let pointAnchored = pointAnchor != .zero
+                && !fullScreen && !expandable
+            let panelWidth = pointAnchored
+                ? min(maxWidth, geo.size.width * 0.82)
+                : lerp(min(maxWidth,
+                           geo.size.width * widthFraction),
+                       geo.size.width)
+            let rawContentH = contentHeight(
+                geo: geo,
+                anchoredBottom: topAnchored || pointAnchored
+                    ? 0 : anchoredBottom,
+                anchoredTop: pointAnchored ? 0 : anchoredTop)
+            let panelHeight = min(rawContentH + 56,
+                                  geo.size.height - 96)
+            let contentH = pointAnchored
+                ? max(80, panelHeight - 56) : rawContentH
+            let globalOriginY = geo.frame(in: .global).minY
+            let anchorMinY = pointAnchor.minY - globalOriginY
+            let anchorMaxY = pointAnchor.maxY - globalOriginY
+            let panelX = min(
+                max(pointAnchor.midX
+                    - geo.frame(in: .global).minX
+                    - panelWidth / 2, 12),
+                max(12, geo.size.width - panelWidth - 12))
+            let aboveY = anchorMinY - panelHeight - 8
+            let belowY = anchorMaxY + 8
+            let panelY = aboveY >= geo.safeAreaInsets.top + 8
+                ? aboveY
+                : min(belowY,
+                      max(geo.safeAreaInsets.top + 8,
+                          geo.size.height - panelHeight - 12))
+            let pointTransitionAnchor = UnitPoint(
+                x: min(1, max(0, (pointAnchor.midX
+                    - geo.frame(in: .global).minX
+                    - panelX) / max(panelWidth, 1))),
+                y: panelY < anchorMinY ? 1 : 0)
+            ZStack(alignment: pointAnchored ? .topLeading
+                    : topAnchored
                     ? (trailingAnchored ? .topTrailing : .top)
                     : (trailingAnchored
                        ? .bottomTrailing : .bottom)) {
@@ -362,19 +405,10 @@ struct FloatingPanel<Content: View>: View {
                         // content reflows with the panel
                         // instead of keeping an intrinsic
                         // wider width (overflow/jump).
-                        .frame(width: lerp(min(maxWidth,
-                                               geo.size.width
-                                                   * widthFraction),
-                                           geo.size.width))
-                        .frame(height: contentHeight(
-                            geo: geo,
-                            anchoredBottom: topAnchored
-                                ? 0 : anchoredBottom,
-                            anchoredTop: anchoredTop))
+                        .frame(width: panelWidth)
+                        .frame(height: contentH)
                 }
-                .frame(width: lerp(min(maxWidth,
-                                       geo.size.width * widthFraction),
-                                   geo.size.width))
+                .frame(width: panelWidth)
                 // Safe-area top padding inside the style
                 // so the full-screen solid background
                 // reaches the top edge, not just below it.
@@ -383,18 +417,28 @@ struct FloatingPanel<Content: View>: View {
                 .floatingPanelStyle(expandedProgress: progress)
                 .foregroundStyle(.primary)
                 .tint(AppTheme.accent)
-                .padding(.trailing, trailingAnchored
+                .padding(.trailing, pointAnchored ? 0
+                         : trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
-                .padding(.top, topAnchored ? anchoredTop : 0)
-                .padding(.bottom, fullScreen ? 0
+                .padding(.top, pointAnchored ? 0
+                         : topAnchored ? anchoredTop : 0)
+                .padding(.bottom, pointAnchored ? 0
+                         : fullScreen ? 0
                          : topAnchored ? 0
                          : keyboardHeight > 0
                          ? max(lerp(anchoredBottom, 0),
                                keyboardHeight
                                    - geo.safeAreaInsets.bottom + 12)
                          : lerp(anchoredBottom, 0))
-                .offset(y: pullDownExcess)
-                .transition(trailingAnchored || topAnchored
+                .offset(x: pointAnchored ? panelX : 0,
+                        y: pointAnchored ? panelY
+                            : pullDownExcess)
+                .transition(pointAnchored
+                    ? AnyTransition.scale(
+                        scale: 0.92,
+                        anchor: pointTransitionAnchor)
+                        .combined(with: .opacity)
+                    : trailingAnchored || topAnchored
                     ? AnyTransition.scale(
                         scale: 0.92,
                         anchor: topAnchored

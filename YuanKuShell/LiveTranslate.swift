@@ -1838,6 +1838,27 @@ final class TapBox {
     /// stuck picture (build 83). Seek-boost wall-clock
     /// estimate is also gated by this.
     private var pictureHeld = false
+    /// Last wall-clock moment audio actually advanced:
+    /// PCM accepted into pacing, or released to the
+    /// recognizer. VLCEngine reads this so a .playing
+    /// picture whose audio/subtitles are flowing is
+    /// never judged stalled just because VLC's raw
+    /// clock sits on the seek anchor (build 86 log:
+    /// raw pinned at 233.8/398.3 while pacing content
+    /// ran 10s ahead, yet stall recovery reloaded
+    /// repeatedly and made playback worse).
+    private let audioAdvanceLock = NSLock()
+    private var lastAudioAdvanceAt = Date.distantPast
+    func noteAudioAdvance() {
+        audioAdvanceLock.lock()
+        lastAudioAdvanceAt = Date()
+        audioAdvanceLock.unlock()
+    }
+    func audioAdvancingRecently(within seconds: Double) -> Bool {
+        audioAdvanceLock.lock()
+        defer { audioAdvanceLock.unlock() }
+        return Date().timeIntervalSince(lastAudioAdvanceAt) <= seconds
+    }
     func setPictureHeld(_ held: Bool) {
         pacingLock.lock()
         let changed = pictureHeld != held
@@ -1944,6 +1965,11 @@ final class TapBox {
         pacingDropped = 0
         catchupDropped = 0
         pictureHeld = false
+        // Old-position audio must not count as advancing
+        // at the new anchor.
+        audioAdvanceLock.lock()
+        lastAudioAdvanceAt = .distantPast
+        audioAdvanceLock.unlock()
         sawBuffer = false
         pacingTimer?.cancel(); pacingTimer = nil
         pacingLock.unlock()
@@ -2049,6 +2075,7 @@ final class TapBox {
     /// Deliver one released buffer to the handler, or into the
     /// opening-audio pending buffer while no handler is attached.
     private func deliver(_ buffer: AVAudioPCMBuffer, stamp: Double) {
+        noteAudioAdvance()
         deliveryLock.lock()
         pendingLock.lock()
         let handler = onBuffer
@@ -2392,6 +2419,7 @@ final class TapBox {
         pacingNextContent = end
         pacingQueue.append((buffer, start, end))
         pacingReceived += 1
+        noteAudioAdvance()
         if pacingReceived % 25 == 0 {
             let queueSec = (pacingQueue.last?.end ?? end)
                 - (pacingQueue.first?.start ?? end)
@@ -5644,6 +5672,8 @@ struct LivePlayerView: View {
     /// confirms the first frame (incl. after 480p
     /// downgrade reload). Never a bare black screen.
     @State private var pictureCoverShown = false
+    @State private var pictureCoverFailed = false
+    @State private var pictureCoverAnchor: Double = 0
     @State private var pictureCoverImage: UIImage? = nil
     /// Seek anchor (Scott 2026-12-25 拖动回弹/时间不对):
     /// after release the target is the clock until VLC
@@ -6778,29 +6808,102 @@ struct LivePlayerView: View {
                     .offset(pinchOffset)
                     .allowsHitTesting(false)
                 if pictureCoverShown {
+                    // Recovery cover: same cover blurred +
+                    // dark frosted backdrop, foreground
+                    // cover aspectFit at original ratio,
+                    // centred and small -- never stretched,
+                    // never cropped, never full-screen
+                    // poster (build 86 ratio feedback).
+                    // Card follows picture orientation:
+                    // landscape video -> wide card,
+                    // portrait -> tall card.
+                    let coverImg = pictureCoverImage
+                        ?? detailCoverImage
+                    let landscape = proxy.size.width
+                        > proxy.size.height
+                    let cardW = min(proxy.size.width * 0.62,
+                                    landscape ? 340 : 240)
+                    let cardH = min(proxy.size.height * 0.52,
+                                    landscape ? 220 : 340)
                     ZStack {
-                        Color.black
-                        if let img = pictureCoverImage
-                            ?? detailCoverImage {
+                        Color.black.opacity(0.45)
+                        if let img = coverImg {
                             Image(uiImage: img)
                                 .resizable()
                                 .scaledToFill()
+                                .frame(width: proxy.size.width,
+                                       height: proxy.size.height)
+                                .clipped()
+                                .blur(radius: 36)
+                                .opacity(0.55)
                         }
-                        VStack(spacing: 10) {
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .tint(.white)
-                            Text("正在恢复画面…")
-                                .font(.footnote)
-                                .foregroundColor(.white)
+                        VStack(spacing: 12) {
+                            if let img = coverImg {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: cardW - 32,
+                                           maxHeight: cardH)
+                                    .clipShape(RoundedRectangle(
+                                        cornerRadius: 14,
+                                        style: .continuous))
+                            }
+                            if pictureCoverFailed {
+                                Text("画面恢复失败")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.white)
+                                HStack(spacing: 10) {
+                                    Button("重试") {
+                                        pictureCoverFailed = false
+                                        vlcEngine.retryPictureCoverRecovery()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Color(red: 1, green: 0.62, blue: 0.04))
+                                    Button("切 480p") {
+                                        pictureCoverFailed = false
+                                        current = max(pictureCoverAnchor, 0.5)
+                                        seekAnchorFrom = current
+                                        seekAnchorTarget = current
+                                        if isServerItem(item) {
+                                            playerQuality = "480"
+                                            announce("已切 480p 恢复画面")
+                                            reloadPictureQuality("480")
+                                        } else {
+                                            vlcEngine.retryPictureCoverRecovery()
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.white)
+                                }
+                                .font(.footnote.weight(.semibold))
+                            } else {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .progressViewStyle(.circular)
+                                        .tint(.white)
+                                        .scaleEffect(0.85)
+                                    Text("正在恢复画面…")
+                                        .font(.footnote)
+                                        .foregroundColor(.white)
+                                }
+                            }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(.black.opacity(0.55),
-                                    in: Capsule())
+                        .padding(16)
+                        .frame(maxWidth: cardW)
+                        .background(.ultraThinMaterial.opacity(0.92),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 24,
+                                        style: .continuous))
+                        .overlay(RoundedRectangle(
+                            cornerRadius: 24, style: .continuous)
+                            .stroke(.white.opacity(0.14),
+                                    lineWidth: 1))
+                        .shadow(color: .black.opacity(0.35),
+                                radius: 18, y: 8)
                     }
+                    .frame(width: proxy.size.width,
+                           height: proxy.size.height)
                     .ignoresSafeArea()
-                    .allowsHitTesting(false)
                     .transition(.opacity)
                 }
             } else if let player {
@@ -11809,6 +11912,8 @@ struct LivePlayerView: View {
         }
         vlcEngine.onPictureCover = { shown, at in
             pictureCoverShown = shown
+            pictureCoverAnchor = at
+            if !shown { pictureCoverFailed = false }
             if shown, let rel = item.rel {
                 pictureCoverImage = nil
                 if let url = PersistentImageCache.shared
@@ -11828,6 +11933,13 @@ struct LivePlayerView: View {
                 }
             }
             AppLog.write("player", "picture cover shown=\(shown) at=\(String(format: "%.1f", at))")
+        }
+        vlcEngine.onPictureCoverFailed = { failed, at in
+            pictureCoverFailed = failed
+            pictureCoverAnchor = at
+            if failed {
+                AppLog.write("player", "picture cover failed UI at=\(String(format: "%.1f", at))")
+            }
         }
         vlcEngine.onPictureStall = { stalled, at in
             pictureStalled = stalled

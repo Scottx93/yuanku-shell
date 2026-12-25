@@ -149,32 +149,131 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// until downgrade). View keeps last frame/cover
     /// over the drawable until first frame confirms.
     var onPictureCover: ((Bool, Double) -> Void)?
+    /// Cover exceeded its 8s hard cap: view stops the
+    /// spinner and shows retry / switch-480 actions.
+    var onPictureCoverFailed: ((Bool, Double) -> Void)?
     private(set) var pictureCoverNeeded = false
+    private(set) var pictureCoverFailed = false
     private var pictureCoverSince = Date.distantPast
     private var pictureCoverAnchor: Double = 0
     private var blackRecoveryStage = 0
     private var blackRecoveryAt = Date.distantPast
+    /// Build 87 rollback of the build 85/86 aggressive
+    /// recovery (log 2026-12-25 22:09-22:10: seek landed
+    /// at 233.8/398.3, raw clock pinned on the anchor
+    /// while state=.playing and subtitle audio ran
+    /// ahead; stall watchdog still reloaded, downgraded,
+    /// rebuilt and re-covered the same anchor in a loop,
+    /// so recovery itself became the stutter).
+    /// Rules now: 8s grace after seek/landing with no
+    /// stall judgement or recovery; .playing with audio
+    /// advancing is never a stall; raw pinned on the
+    /// anchor while .playing never reloads; one recovery
+    /// reload per anchor episode, ladder never cycles.
+    private var seekGraceUntil = Date.distantPast
+    private var recoveryReloadAnchor: Double?
+    private var recoveryReloadAt = Date.distantPast
     private var firstFrameConfirmTicks = 0
     private var lastRawClock: Double = -1
     private var lastRawAdvanceAt = Date.distantPast
     func beginPictureCover(anchor: Double, reason: String) {
-        if !pictureCoverNeeded {
+        // Cover only for a genuinely black / buffering
+        // picture. If VLC already has a sized picture at
+        // the anchor (playing, or paused on the preview
+        // frame), covering it only flickers and arms the
+        // recovery ladder against a healthy picture.
+        let rawNow = Double(player.time.intValue) / 1000
+        let sizeOK = player.videoSize.width > 0
+            && player.videoSize.height > 0
+        let picturePresent = sizeOK && isBoundedClock(rawNow)
+            && abs(rawNow - anchor) <= 8
+            && player.state != .opening
+            && player.state != .error
+            && player.state != .stopped
+            && player.state != .stopping
+        if picturePresent, reason != "retry" {
+            AppLog.write("player", "picture cover suppressed reason=\(reason) anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state))")
+            return
+        }
+        // Same anchor keeps the original deadline and
+        // ladder stage even across cover off/on, so
+        // reload -> cover -> reload cannot cycle the
+        // ladder (build 86 loop). Only a different
+        // anchor, a stale episode, or manual retry
+        // starts fresh.
+        let newEpisode = reason == "retry"
+            || abs(anchor - pictureCoverAnchor) > 2
+            || Date().timeIntervalSince(pictureCoverSince) > 30
+        if newEpisode {
             pictureCoverSince = Date()
             blackRecoveryStage = 0
             blackRecoveryAt = Date()
+            pictureCoverFailed = false
+            onPictureCoverFailed?(false, anchor)
         }
         pictureCoverNeeded = true
         pictureCoverAnchor = anchor
         firstFrameConfirmTicks = 0
+        // Backward seeks: raw clock is below the old
+        // high-water mark, so advance detection must
+        // restart or rawFresh never becomes true. The
+        // advance timestamp starts now, not distantPast:
+        // frozenSec took max() against it and reported
+        // absurd freezes (75s) that armed recovery.
+        lastRawClock = -1
+        lastRawAdvanceAt = Date()
         onPictureCover?(true, anchor)
         AppLog.write("player", "picture cover on reason=\(reason) anchor=\(String(format: "%.1f", anchor))")
+    }
+    /// One recovery reload per anchor episode (60s):
+    /// stall reload, black rebuild and downgrade all
+    /// count, so they cannot take turns reloading the
+    /// same anchor. Manual retry clears the record.
+    private func recoveryReloadAllowed(anchor: Double) -> Bool {
+        guard let used = recoveryReloadAnchor,
+              abs(used - anchor) <= 2,
+              Date().timeIntervalSince(recoveryReloadAt) < 60
+        else { return true }
+        return false
+    }
+    private func recordRecoveryReload(anchor: Double) {
+        recoveryReloadAnchor = anchor
+        recoveryReloadAt = Date()
     }
     private func endPictureCover(reason: String) {
         guard pictureCoverNeeded else { return }
         pictureCoverNeeded = false
-        blackRecoveryStage = 0
+        pictureCoverFailed = false
+        // Ladder stage deliberately NOT reset here:
+        // same-anchor cover off/on must not re-arm the
+        // recovery ladder (build 86 loop).
+        onPictureCoverFailed?(false, pictureCoverAnchor)
         onPictureCover?(false, pictureCoverAnchor)
         AppLog.write("player", "picture cover off reason=\(reason) anchor=\(String(format: "%.1f", pictureCoverAnchor))")
+    }
+    /// Manual retry from the failed-cover card:
+    /// fresh 8s episode, rebuild player + reload at
+    /// the same anchor, subtitles re-anchor via
+    /// reloadPicture.
+    func retryPictureCoverRecovery() {
+        let anchor = pictureCoverAnchor
+        recoveryReloadAnchor = nil
+        recordRecoveryReload(anchor: anchor)
+        seekGraceUntil = Date().addingTimeInterval(8)
+        pictureCoverNeeded = false
+        beginPictureCover(anchor: anchor, reason: "retry")
+        userPlaying = true
+        pendingPlaying = true
+        rebuildMediaPlayer(reason: "cover-retry")
+        if let url = currentURL {
+            reloadPicture(url: url, startTime: anchor,
+                          playing: true,
+                          audioStreamTemplate: audioStreamTemplate,
+                          seekRecovery: true)
+        } else {
+            player.play()
+        }
+        AppLog.write("player", "picture cover manual retry anchor=\(String(format: "%.1f", anchor))")
     }
     /// Rebind drawable host + video view without
     /// touching media (black vout after reload).
@@ -847,6 +946,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         seekRecoveryDone = seekRecovery
         markExpectedSeek(to: seconds, grace: 12,
                          reportTarget: true)
+        seekGraceUntil = Date().addingTimeInterval(8)
         beginPictureCover(anchor: seconds, reason: "reload")
         seekArmedAt = Date(); seekStage = 0
         seekResumeLogged = false
@@ -985,6 +1085,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         seekRecoveryDone = false
         seekCount += 1
         markExpectedSeek(to: seconds, grace: 10)
+        seekGraceUntil = Date().addingTimeInterval(8)
         beginPictureCover(anchor: seconds, reason: "seek")
         seekArmedAt = Date()
         seekStage = 0
@@ -1239,45 +1340,109 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let rawNow = Double(player.time.intValue) / 1000
         let vlcNow = checkPositionDiscontinuity(
             rawNow: rawNow, now: Date())
-        // Raw-clock advance is the only first-frame /
-        // freeze truth: the reported anchor clock can
-        // advance on paper while the picture is black
-        // (build 85). Confirm first frame only when raw
-        // is near the cover anchor, advancing, and the
-        // vout reports a real video size, for 2 ticks.
-        if isBoundedClock(rawNow), rawNow > lastRawClock + 0.05 {
+        // Raw-clock advance is first-frame truth, but
+        // build 86 cover could spin forever when
+        // videoSize stayed 0, raw was offset from the
+        // anchor (transcode clock), or a backward seek
+        // left raw below its old high-water mark.
+        // Any one credible signal confirms the frame:
+        // near-anchor advancing raw, OR real videoSize
+        // with advancing raw, OR size+near+playing.
+        let rawBounded = isBoundedClock(rawNow)
+        let rawAdvancing = rawBounded
+            && rawNow > lastRawClock + 0.03
+        if rawAdvancing {
             lastRawClock = rawNow
             lastRawAdvanceAt = Date()
+        } else if rawBounded, lastRawClock < 0 {
+            lastRawClock = rawNow
         }
         if pictureCoverNeeded {
-            let nearAnchor = abs(rawNow - pictureCoverAnchor) <= 6
+            let coverAge = Date().timeIntervalSince(
+                pictureCoverSince)
+            let nearAnchor = abs(rawNow - pictureCoverAnchor) <= 8
+                || (pictureCoverAnchor < 8 && rawNow <= 16)
             let sizeOK = player.videoSize.width > 0
                 && player.videoSize.height > 0
             let rawFresh = Date().timeIntervalSince(
                 lastRawAdvanceAt) < 1.0
-            if nearAnchor, sizeOK,
-               rawFresh || !userPlaying {
+            let playingState = player.state == .playing
+                || player.state == .paused
+            let frameCredible = rawBounded && (
+                (nearAnchor && (rawAdvancing || rawFresh
+                    || !userPlaying))
+                || (sizeOK && rawAdvancing)
+                || (sizeOK && nearAnchor && playingState))
+            if frameCredible {
                 firstFrameConfirmTicks += 1
-                if firstFrameConfirmTicks >= 2 {
+                // After 3s one credible tick is enough;
+                // strict 2-tick + size + near + fresh was
+                // the never-dismiss path.
+                if firstFrameConfirmTicks >= 2 || coverAge > 3 {
                     endPictureCover(reason: "first-frame-confirmed")
                 }
             } else {
                 firstFrameConfirmTicks = 0
             }
-            // Black >1.5s: rebind, then rebuild player,
-            // then downgrade -- never sit black to 12s.
-            if pictureCoverNeeded, userPlaying,
-               !alignmentSuspended,
-               Date().timeIntervalSince(blackRecoveryAt) > 1.5 {
-                blackRecoveryAt = Date()
-                blackRecoveryStage += 1
+            // Recovery ladder, rolled back (build 87):
+            // it does not run during the 8s seek grace,
+            // and never against a .playing picture whose
+            // audio/subtitles are advancing or whose raw
+            // clock merely sits on the anchor -- that was
+            // the build 86 reload/downgrade/rebuild loop.
+            // Ladder age counts from grace end so stages
+            // do not all fire at once when grace expires.
+            // Each stage once per anchor episode.
+            let ladderNow = Date()
+            let inSeekGrace = ladderNow < seekGraceUntil
+            let audioAdvancing = subtitleAudioBox
+                .audioAdvancingRecently(within: 5)
+            let rawAtAnchor = abs(rawNow - pictureCoverAnchor) <= 2
+            let healthyPlaying = player.state == .playing
+                && (audioAdvancing || rawAtAnchor)
+            let ladderAge = ladderNow.timeIntervalSince(
+                max(pictureCoverSince, seekGraceUntil))
+            if pictureCoverNeeded, !pictureCoverFailed,
+               !alignmentSuspended, !inSeekGrace,
+               !healthyPlaying {
                 let anchor = pictureCoverAnchor
-                if blackRecoveryStage == 1 {
-                    AppLog.write("player", "black screen recovery stage=1 rebind anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow))")
-                    rebindDrawable(reason: "black-1.5s")
-                    player.play()
-                } else if blackRecoveryStage == 2 {
-                    AppLog.write("player", "black screen recovery stage=2 rebuild anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow))")
+                if ladderAge >= 8 {
+                    pictureCoverFailed = true
+                    blackRecoveryStage = 4
+                    AppLog.write("player", "picture cover failed cap8s anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) size=\(Int(player.videoSize.width))x\(Int(player.videoSize.height))")
+                    onPictureCoverFailed?(true, anchor)
+                } else if userPlaying, ladderAge >= 4.5,
+                          blackRecoveryStage < 3 {
+                    blackRecoveryStage = 3
+                    blackRecoveryAt = Date()
+                    guard recoveryReloadAllowed(anchor: anchor) else {
+                        AppLog.write("player", "black screen recovery suppressed reason=one-reload-per-anchor anchor=\(String(format: "%.1f", anchor))")
+                        return
+                    }
+                    recordRecoveryReload(anchor: anchor)
+                    AppLog.write("player", "black screen recovery stage=3 downgrade anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
+                    if let onStallAutoDowngrade {
+                        onStallAutoDowngrade(anchor)
+                        return
+                    }
+                    rebuildMediaPlayer(reason: "black-downgrade-fallback")
+                    if let url = currentURL {
+                        reloadPicture(url: url, startTime: anchor,
+                                      playing: true,
+                                      audioStreamTemplate: audioStreamTemplate,
+                                      seekRecovery: true)
+                        return
+                    }
+                } else if userPlaying, ladderAge >= 3,
+                          blackRecoveryStage < 2 {
+                    blackRecoveryStage = 2
+                    blackRecoveryAt = Date()
+                    guard recoveryReloadAllowed(anchor: anchor) else {
+                        AppLog.write("player", "black screen recovery suppressed reason=one-reload-per-anchor anchor=\(String(format: "%.1f", anchor))")
+                        return
+                    }
+                    recordRecoveryReload(anchor: anchor)
+                    AppLog.write("player", "black screen recovery stage=2 rebuild anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
                     rebuildMediaPlayer(reason: "black-timeout")
                     if let url = currentURL {
                         reloadPicture(url: url, startTime: anchor,
@@ -1286,13 +1451,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                       seekRecovery: true)
                         return
                     }
-                } else if blackRecoveryStage == 3 {
-                    AppLog.write("player", "black screen recovery stage=3 downgrade anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow))")
-                    blackRecoveryStage = 0
-                    if let onStallAutoDowngrade {
-                        onStallAutoDowngrade(anchor)
-                        return
-                    }
+                } else if userPlaying, ladderAge >= 1.5,
+                          blackRecoveryStage < 1 {
+                    blackRecoveryStage = 1
+                    blackRecoveryAt = Date()
+                    AppLog.write("player", "black screen recovery stage=1 rebind anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
+                    rebindDrawable(reason: "black-1.5s")
+                    player.play()
                 }
             }
         }
@@ -1322,8 +1487,21 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 tickNow.timeIntervalSince(lastRawAdvanceAt))
         }
         let nearEnd = vlcDuration > 0 && vlcNow >= vlcDuration - 0.5
+        // Build 87 rollback: no stall judgement during
+        // the 8s seek grace, and never while VLC is
+        // .playing with audio/subtitles advancing --
+        // raw clock pinned on the seek anchor is a VLC
+        // reporting quirk on this link, not a freeze
+        // (build 86 log 233.8/398.3: pacing content ran
+        // ~10s ahead while recovery kept reloading).
+        let inSeekGrace = tickNow < seekGraceUntil
+        let audioAdvancing = subtitleAudioBox
+            .audioAdvancingRecently(within: 5)
+        let playingWithAudio = player.state == .playing
+            && audioAdvancing
         let stalledNow = userPlaying && !alignmentSuspended
             && !nearEnd && frozenSec > 2.5
+            && !inSeekGrace && !playingWithAudio
             && (player.state == .playing || player.state == .opening)
             && tickNow.timeIntervalSince(loadedAt) > 2.5
         if stalledNow != pictureStalled {
@@ -1345,41 +1523,24 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if stalledNow, userPlaying, !alignmentSuspended,
                tickNow.timeIntervalSince(lastSeekLandedAt) < 20,
                let landedTarget = lastSeekLandedTarget {
-                // Dragged, landed, then frame/clock frozen
-                // >2.5s: recover the PICTURE, not just hint.
-                // Stage 1 reloads media at the target once;
-                // still frozen at the same anchor -> stage 2
-                // auto-downgrades by bandwidth
-                // (720p/480p) / rebuilds media.
-                // Subtitles re-anchor at the same target via
-                // reloadPicture's pacing reset + audio restart.
-                let sameEpisode = stallRecoveryAnchor.map {
-                    abs($0 - landedTarget) < 2
-                } == true
-                    && tickNow.timeIntervalSince(stallRecoveryAt) < 30
-                if !sameEpisode {
+                // Build 87 rollback: raw clock pinned on
+                // the anchor while state=.playing NEVER
+                // reloads (hint + subtitle hold only).
+                // A genuine non-playing freeze gets ONE
+                // recovery reload per anchor episode --
+                // no stage-2 downgrade taking a second
+                // turn at the same anchor.
+                let rawAtAnchor = abs(rawNow - landedTarget) <= 2
+                if player.state == .playing {
+                    AppLog.write("player", "vlc stall recovery suppressed reason=playing\(rawAtAnchor ? "-raw-at-anchor" : "") target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec))")
+                } else if !recoveryReloadAllowed(anchor: landedTarget) {
+                    AppLog.write("player", "vlc stall recovery suppressed reason=one-reload-per-anchor target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec))")
+                } else {
                     stallRecoveryAnchor = landedTarget
-                    stallRecoveryStage = 0
-                }
-                stallRecoveryAt = tickNow
-                if stallRecoveryStage == 0 {
                     stallRecoveryStage = 1
+                    stallRecoveryAt = tickNow
+                    recordRecoveryReload(anchor: landedTarget)
                     AppLog.write("player", "vlc stall recovery reload target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec)) stallCount=\(stallCount)")
-                    if let url = currentURL {
-                        reloadPicture(
-                            url: url, startTime: landedTarget,
-                            playing: true,
-                            audioStreamTemplate: audioStreamTemplate,
-                            seekRecovery: true)
-                        return
-                    }
-                } else if stallRecoveryStage == 1 {
-                    stallRecoveryStage = 2
-                    AppLog.write("player", "vlc stall recovery downgrade target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec)) stallCount=\(stallCount)")
-                    if let onStallAutoDowngrade {
-                        onStallAutoDowngrade(landedTarget)
-                        return
-                    }
                     if let url = currentURL {
                         reloadPicture(
                             url: url, startTime: landedTarget,
@@ -1422,6 +1583,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     seekTarget = nil; seekStage = 0
                     lastSeekLandedAt = now
                     lastSeekLandedTarget = target
+                    // At least 8s grace after landing:
+                    // no stall judgement / recovery while
+                    // VLC's raw clock settles on the anchor.
+                    seekGraceUntil = max(seekGraceUntil,
+                                         now.addingTimeInterval(8))
                     // Freeze clock starts at landing, so a
                     // landed-then-frozen picture triggers
                     // stall recovery at 2.5s, not 8s.
