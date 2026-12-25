@@ -486,10 +486,14 @@ struct ContentView: View {
                 } else {
                 WebView(playerURL: $playerURL, playlist: $playlist, loadError: $loadError, webLoaded: $webLoaded, serverURL: serverURL, bridge: bridge, webTheme: webTheme, reloadToken: reloadToken)
                     .id(reloadToken)
-                    // Full-bleed: page bg runs under the status bar
-                    // (no white/grey split); web header/backbar pad
-                    // content with env(safe-area-inset-top).
-                    .ignoresSafeArea()
+                    // Build 77 (Scott 开屏被工具栏遮挡): keep the
+                    // web view below the top safe area so the web
+                    // header is never under the status bar/toolbar;
+                    // pageBg behind still fills the top (no split).
+                    // env(safe-area-inset-top) inside WKWebView was
+                    // not reliably clearing it on first screen.
+                    .ignoresSafeArea(.container,
+                                     edges: [.bottom, .leading, .trailing])
                     .task(id: reloadToken) {
                         // Only a fresh reload waits for connection.
                         // This task also re-runs when the player

@@ -409,7 +409,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let expected = last + (playing
             ? Double(max(pendingRate, 0)) * elapsed : 0)
         let delta = rawNow - expected
-        if abs(delta) <= 5 || alignmentSuspended {
+        // Build 77 转码seek卡壳: HLS/transcode picture clock
+        // may restart near 0 after a seek while the subtitle
+        // timeline stays absolute; never seek-back correct
+        // those streams (that loop was the 卡壳).
+        let isTranscodeStream = currentURL?.path.contains("/api/hls/")
+            == true || currentURL?.path.contains("/api/transcode") == true
+        if abs(delta) <= 5 || alignmentSuspended || isTranscodeStream {
             // Natural advance / buffering / scrubbing
             // (preview seeks mark expected targets, this
             // is only a belt-and-braces accept).

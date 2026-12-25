@@ -5525,7 +5525,7 @@ struct LivePlayerView: View {
     /// (Scott 2026-12-25「没有自动选项」): playerQuality is
     /// the user's selection -- "auto" or a manual tier --
     /// persisted, default original.
-    @AppStorage("playerQuality") private var playerQuality = "original"
+    @AppStorage("playerQuality") private var playerQuality = "auto"
     /// Build 76 锁定推荐码率 (Scott 2026-12-25): a lock
     /// OVERLAY, highest priority -- while on, playback is
     /// pinned to the latest network-test recommendation and
@@ -6058,8 +6058,9 @@ struct LivePlayerView: View {
         effectiveQuality != "original" && isServerItem(item)
     }
     /// Picture URL for a quality at a start position.
-    /// Original = the file itself; tiers = live server
-    /// transcode (MPEG-TS, seek by startSec restart).
+    /// Original = the file itself; tiers = server HLS
+    /// transcode (protocol 0.5, VOD playlist + on-demand
+    /// segments; seek is a segment request, no restart).
     private func pictureURL(for it: PlaylistItem,
                             quality: String,
                             startSec: Double) -> URL {
@@ -6068,7 +6069,7 @@ struct LivePlayerView: View {
               var comp = URLComponents(
                 url: it.url, resolvingAgainstBaseURL: false)
         else { return vlcURL(for: it) }
-        comp.path = "/api/transcode"
+        comp.path = "/api/hls/index.m3u8"
         comp.percentEncodedQuery =
             "rel=\(encodedRelQuery(rel))"
             + "&quality=\(quality)"
@@ -11701,8 +11702,8 @@ struct LivePlayerView: View {
     /// stopped until endScrub's full seek restarts it, so
     /// preview frames never pollute subtitles.
     private func performVLCPreviewSeek(to seconds: Double) {
-        // Transcode pipe cannot preview-seek; the frame
-        // lands on release via stream restart.
+        // HLS preview-seek would spam segment generation
+        // restarts; the frame lands on release instead.
         if transcodeActive {
             lastPreviewSeek = Date()
             lastPreviewSeekTarget = seconds
@@ -11785,14 +11786,13 @@ struct LivePlayerView: View {
             // immediately and pacing holds its audio until the
             // picture clock actually advances from the target.
             if transcodeActive {
-                // Live transcode pipe: seek = restart stream
-                // at target (server kills old ffmpeg).
-                vlcEngine.reloadPicture(
-                    url: pictureURL(for: item,
-                                    quality: effectiveQuality,
-                                    startSec: scrubValue),
-                    startTime: scrubValue,
-                    playing: wasPlayingBeforeScrub)
+                // HLS transcode (protocol 0.5): seek inside
+                // the playlist; the server generates the
+                // target segment on demand. No stream
+                // restart, clock stays on the original
+                // timeline (fixes 拖动卡壳 jump loop).
+                vlcEngine.seek(to: scrubValue,
+                               resumePlaying: wasPlayingBeforeScrub)
             } else {
                 vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
             }

@@ -79,6 +79,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Build 50: migrate the saved pre-generation engine to
         // WhisperKit and delete downloaded Whisper.cpp models.
         LegacyWhisperCppCleanup.run()
+        // Build 77 (Scott 默认自动): one-time migration so
+        // an earlier manual tier (e.g. 360) becomes 自动;
+        // later manual choices are kept.
+        if !UserDefaults.standard.bool(
+            forKey: "qualityAutoDefaultMigrated77") {
+            UserDefaults.standard.set(
+                "auto", forKey: "playerQuality")
+            UserDefaults.standard.set(
+                true, forKey: "qualityAutoDefaultMigrated77")
+        }
         // 资源库 --bg both ways (#101014 / #f4f5f7, AppTheme).
         UIWindow.appearance().backgroundColor =
             AppTheme.uiPageBackground(dark ? .dark : .light)
