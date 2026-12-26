@@ -663,11 +663,17 @@ final class FFmpegAudioPipeline {
         generation += 1
         let gen = generation
         stopped = false
+        // Strict old-stream cancellation: a new start kills
+        // the previous source's network reads immediately,
+        // not just its generation token.
+        let oldSource = activeSource
+        activeSource = nil
         // Stream mode: startSec is baked into the request URL,
         // the stream begins at the target -- no in-file seek.
         pendingSeek = (streamStartSec == nil && startTime > 1)
             ? startTime : nil
         stateLock.unlock()
+        oldSource?.cancel()
         queue.async { [weak self] in
             guard let self, !self.isStopped(gen: gen) else {
                 AppLog.write("player", "ffmpeg audio stale start skipped gen=\(gen) file=\(url.lastPathComponent)")
@@ -740,7 +746,9 @@ final class FFmpegAudioPipeline {
             ready(false)
             return
         }
-        stateLock.lock(); activeSource = source; stateLock.unlock()
+        stateLock.lock()
+        if gen == generation, !stopped { activeSource = source }
+        stateLock.unlock()
         if isStopped(gen: gen) { source.cancel(); return }
         let io = AVIOBridge(source: source, pipeline: self, gen: gen)
         var fmtCtx: UnsafeMutablePointer<AVFormatContext>? =

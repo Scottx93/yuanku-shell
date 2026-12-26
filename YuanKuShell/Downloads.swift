@@ -1061,6 +1061,17 @@ private enum AlbumAssetDisplayNames {
 /// Hidden keeps its relations, so moving it back
 /// restores its categories. Nothing here changes
 /// the system Photos library structure.
+/// One presentation slot for both album sheets.
+/// Two sibling .sheet modifiers on the same List can
+/// swallow each other in SwiftUI (Scott 2026-12-25:
+/// 「选择移动到不能选择分类到哪」), so 设置分类 and
+/// 移动到 share a single item-based sheet.
+private enum AlbumCategorySheet: String, Identifiable {
+    case categoryPicker
+    case moveDestination
+    var id: String { rawValue }
+}
+
 private struct HiddenAlbumCategory: Codable,
     Identifiable, Equatable {
     var id: UUID
@@ -1102,8 +1113,31 @@ private enum HiddenAlbumCategories {
     }
 
     static func loadRelations() -> [String: [String]] {
-        UserDefaults.standard.dictionary(
-            forKey: relationsKey) as? [String: [String]] ?? [:]
+        // JSON first (build 85 log: categories survived
+        // but relation keys read back empty, so known-
+        // hidden recovery had no IDs). Legacy dictionary
+        // values may bridge as NSArray/NSString or a
+        // single string; parse every shape instead of a
+        // strict cast that silently drops all relations.
+        if let data = UserDefaults.standard.data(
+            forKey: relationsKey + ".json"),
+           let decoded = try? JSONDecoder().decode(
+            [String: [String]].self, from: data) {
+            return decoded.filter { !$0.value.isEmpty }
+        }
+        guard let raw = UserDefaults.standard.dictionary(
+            forKey: relationsKey) else { return [:] }
+        var out: [String: [String]] = [:]
+        for (key, value) in raw {
+            if let list = value as? [String] {
+                out[key] = list
+            } else if let list = value as? [Any] {
+                out[key] = list.compactMap { $0 as? String }
+            } else if let single = value as? String {
+                out[key] = [single]
+            }
+        }
+        return out.filter { !$0.value.isEmpty }
     }
 
     static func saveRelations(
@@ -1112,18 +1146,676 @@ private enum HiddenAlbumCategories {
         if cleaned.isEmpty {
             UserDefaults.standard.removeObject(
                 forKey: relationsKey)
+            UserDefaults.standard.removeObject(
+                forKey: relationsKey + ".json")
         } else {
             UserDefaults.standard.set(cleaned,
                                       forKey: relationsKey)
+            if let data = try? JSONEncoder().encode(cleaned) {
+                UserDefaults.standard.set(
+                    data, forKey: relationsKey + ".json")
+            }
         }
+    }
+}
+
+/// Session cache so re-entering 相册 paints the last
+/// grids immediately while a background reload runs.
+/// Counts also persist (numbers only) for first launch.
+private enum AlbumAssetCache {
+    static var visible: [PHAsset] = []
+    static var hidden: [PHAsset] = []
+    static var hasLoaded = false
+    static var stems: [String: String] = [:]
+    static var addedDocs: [URL] = []
+    static var vaultItems: [HiddenVaultItem] =
+        HiddenVault.load()
+}
+
+/// Keep-alive album session (Scott build 86: entering
+/// 相册 still flashed). NavigationLink push/pop
+/// recreates PhotosBrowserView and every @State in
+/// it, so first paint depended on cache re-seeding,
+/// display limits reset to 120, hidden/category
+/// selection reset and onAppear normalization moved
+/// chips. Flash-relevant state now lives in this
+/// shared session: re-entering paints the exact last
+/// grids/counts/expansion synchronously, reload only
+/// replaces grids whose ID order actually changed.
+/// Playback gate (Scott 2026-12-26 相册按需加载):
+/// while the player is up, album thumbnail / remark /
+/// reload work pauses so it cannot compete with
+/// picture + subtitle audio for CPU/IO/connections.
+enum AlbumWorkGate {
+    private static let lock = NSLock()
+    private static var pausedFlag = false
+    static var paused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pausedFlag
+    }
+    static func setPaused(_ v: Bool) {
+        lock.lock(); pausedFlag = v; lock.unlock()
+        AppLog.write("photos", "album work paused=\(v)")
+    }
+}
+
+private final class AlbumSession: ObservableObject {
+    static let shared = AlbumSession()
+    /// On-demand album (Scott 2026-12-26): leaving
+    /// 相册 releases grids + thumbnail caches instead
+    /// of keep-alive residency; re-entry reloads.
+    /// Counts persist (numbers only) for first paint.
+    func release() {
+        assets = []; hiddenAssets = []
+        addedDocs = []; vaultItems = []
+        unresolvedHiddenIDs = []
+        hasLoaded = false; loading = false
+        displayLimit = 120; hiddenDisplayLimit = 120
+        AlbumAssetCache.visible = []
+        AlbumAssetCache.hidden = []
+        AlbumAssetCache.addedDocs = []
+        AlbumAssetCache.vaultItems = []
+        AlbumAssetCache.stems = [:]
+        AlbumAssetCache.hasLoaded = false
+        PhotoAssetCell.clearThumbnailCache()
+        AddedVideoThumbnail.clearThumbnailCache()
+        AppLog.write("photos", "album session released (on-demand)")
+    }
+    @Published var status: PHAuthorizationStatus =
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @Published var assets: [PHAsset] = AlbumAssetCache.visible
+    @Published var hiddenAssets: [PHAsset] =
+        AlbumAssetCache.hidden
+    @Published var hasLoaded = AlbumAssetCache.hasLoaded
+    @Published var loading = false
+    @Published var cachedVisibleCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedVisibleCount")
+    @Published var cachedHiddenCount =
+        UserDefaults.standard.integer(
+            forKey: "yuanku.albumCachedHiddenCount")
+    @Published var displayLimit = 120
+    @Published var hiddenDisplayLimit = 120
+    @Published var addedDocs: [URL] =
+        AlbumAssetCache.addedDocs
+    @Published var gridExpanded = true
+    @Published var hiddenExpanded = false
+    @Published var selectedCategory: String?
+    @Published var unresolvedHiddenIDs: [String] = []
+    @Published var vaultItems: [HiddenVaultItem] =
+        AlbumAssetCache.vaultItems
+}
+
+/// IDs this app itself hid. PhotoKit list fetches
+/// (includeHiddenAssets + smartAlbumAllHidden) can
+/// both return 0 for a video that is still hidden
+/// (Scott log 2026-12-25 19:03: videos=570 hidden=0
+/// fetchedHidden=0 collectionHidden=0, after the
+/// same video showed hidden=1 via the optimistic
+/// move). Persisting the IDs lets reload fetch them
+/// back by localIdentifier across relaunches.
+private enum KnownHiddenAssets {
+    private static let key = "yuanku.hiddenAlbumAssetIDs.v1"
+    static func load() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+    static func save(_ ids: Set<String>) {
+        if ids.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(Array(ids), forKey: key)
+        }
+    }
+}
+
+
+/// Hidden vault (build 89 local, Scott 2026-12-26
+/// 「隐藏不可见」): system-hidden videos are not
+/// reliably fetchable by PhotoKit (build 88: known
+/// IDs=2, by-ID fetched=0, placeholder only), so
+/// 隐藏相册 is now a 源库 sandbox vault. Moving a
+/// video to hidden exports the original bytes to
+/// Documents/HiddenVault (streamed PHAssetResource
+/// copy, size-verified, thumbnail saved beside it)
+/// and only then hides the Photos original; the
+/// vault file is what the grid shows and plays, so
+/// playback never depends on fetching a hidden
+/// asset. Categories/watermark/display-name records
+/// keep keying on the asset localIdentifier (the
+/// vault item id), so existing relations carry over
+/// unchanged. System-hidden videos that PhotoKit
+/// still cannot fetch stay as placeholders with an
+/// instruction to unhide them in Photos; once they
+/// reappear in the visible fetch they are imported
+/// into the vault automatically and re-hidden.
+private struct HiddenVaultItem: Codable,
+    Identifiable, Equatable {
+    var id: String
+    var fileName: String
+    var thumbName: String?
+    var originalFilename: String
+    var duration: Double
+    var addedAt: Date
+    var fileURL: URL {
+        HiddenVault.dir.appendingPathComponent(fileName)
+    }
+    var thumbURL: URL? {
+        thumbName.map {
+            HiddenVault.dir.appendingPathComponent($0)
+        }
+    }
+    var originalStem: String {
+        (originalFilename as NSString)
+            .deletingPathExtension
+    }
+}
+
+private enum HiddenVault {
+    static var dir: URL {
+        LocalFilesView.docsDir()
+            .appendingPathComponent("HiddenVault")
+    }
+    private static var indexURL: URL {
+        dir.appendingPathComponent("index.json")
+    }
+    static func ensureDir() {
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes(
+            [.protectionKey:
+                FileProtectionType.completeUnlessOpen],
+            ofItemAtPath: dir.path)
+    }
+    static func load() -> [HiddenVaultItem] {
+        ensureDir()
+        guard let data = try? Data(contentsOf: indexURL),
+              let items = try? JSONDecoder().decode(
+                [HiddenVaultItem].self, from: data)
+        else { return [] }
+        // Drop records whose file vanished (manual
+        // sandbox cleanup) instead of showing dead
+        // cells; relations stay for re-import.
+        return items.filter {
+            FileManager.default.fileExists(
+                atPath: $0.fileURL.path)
+        }.sorted { $0.addedAt > $1.addedAt }
+    }
+    static func save(_ items: [HiddenVaultItem]) {
+        ensureDir()
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: indexURL,
+                            options: .atomic)
+        }
+    }
+    /// localIdentifier contains "/" and other path
+    /// hazards; hash it for the on-disk name.
+    static func fileStem(for id: String) -> String {
+        SHA256.hash(data: Data(id.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined().prefix(32).description
+    }
+    private static func fileSize(_ url: URL) -> Int64 {
+        (try? url.resourceValues(forKeys: [.fileSizeKey])
+            .fileSize).map(Int64.init) ?? -1
+    }
+    /// Export the original video bytes + a thumbnail
+    /// into the vault. Throws without leaving a
+    /// partial file; the caller only hides/relates
+    /// after this succeeds. An existing same-size
+    /// file is reused (re-import after unhide).
+    static func importAsset(_ asset: PHAsset)
+        async throws -> HiddenVaultItem {
+        ensureDir()
+        let resources = PHAssetResource
+            .assetResources(for: asset)
+        guard let resource = resources.first(where: {
+            $0.type == .fullSizeVideo
+        }) ?? resources.first(where: {
+            $0.type == .video
+        }) else {
+            throw NSError(domain: "HiddenVault", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "找不到原视频资源"])
+        }
+        let ext = (resource.originalFilename as NSString)
+            .pathExtension.lowercased()
+        let stem = fileStem(for: asset.localIdentifier)
+        let fileName = ext.isEmpty
+            ? stem : "\(stem).\(ext)"
+        let dest = dir.appendingPathComponent(fileName)
+        let expected = (resource.value(forKey: "fileSize")
+            as? NSNumber)?.int64Value ?? -1
+        let fm = FileManager.default
+        if !(fm.fileExists(atPath: dest.path)
+             && expected > 0
+             && fileSize(dest) == expected) {
+            let tmp = dir.appendingPathComponent(
+                stem + ".partial")
+            try? fm.removeItem(at: tmp)
+            fm.createFile(atPath: tmp.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tmp)
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            do {
+                try await withCheckedThrowingContinuation {
+                    (cont: CheckedContinuation<Void, Error>) in
+                    PHAssetResourceManager.default()
+                        .requestData(
+                            for: resource, options: options,
+                            dataReceivedHandler: { data in
+                                try? handle.write(
+                                    contentsOf: data)
+                            },
+                            completionHandler: { error in
+                                if let error {
+                                    cont.resume(
+                                        throwing: error)
+                                } else {
+                                    cont.resume()
+                                }
+                            })
+                }
+            } catch {
+                try? handle.close()
+                try? fm.removeItem(at: tmp)
+                throw error
+            }
+            try? handle.close()
+            if expected > 0, fileSize(tmp) != expected {
+                try? fm.removeItem(at: tmp)
+                throw NSError(domain: "HiddenVault",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "导出文件大小不一致"])
+            }
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: tmp, to: dest)
+        }
+        try? fm.setAttributes(
+            [.protectionKey:
+                FileProtectionType.completeUnlessOpen],
+            ofItemAtPath: dest.path)
+        // Thumbnail beside the video so the grid
+        // paints from disk without PhotoKit.
+        var thumbName: String?
+        let thumbURL = dir.appendingPathComponent(
+            stem + ".jpg")
+        if fm.fileExists(atPath: thumbURL.path) {
+            thumbName = thumbURL.lastPathComponent
+        } else if let image = await requestThumbnail(
+            asset),
+                  let jpeg = image.jpegData(
+                    compressionQuality: 0.8) {
+            try? jpeg.write(to: thumbURL,
+                            options: .atomic)
+            try? fm.setAttributes(
+                [.protectionKey:
+                    FileProtectionType.completeUnlessOpen],
+                ofItemAtPath: thumbURL.path)
+            thumbName = thumbURL.lastPathComponent
+        }
+        AppLog.write("photos",
+            "vault imported bytes=\(fileSize(dest)) thumb=\(thumbName != nil)")
+        return HiddenVaultItem(
+            id: asset.localIdentifier,
+            fileName: fileName, thumbName: thumbName,
+            originalFilename: resource.originalFilename,
+            duration: asset.duration, addedAt: Date())
+    }
+    private static func requestThumbnail(
+        _ asset: PHAsset) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        return await withCheckedContinuation { cont in
+            var resumed = false
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 360,
+                                   height: 360),
+                contentMode: .aspectFill,
+                options: options) { image, _ in
+                guard !resumed else { return }
+                resumed = true
+                cont.resume(returning: image)
+            }
+        }
+    }
+    static func removeFiles(_ item: HiddenVaultItem) {
+        try? FileManager.default.removeItem(
+            at: item.fileURL)
+        if let thumb = item.thumbURL {
+            try? FileManager.default.removeItem(at: thumb)
+        }
+    }
+}
+
+
+/// 备注写进视频文件 (Scott 2026-12-26「备注信息写
+/// 到视频里」): remark lives in the video file's
+/// comment/description metadata, not only in 源库
+/// records. Album assets: export original bytes,
+/// passthrough-export a copy carrying the remark,
+/// create the replacement asset (creation date /
+/// location / favourite / hidden preserved), then
+/// delete the old asset; any failure before the
+/// replacement exists leaves the original untouched.
+/// Local/vault files: passthrough copy replaces the
+/// file in place. Reading prefers file metadata;
+/// the 源库 display-name record is only a cache.
+enum VideoRemarkMetadata {
+    private static func isRemarkItem(
+        _ item: AVMetadataItem) -> Bool {
+        let id = item.identifier?.rawValue.lowercased() ?? ""
+        let key = (item.key as? String)?.lowercased() ?? ""
+        return id.contains("comment")
+            || id.contains("description")
+            || key.contains("comment")
+            || key.contains("description")
+    }
+    static func read(from asset: AVAsset) async -> String? {
+        let items = (try? await asset.load(.metadata)) ?? []
+        let common = (try? await asset.load(.commonMetadata)) ?? []
+        for item in items + common where isRemarkItem(item) {
+            if let value = try? await item.load(.stringValue),
+               !value.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                return value.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
+    }
+    static func read(url: URL) async -> String? {
+        await read(from: AVURLAsset(url: url))
+    }
+    static func read(asset: PHAsset) async -> String? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .fastFormat
+        let av: AVAsset? = await withCheckedContinuation { cont in
+            var resumed = false
+            PHImageManager.default().requestAVAsset(
+                forVideo: asset, options: options) { av, _, _ in
+                guard !resumed else { return }
+                resumed = true
+                cont.resume(returning: av)
+            }
+        }
+        guard let av else { return nil }
+        return await read(from: av)
+    }
+    private static func remarkItems(
+        _ remark: String) -> [AVMetadataItem] {
+        guard !remark.isEmpty else { return [] }
+        let desc = AVMutableMetadataItem()
+        desc.keySpace = .common
+        desc.key = AVMetadataKey.commonKeyDescription as NSString
+        desc.value = remark as NSString
+        let comment = AVMutableMetadataItem()
+        comment.keySpace = .quickTimeMetadata
+        comment.key = "comment" as NSString
+        comment.value = remark as NSString
+        return [desc, comment]
+    }
+    /// Passthrough copy with remark metadata; no
+    /// re-encode. Throws (original untouched) when
+    /// the container/codec cannot passthrough.
+    static func writeCopy(
+        src: URL, remark: String) async throws -> URL {
+        let asset = AVURLAsset(url: src)
+        guard let session = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetPassthrough)
+        else {
+            throw NSError(domain: "VideoRemark", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "此视频格式不支持无损写入备注"])
+        }
+        let ext = src.pathExtension.lowercased()
+        let outExt = ["mp4", "m4v"].contains(ext) ? ext : "mov"
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "yuanku-remark-\(UUID().uuidString).\(outExt)")
+        let existing = (try? await asset.load(.metadata)) ?? []
+        session.metadata = existing.filter {
+            !isRemarkItem($0)
+        } + remarkItems(remark)
+        session.outputURL = dest
+        session.outputFileType = outExt == "mov" ? .mov : .mp4
+        session.shouldOptimizeForNetworkUse = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { cont.resume() }
+        }
+        guard session.status == .completed,
+              FileManager.default.fileExists(atPath: dest.path)
+        else {
+            try? FileManager.default.removeItem(at: dest)
+            throw session.error ?? NSError(
+                domain: "VideoRemark", code: 2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "写入备注失败"])
+        }
+        // Verify the remark actually landed in the file.
+        let landed = await read(url: dest)
+        guard (landed ?? "") == remark else {
+            try? FileManager.default.removeItem(at: dest)
+            throw NSError(domain: "VideoRemark", code: 3,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "备注未写入视频文件，已保留原件"])
+        }
+        return dest
+    }
+    static func writeInPlace(
+        url: URL, remark: String) async throws {
+        let copy = try await writeCopy(src: url, remark: remark)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        _ = try FileManager.default.replaceItemAt(
+            url, withItemAt: copy)
+        if let date = attrs?[.modificationDate] as? Date {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: date],
+                ofItemAtPath: url.path)
+        }
+    }
+    /// Export the Photos original bytes to a temp file.
+    private static func exportOriginal(
+        _ asset: PHAsset) async throws -> URL {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first(where: {
+            $0.type == .fullSizeVideo
+        }) ?? resources.first(where: { $0.type == .video })
+        else {
+            throw NSError(domain: "VideoRemark", code: 4,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "找不到原视频资源"])
+        }
+        let ext = (resource.originalFilename as NSString)
+            .pathExtension.lowercased()
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "yuanku-remark-src-\(UUID().uuidString)"
+                + (ext.isEmpty ? "" : ".\(ext)"))
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(
+                for: resource, toFile: dest, options: options) {
+                error in
+                if let error { cont.resume(throwing: error) }
+                else { cont.resume() }
+            }
+        }
+        return dest
+    }
+    /// Replace an album asset with a remark-carrying
+    /// copy. Returns the new localIdentifier. The old
+    /// asset is deleted only after the replacement is
+    /// created; failure before that keeps the original.
+    static func replaceAsset(
+        _ asset: PHAsset, remark: String) async throws -> String {
+        let src = try await exportOriginal(asset)
+        defer { try? FileManager.default.removeItem(at: src) }
+        let copy = try await writeCopy(src: src, remark: remark)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        var newID: String?
+        try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest
+                    .creationRequestForAssetFromVideo(atFileURL: copy)
+                request?.creationDate = asset.creationDate
+                request?.location = asset.location
+                request?.isFavorite = asset.isFavorite
+                request?.isHidden = asset.isHidden
+                newID = request?.placeholderForCreatedAsset?
+                    .localIdentifier
+            } completionHandler: { success, error in
+                if success, newID != nil { cont.resume() }
+                else {
+                    cont.resume(throwing: error ?? NSError(
+                        domain: "VideoRemark", code: 5,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "创建带备注的副本失败，原件保留"]))
+                }
+            }
+        }
+        guard let newID else {
+            throw NSError(domain: "VideoRemark", code: 5,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "创建带备注的副本失败，原件保留"])
+        }
+        // Replacement exists; now delete the old asset.
+        try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(
+                    [asset] as NSArray)
+            } completionHandler: { success, error in
+                if success { cont.resume() }
+                else {
+                    cont.resume(throwing: error ?? NSError(
+                        domain: "VideoRemark", code: 6,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "备注已写入新副本，但删除原件未完成，相册里会有两份"]))
+                }
+            }
+        }
+        return newID
+    }
+}
+
+/// Tap + 0.45s long-press without a Button. Build 84
+/// (Scott 2026-12-25 19:03 log): long-pressing album
+/// index 17 twice played it directly, no menu -- a
+/// Button inside a List row (grid nested in the row,
+/// swipeActions on added rows) lets the List/Button
+/// press handling swallow the simultaneous
+/// LongPressGesture, and the release then fires the
+/// Button action. A plain content shape with tap +
+/// simultaneous long-press has no Button/List press
+/// recognizer competing; scroll movement past
+/// maximumDistance cancels the long press, and the
+/// suppress window stops the release tap playing.
+private struct AlbumPressModifier: ViewModifier {
+    var onTap: () -> Void
+    /// Long-press reports the pressed cell's global
+    /// frame so the menu anchors at the finger/cell
+    /// instead of the screen bottom (Scott: 长按选项
+    /// 不跟手).
+    var onLongPress: ((CGRect) -> Void)?
+    @State private var suppressTapUntil = Date.distantPast
+    @State private var cellFrame: CGRect = .zero
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            cellFrame =
+                                geo.frame(in: .global)
+                        }
+                        .onChange(
+                            of: geo.frame(in: .global)) {
+                            _, frame in
+                            cellFrame = frame
+                        }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard Date() >= suppressTapUntil else {
+                    AppLog.write("photos",
+                        "album tap suppressed after long press")
+                    return
+                }
+                onTap()
+            }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.45,
+                                 maximumDistance: 14)
+                    .onEnded { _ in
+                        guard let onLongPress else { return }
+                        suppressTapUntil =
+                            Date().addingTimeInterval(0.6)
+                        UINotificationFeedbackGenerator()
+                            .notificationOccurred(.success)
+                        AppLog.write("photos",
+                            "album long press fired")
+                        onLongPress(cellFrame)
+                    })
     }
 }
 
 struct PhotosBrowserView: View {
     var onPlay: (URL, [PlaylistItem]) -> Void
-    @State private var status: PHAuthorizationStatus =
-        PHPhotoLibrary.authorizationStatus(for: .readWrite)
-    @State private var assets: [PHAsset] = []
+    /// Keep-alive session: grids/counts/expansion
+    /// survive push/pop, first paint is synchronous.
+    @ObservedObject private var session =
+        AlbumSession.shared
+    private var status: PHAuthorizationStatus {
+        get { session.status }
+        nonmutating set { session.status = newValue }
+    }
+    private var assets: [PHAsset] {
+        get { session.assets }
+        nonmutating set { session.assets = newValue }
+    }
+    private var albumHasLoaded: Bool {
+        get { session.hasLoaded }
+        nonmutating set { session.hasLoaded = newValue }
+    }
+    private var albumLoading: Bool {
+        get { session.loading }
+        nonmutating set { session.loading = newValue }
+    }
+    private var cachedVisibleCount: Int {
+        get { session.cachedVisibleCount }
+        nonmutating set {
+            session.cachedVisibleCount = newValue
+        }
+    }
+    private var cachedHiddenCount: Int {
+        get { session.cachedHiddenCount }
+        nonmutating set {
+            session.cachedHiddenCount = newValue
+        }
+    }
+    private var albumDisplayLimit: Int {
+        get { session.displayLimit }
+        nonmutating set { session.displayLimit = newValue }
+    }
+    private var hiddenDisplayLimit: Int {
+        get { session.hiddenDisplayLimit }
+        nonmutating set {
+            session.hiddenDisplayLimit = newValue
+        }
+    }
     @State private var loadingID: String?
     @State private var errorText = ""
     @State private var changeObserver: PhotosChangeObserver?
@@ -1153,12 +1845,21 @@ struct PhotosBrowserView: View {
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var importingPicked = false
-    @State private var addedDocs: [URL] = []
+    private var addedDocs: [URL] {
+        get { session.addedDocs }
+        nonmutating set { session.addedDocs = newValue }
+    }
     @State private var statusSeq = 0
     @State private var pendingDeleteAdded: URL?
     // Build 76: rename + transfer-to-server from the
     // added-list long-press menu.
     @State private var pendingRenameAdded: URL?
+    @State private var pendingRemarkAdded: URL?
+    @State private var addedRemarkDraft = ""
+    /// File-metadata remarks (comment/description),
+    /// keyed by asset localIdentifier / vault id /
+    /// local path. Preferred over the 源库 record.
+    @State private var fileRemarks: [String: String] = [:]
     @State private var renameDraft = ""
     // Build 80: custom long-press menus. SwiftUI
     // contextMenu on a Button row inside List (plus
@@ -1185,19 +1886,35 @@ struct PhotosBrowserView: View {
     // so watermark recovery on every reload does
     // not re-query PHAssetResource for every asset.
     @State private var originalStemCache:
-        [String: String] = [:]
+        [String: String] = AlbumAssetCache.stems
     // Build 82 (Scott 2026-12-25 「相册为什么初始
     // 状态是折叠的」): the album page exists to
     // browse videos, so the main grid starts
     // expanded; the header can still collapse it.
     // Added list remains first when present. Hidden
     // album stays collapsed separately for privacy.
-    @State private var albumGridExpanded = true
+    private var albumGridExpanded: Bool {
+        get { session.gridExpanded }
+        nonmutating set { session.gridExpanded = newValue }
+    }
     // Build 81 (Scott 2026-12-25 「相册能访问隐藏相册吗」
     // 「增加」): hidden smart album, full access only,
     // collapsed entry below the album grid; optional
     // Face ID lock before expanding.
-    @State private var hiddenAssets: [PHAsset] = []
+    private var hiddenAssets: [PHAsset] {
+        get { session.hiddenAssets }
+        nonmutating set { session.hiddenAssets = newValue }
+    }
+    private var vaultItems: [HiddenVaultItem] {
+        get { session.vaultItems }
+        nonmutating set { session.vaultItems = newValue }
+    }
+    private var unresolvedHiddenIDs: [String] {
+        get { session.unresolvedHiddenIDs }
+        nonmutating set {
+            session.unresolvedHiddenIDs = newValue
+        }
+    }
     // Build 83: PhotoKit hide/unhide can succeed while
     // the smartAlbumAllHidden fetch still returns 0
     // (Scott log 2026-12-25 17:44: hide success, then
@@ -1209,15 +1926,22 @@ struct PhotosBrowserView: View {
         [String: PHAsset] = [:]
     @State private var pendingVisibilityHidden:
         [String: Bool] = [:]
+    @State private var knownHiddenAssetIDs:
+        Set<String> = KnownHiddenAssets.load()
     @State private var reloadGeneration = 0
-    @State private var hiddenExpanded = false
+    private var hiddenExpanded: Bool {
+        get { session.hiddenExpanded }
+        nonmutating set { session.hiddenExpanded = newValue }
+    }
     @State private var hiddenUnlocked = false
     @AppStorage("yuanku.hiddenAlbumFaceIDLock")
     private var hiddenFaceIDLock = false
     // Build 82 hidden-album categories (源库-local
-    // only). Selection: nil = 全部, the sentinel
-    // below = 未分类, otherwise a category UUID
-    // string. Category names render only while the
+    // only). Selection: the sentinel below = 未分类,
+    // otherwise a category UUID string. There is no
+    // 全部 chip (Scott 2026-12-25): the default is
+    // the first custom category, or 未分类 when none
+    // exists. Category names render only while the
     // hidden section is expanded (and unlocked when
     // the Face ID lock is on), so a collapsed or
     // locked section never leaks them.
@@ -1229,7 +1953,17 @@ struct PhotosBrowserView: View {
     @State private var hiddenCategoryRelations:
         [String: [String]] =
         HiddenAlbumCategories.loadRelations()
-    @State private var selectedHiddenCategory: String?
+    private var selectedHiddenCategory: String? {
+        get { session.selectedCategory }
+        nonmutating set {
+            session.selectedCategory = newValue
+        }
+    }
+    /// Global frame of the long-pressed cell; menus
+    /// and their move/category sub-panels anchor here.
+    @State private var menuAnchor: CGRect = .zero
+    @State private var activeAlbumCategorySheet:
+        AlbumCategorySheet?
     @State private var creatingCategory = false
     @State private var newCategoryDraft = ""
     @State private var menuCategory: HiddenAlbumCategory?
@@ -1238,7 +1972,11 @@ struct PhotosBrowserView: View {
     @State private var categoryRenameDraft = ""
     @State private var pendingDeleteCategory:
         HiddenAlbumCategory?
-    @State private var categoryPickerAsset: PHAsset?
+    @State private var categoryPickerID: String?
+    @State private var menuVaultItem: HiddenVaultItem?
+    @State private var pendingRenameVaultItem:
+        HiddenVaultItem?
+    @State private var importingVaultIDs: Set<String> = []
     @State private var categoryPickerSelection:
         Set<String> = []
     @State private var categoryPickerNewDraft = ""
@@ -1249,11 +1987,11 @@ struct PhotosBrowserView: View {
     // picker. Snapshot the source hidden state so
     // the sheet options stay stable while presented.
     @State private var moveDestinationAsset: PHAsset?
+    @State private var moveDestinationVaultItem:
+        HiddenVaultItem?
     @State private var moveDestinationIsHidden = false
     @State private var moveDestinationNewDraft = ""
     @State private var moveDestinationError = ""
-    @State private var suppressCategoryChipTapUntil =
-        Date.distantPast
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     // Build 63 (Scott 2026-12-24: 「不需要恢复这个功能」):
@@ -1270,14 +2008,13 @@ struct PhotosBrowserView: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
             }
-            if status == .authorized {
-                hiddenSection
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
         }
         .listStyle(.plain)
+        .transaction { $0.animation = nil }
+        .animation(nil, value: albumGridExpanded)
+        .animation(nil, value: hiddenExpanded)
+        .animation(nil, value: assets.count)
+        .animation(nil, value: hiddenAssets.count)
         // Clear the floating tab bar (+ prominent circle)
         // so the last rows/grid row are never under it.
         .contentMargins(.bottom, 128, for: .scrollContent)
@@ -1301,196 +2038,6 @@ struct PhotosBrowserView: View {
         // page -- the toolbar "+" at top right. No
         // empty-state add button, no grid trailing + tile,
         // no added-list trailing + row.
-        .alert("重命名", isPresented: Binding(
-            get: { pendingRenameAdded != nil },
-            set: { if !$0 { pendingRenameAdded = nil } })) {
-            TextField("新名称", text: $renameDraft)
-            Button("保存") {
-                if let doc = pendingRenameAdded {
-                    renameAdded(doc, to: renameDraft)
-                }
-                pendingRenameAdded = nil
-            }
-            Button("取消", role: .cancel) {
-                pendingRenameAdded = nil
-            }
-        } message: {
-            Text("保留原扩展名，只改源库里的文件。")
-        }
-        .alert("重命名", isPresented: Binding(
-            get: { pendingRenameAsset != nil },
-            set: { if !$0 { pendingRenameAsset = nil } })) {
-            TextField("显示名称", text: $assetRenameDraft)
-            Button("保存") {
-                if let asset = pendingRenameAsset {
-                    saveAssetDisplayName(asset,
-                                         to: assetRenameDraft)
-                }
-                pendingRenameAsset = nil
-            }
-            Button("取消", role: .cancel) {
-                pendingRenameAsset = nil
-            }
-        } message: {
-            Text("只改源库里显示的名称，不改系统相册原文件名；分类水印会自动保留。清空保存可恢复默认显示。")
-        }
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuAdded != nil },
-                set: { if !$0 { menuAdded = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let doc = menuAdded else { return }
-                renameDraft = doc.deletingPathExtension()
-                    .lastPathComponent
-                menuAdded = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameAdded = doc
-                }
-            } label: {
-                Label("重命名", systemImage: "pencil")
-            }
-            Button(role: .destructive) {
-                guard let doc = menuAdded else { return }
-                menuAdded = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingDeleteAdded = doc
-                }
-            } label: {
-                Label("删除文件", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuAdded = nil }
-        } message: { EmptyView() }
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuAsset != nil },
-                set: { if !$0 { menuAsset = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let asset = menuAsset else { return }
-                assetRenameDraft = displayName(for: asset)
-                    ?? AlbumAssetDisplayNames
-                        .parse(originalStem(for: asset)).base
-                menuAsset = nil
-                // Let the bottom menu finish dismissing
-                // before the alert, same as added rename.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameAsset = asset
-                }
-            } label: {
-                Label("重命名", systemImage: "pencil")
-            }
-            Button {
-                guard let asset = menuAsset else { return }
-                let isHidden = menuAssetIsHidden
-                menuAsset = nil
-                // Same 0.35s dismissal chain as rename /
-                // 设置分类 so the destination sheet is
-                // never swallowed by the bottom menu.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    openMoveDestination(asset,
-                                        isHidden: isHidden)
-                }
-            } label: {
-                Label("移动到…", systemImage: "folder")
-            }
-            Button {
-                guard let asset = menuAsset else { return }
-                menuAsset = nil
-                // Let the bottom menu finish dismissing
-                // before the sheet, same 0.35s chain as
-                // rename, so they never swallow each
-                // other. Setting categories on a main-
-                // album video does not hide it; the
-                // relations apply when it is moved to
-                // Hidden later.
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    openCategoryPicker(asset)
-                }
-            } label: {
-                Label("设置分类", systemImage: "tag")
-            }
-            Button(role: .destructive) {
-                guard let asset = menuAsset else { return }
-                menuAsset = nil
-                delete(asset)
-            } label: {
-                Label("删除原视频", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuAsset = nil }
-        } message: { EmptyView() }
-        .alert("新建分类", isPresented: $creatingCategory) {
-            TextField("分类名称", text: $newCategoryDraft)
-            Button("保存") {
-                if let category = createCategory(
-                    named: newCategoryDraft) {
-                    selectedHiddenCategory =
-                        category.id.uuidString
-                }
-                newCategoryDraft = ""
-            }
-            Button("取消", role: .cancel) {
-                newCategoryDraft = ""
-            }
-        } message: {
-            Text("分类只保存在源库里，不改变系统隐藏相册。")
-        }
-        .alert("重命名分类", isPresented: Binding(
-            get: { pendingRenameCategory != nil },
-            set: { if !$0 { pendingRenameCategory = nil } })) {
-            TextField("分类名称", text: $categoryRenameDraft)
-            Button("保存") {
-                if let category = pendingRenameCategory {
-                    renameCategory(category,
-                                   to: categoryRenameDraft)
-                }
-                pendingRenameCategory = nil
-            }
-            Button("取消", role: .cancel) {
-                pendingRenameCategory = nil
-            }
-        } message: {
-            Text("只改源库里的分类名称，不影响视频。")
-        }
-        .bottomConfirmationDialog("",
-            isPresented: Binding(
-                get: { menuCategory != nil },
-                set: { if !$0 { menuCategory = nil } }),
-            titleVisibility: .hidden) {
-            Button {
-                guard let category = menuCategory else { return }
-                categoryRenameDraft = category.name
-                menuCategory = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingRenameCategory = category
-                }
-            } label: {
-                Label("重命名分类", systemImage: "pencil")
-            }
-            Button(role: .destructive) {
-                guard let category = menuCategory else { return }
-                menuCategory = nil
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    pendingDeleteCategory = category
-                }
-            } label: {
-                Label("删除分类", systemImage: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            Button("取消", role: .cancel) { menuCategory = nil }
-        } message: { EmptyView() }
         .bottomConfirmationDialog("删除分类？",
             isPresented: Binding(
                 get: { pendingDeleteCategory != nil },
@@ -1512,18 +2059,7 @@ struct PhotosBrowserView: View {
         } message: {
             Text("只删除分类和它与视频的关系，不删除任何视频。没有其他分类的视频会变成未分类。")
         }
-        .sheet(isPresented: Binding(
-            get: { categoryPickerAsset != nil },
-            set: { if !$0 { categoryPickerAsset = nil } })) {
-            categoryPickerSheet
-                .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: Binding(
-            get: { moveDestinationAsset != nil },
-            set: { if !$0 { moveDestinationAsset = nil } })) {
-            moveDestinationSheet
-                .presentationDetents([.medium, .large])
-        }
+        .overlay { albumOptionOverlay }
         .navigationTitle("相册")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -1540,7 +2076,7 @@ struct PhotosBrowserView: View {
         .yuankuPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .overlay(alignment: .bottom) {
-            if importingPicked || !errorText.isEmpty {
+            if importingPicked || errorText.isEmpty == false {
                 Text(errorText)
                     .font(.footnote)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1573,25 +2109,40 @@ struct PhotosBrowserView: View {
             }
             reload()
             refreshAddedDocs()
+            refreshVaultItems()
+            refreshFileRemarks()
         }
         .onDisappear {
-            hiddenExpanded = false
+            // Keep-alive: expansion/selection survive
+            // leaving. Only the Face ID lock re-collapses
+            // hidden for privacy; without the lock the
+            // section stays as the user left it (no
+            // re-entry jump/flash).
+            if hiddenFaceIDLock { hiddenExpanded = false }
             hiddenUnlocked = false
             creatingCategory = false
             menuCategory = nil
             pendingRenameCategory = nil
             pendingDeleteCategory = nil
-            categoryPickerAsset = nil
+            categoryPickerID = nil
             moveDestinationAsset = nil
+            activeAlbumCategorySheet = nil
             if let changeObserver {
                 PHPhotoLibrary.shared().unregisterChangeObserver(changeObserver)
                 self.changeObserver = nil
             }
+            // On-demand: free grids/thumbs on leave.
+            session.release()
+            fileRemarks = [:]
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { reload(); refreshAddedDocs() }
+            if phase == .active { reload(); refreshAddedDocs(); refreshVaultItems() }
         }
-        .refreshable { reload(); refreshAddedDocs() }
+        .refreshable { reload(); refreshAddedDocs(); refreshVaultItems() }
+        .onAppear { normalizeHiddenCategorySelection() }
+        .onChange(of: hiddenCategories) { _ in
+            normalizeHiddenCategorySelection()
+        }
         .photosPicker(isPresented: $pickingPhotos,
                       selection: $photoItems,
                       maxSelectionCount: 20, matching: .videos)
@@ -1615,6 +2166,342 @@ struct PhotosBrowserView: View {
         }
     }
 
+
+    /// Album options use the player's floating frosted
+    /// panel (Scott 2026-12-25: long-press / move-to
+    /// colours must match; global option style).
+    @ViewBuilder
+    private var albumOptionOverlay: some View {
+        if let asset = menuAsset {
+            // Long-press menu anchored at the pressed
+            // cell (flips above/below at edges), same
+            // frosted option style; move/category
+            // sub-panels reuse the same anchor.
+            FloatingPanel(
+                title: "视频选项",
+                maxWidth: 320,
+                preferredContentHeight: 232,
+                pointAnchor: menuAnchor,
+                onClose: { menuAsset = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "备注") {
+                        assetRenameDraft =
+                            displayName(for: asset) ?? ""
+                        menuAsset = nil
+                        pendingRenameAsset = asset
+                    }
+                    OptionPanelRow(icon: "folder",
+                                   title: "移动到…") {
+                        let isHidden = menuAssetIsHidden
+                        menuAsset = nil
+                        openMoveDestination(
+                            asset, isHidden: isHidden)
+                    }
+                    OptionPanelRow(icon: "tag",
+                                   title: "设置分类") {
+                        menuAsset = nil
+                        openCategoryPicker(asset)
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除原视频",
+                                   destructive: true) {
+                        menuAsset = nil
+                        delete(asset)
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuAsset = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let item = menuVaultItem {
+            // Vault item menu: same rows/order as the
+            // album asset menu; delete removes the
+            // vault video (and the Photos original
+            // when PhotoKit can still fetch it).
+            FloatingPanel(
+                title: "视频选项",
+                maxWidth: 320,
+                preferredContentHeight: 232,
+                pointAnchor: menuAnchor,
+                onClose: { menuVaultItem = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "备注") {
+                        assetRenameDraft =
+                            displayName(forID: item.id) ?? ""
+                        menuVaultItem = nil
+                        pendingRenameVaultItem = item
+                    }
+                    OptionPanelRow(icon: "folder",
+                                   title: "移动到…") {
+                        menuVaultItem = nil
+                        openMoveDestination(item)
+                    }
+                    OptionPanelRow(icon: "tag",
+                                   title: "设置分类") {
+                        menuVaultItem = nil
+                        openCategoryPicker(id: item.id)
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除视频",
+                                   destructive: true) {
+                        menuVaultItem = nil
+                        deleteVaultItem(item)
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuVaultItem = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let doc = menuAdded {
+            FloatingPanel(
+                title: "视频选项",
+                maxWidth: 320,
+                preferredContentHeight: 188,
+                pointAnchor: menuAnchor,
+                onClose: { menuAdded = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "备注") {
+                        let doc = doc
+                        menuAdded = nil
+                        Task { @MainActor in
+                            addedRemarkDraft =
+                                await VideoRemarkMetadata
+                                    .read(url: doc) ?? ""
+                            pendingRemarkAdded = doc
+                        }
+                    }
+                    OptionPanelRow(icon: "pencil",
+                                   title: "重命名") {
+                        renameDraft = doc
+                            .deletingPathExtension()
+                            .lastPathComponent
+                        menuAdded = nil
+                        pendingRenameAdded = doc
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除文件",
+                                   destructive: true) {
+                        menuAdded = nil
+                        pendingDeleteAdded = doc
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuAdded = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let category = menuCategory {
+            FloatingPanel(
+                title: "分类选项",
+                maxWidth: 320,
+                preferredContentHeight: 144,
+                pointAnchor: menuAnchor,
+                onClose: { menuCategory = nil }) {
+                VStack(spacing: 6) {
+                    OptionPanelRow(icon: "pencil",
+                                   title: "重命名分类") {
+                        categoryRenameDraft = category.name
+                        menuCategory = nil
+                        pendingRenameCategory = category
+                    }
+                    OptionPanelRow(icon: "trash",
+                                   title: "删除分类",
+                                   destructive: true) {
+                        menuCategory = nil
+                        pendingDeleteCategory = category
+                    }
+                    OptionPanelRow(icon: "xmark",
+                                   title: "取消") {
+                        menuCategory = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+            }
+        } else if let sheet = activeAlbumCategorySheet {
+            FloatingPanel(
+                title: sheet == .categoryPicker
+                    ? "设置分类" : "移动到",
+                maxWidth: 360,
+                preferredContentHeight: min(
+                    460, 176 + CGFloat(
+                        hiddenCategories.count) * 50),
+                pointAnchor: menuAnchor,
+                onClose: {
+                    activeAlbumCategorySheet = nil
+                    categoryPickerID = nil
+                    moveDestinationAsset = nil
+                    moveDestinationVaultItem = nil
+                }) {
+                if sheet == .categoryPicker {
+                    categoryPickerSheet
+                } else {
+                    moveDestinationSheet
+                }
+            }
+        } else if pendingRenameAdded != nil {
+            albumTextPanel(
+                title: "重命名", placeholder: "新名称",
+                text: $renameDraft,
+                message: "保留原扩展名，只改源库里的文件。",
+                onCancel: { pendingRenameAdded = nil },
+                onSave: {
+                    if let doc = pendingRenameAdded {
+                        renameAdded(doc, to: renameDraft)
+                    }
+                    pendingRenameAdded = nil
+                })
+        } else if pendingRemarkAdded != nil {
+            albumTextPanel(
+                title: "备注", placeholder: "备注（可清空）",
+                text: $addedRemarkDraft,
+                message: "备注会直接写入这个视频文件的 comment/description 元数据。清空保存移除备注。",
+                onCancel: { pendingRemarkAdded = nil },
+                onSave: {
+                    if let doc = pendingRemarkAdded {
+                        saveAddedRemark(
+                            doc, to: addedRemarkDraft)
+                    }
+                    pendingRemarkAdded = nil
+                })
+        } else if pendingRenameAsset != nil {
+            albumTextPanel(
+                title: "备注", placeholder: "备注（可清空）",
+                text: $assetRenameDraft,
+                message: "备注会写入视频文件的 comment/description 元数据：导出带备注的副本替换相册原件（保留创建时间/位置），失败保留原件。清空保存移除备注。",
+                onCancel: { pendingRenameAsset = nil },
+                onSave: {
+                    if let asset = pendingRenameAsset {
+                        saveAssetDisplayName(
+                            asset, to: assetRenameDraft)
+                    }
+                    pendingRenameAsset = nil
+                })
+        } else if pendingRenameVaultItem != nil {
+            albumTextPanel(
+                title: "备注", placeholder: "备注（可清空）",
+                text: $assetRenameDraft,
+                message: "备注会写入保险箱视频文件的 comment/description 元数据。清空保存移除备注。",
+                onCancel: { pendingRenameVaultItem = nil },
+                onSave: {
+                    if let item = pendingRenameVaultItem {
+                        saveVaultDisplayName(
+                            item, to: assetRenameDraft)
+                    }
+                    pendingRenameVaultItem = nil
+                })
+        } else if creatingCategory {
+            albumTextPanel(
+                title: "新建分类", placeholder: "分类名称",
+                text: $newCategoryDraft,
+                message: "分类只保存在源库保险箱里。",
+                onCancel: {
+                    creatingCategory = false
+                    newCategoryDraft = ""
+                },
+                onSave: {
+                    if let category = createCategory(
+                        named: newCategoryDraft) {
+                        selectedHiddenCategory =
+                            category.id.uuidString
+                    }
+                    creatingCategory = false
+                    newCategoryDraft = ""
+                })
+        } else if pendingRenameCategory != nil {
+            albumTextPanel(
+                title: "重命名分类", placeholder: "分类名称",
+                text: $categoryRenameDraft,
+                message: "只改源库里的分类名称，不影响视频。",
+                onCancel: { pendingRenameCategory = nil },
+                onSave: {
+                    if let category = pendingRenameCategory {
+                        renameCategory(
+                            category, to: categoryRenameDraft)
+                    }
+                    pendingRenameCategory = nil
+                })
+        }
+    }
+
+    private func albumTextPanel(
+        title: String, placeholder: String,
+        text: Binding<String>, message: String,
+        onCancel: @escaping () -> Void,
+        onSave: @escaping () -> Void) -> some View {
+        FloatingPanel(title: title, maxWidth: 360,
+                      preferredContentHeight: 216,
+                      pointAnchor: menuAnchor,
+                      onClose: onCancel) {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField(placeholder, text: text)
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .background(
+                        AppTheme.cardSecondaryBackground(
+                            colorScheme),
+                        in: RoundedRectangle(cornerRadius: 14))
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                OptionPanelRow(icon: "checkmark",
+                               title: "保存",
+                               selected: true,
+                               action: onSave)
+                OptionPanelRow(icon: "xmark",
+                               title: "取消",
+                               action: onCancel)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 14)
+        }
+    }
+
+    private func albumNewCategoryRow(
+        placeholder: String, text: Binding<String>,
+        buttonTitle: String, error: String,
+        action: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "plus")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(AppTheme.accent)
+                    .frame(width: 26)
+                TextField(placeholder, text: text)
+                    .textInputAutocapitalization(.never)
+                    .frame(minHeight: 44)
+                Button(buttonTitle, action: action)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(AppTheme.accent)
+                    .frame(minHeight: 44)
+                    .disabled(text.wrappedValue
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .background(
+                AppTheme.cardSecondaryBackground(colorScheme),
+                in: RoundedRectangle(cornerRadius: 14))
+            if !error.isEmpty {
+                Text(error).font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
     @ViewBuilder
     private var albumContent: some View {
         switch status {
@@ -1623,6 +2510,17 @@ struct PhotosBrowserView: View {
                 // Build 70/71: no big empty state above the
                 // added list; toolbar + is the add entry.
                 EmptyView()
+            } else if assets.isEmpty,
+                      albumLoading || !albumHasLoaded {
+                VStack(spacing: 12) {
+                    ProgressView("正在读取相册…")
+                    if cachedVisibleCount > 0 {
+                        Text("相册（\(cachedVisibleCount)）")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 340)
             } else if assets.isEmpty {
                 ContentUnavailableView {
                     Label("相册里没有视频", systemImage: "photo.on.rectangle")
@@ -1674,16 +2572,29 @@ struct PhotosBrowserView: View {
                                         GridItem(.flexible(), spacing: 3),
                                         GridItem(.flexible(), spacing: 3)],
                               spacing: 3) {
-                    ForEach(assets, id: \.localIdentifier) { asset in
+                    ForEach(Array(assets.prefix(albumDisplayLimit)), id: \.localIdentifier) { asset in
                         PhotoAssetCell(asset: asset,
                                        displayName: displayName(for: asset),
                                        loading: loadingID == asset.localIdentifier,
                                        onTap: { play(asset, in: assets) },
-                                       onLongPress: {
+                                       onLongPress: { frame in
+                                           menuAnchor = frame
                                            menuAsset = asset
-                                           menuAssetIsHidden =
-                                               asset.isHidden
+                                           // Grid context, not
+                                           // asset.isHidden: a
+                                           // just-moved asset
+                                           // object can lag.
+                                           menuAssetIsHidden = false
                                        })
+                        .onAppear {
+                            if asset.localIdentifier
+                                == assets.prefix(
+                                    albumDisplayLimit).last?
+                                    .localIdentifier,
+                               albumDisplayLimit < assets.count {
+                                albumDisplayLimit += 120
+                            }
+                        }
                     }
                     }
                     .padding(3)
@@ -1718,12 +2629,14 @@ struct PhotosBrowserView: View {
         }
     }
 
-    /// Build 81: hidden album (smartAlbumAllHidden),
-    /// full access only -- limited access cannot see it
-    /// and the system picker never shows it. Collapsed
-    /// by default; optional Face ID lock gates expand.
-    /// Cells reuse PhotoAssetCell: tap plays, long-press
-    /// red delete-original menu, same as the album grid.
+    /// Hidden vault section: grid reads the sandbox
+    /// vault (Documents/HiddenVault), not the system
+    /// hidden album PhotoKit cannot reliably fetch.
+    /// Collapsed by default; optional Face ID lock
+    /// gates expand. Unresolved system-hidden IDs
+    /// (build 88 placeholder) keep counting, with
+    /// the unhide-in-Photos instruction; they import
+    /// into the vault automatically once visible.
     @ViewBuilder
     private var hiddenSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1734,7 +2647,7 @@ struct PhotosBrowserView: View {
                     HStack {
                         Image(systemName: "eye.slash")
                             .font(.subheadline.weight(.semibold))
-                        Text("隐藏相册（\(hiddenAssets.count)）")
+                        Text("隐藏相册（\(albumHasLoaded || !vaultItems.isEmpty || !unresolvedHiddenIDs.isEmpty ? vaultItems.count + unresolvedHiddenIDs.count : cachedHiddenCount)）")
                             .font(.headline)
                         Spacer()
                         Image(systemName: hiddenExpanded
@@ -1762,24 +2675,33 @@ struct PhotosBrowserView: View {
             .padding(.top, 18)
             if !hiddenExpanded {
                 Text(hiddenFaceIDLock
-                     ? "已开启 Face ID 锁，点开验证后浏览隐藏相册视频。"
-                     : "点开浏览隐藏相册视频；点锁图标可开启 Face ID 锁。")
+                     ? "已开启 Face ID 锁，点开验证后浏览保险箱视频。"
+                     : "保险箱视频保存在源库里，点开浏览；点锁图标可开启 Face ID 锁。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
             } else {
-                // Build 82: category bar only inside the
-                // expanded (and, when locked, verified)
-                // hidden section -- a collapsed section
-                // never shows category names.
+                // Category bar only inside the expanded
+                // (and, when locked, verified) section.
                 hiddenCategoryBar
-                if hiddenAssets.isEmpty {
-                    Text("隐藏相册里没有视频。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                if !importingVaultIDs.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在导入保险箱…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                }
+                if vaultItems.isEmpty,
+                   unresolvedHiddenIDs.isEmpty,
+                   albumLoading || !albumHasLoaded {
+                    ProgressView("正在读取隐藏相册…")
                         .padding(.horizontal, 16)
-                } else if filteredHiddenAssets.isEmpty {
-                    Text("这个分类里没有隐藏视频。长按视频选「设置分类」可加入。")
+                } else if filteredVaultItems.isEmpty {
+                    Text(unresolvedHiddenIDs.isEmpty
+                         ? "隐藏相册里没有视频。长按主相册视频选「移动到…」可移入保险箱。"
+                         : "这个分类里还没有保险箱视频。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 16)
@@ -1788,20 +2710,38 @@ struct PhotosBrowserView: View {
                                     GridItem(.flexible(), spacing: 3),
                                     GridItem(.flexible(), spacing: 3)],
                           spacing: 3) {
-                    ForEach(filteredHiddenAssets,
-                            id: \.localIdentifier) { asset in
-                        PhotoAssetCell(asset: asset,
-                                       displayName: displayName(for: asset),
-                                       loading: loadingID == asset.localIdentifier,
-                                       onTap: { play(asset, in: filteredHiddenAssets) },
-                                       onLongPress: {
-                                           menuAsset = asset
-                                           menuAssetIsHidden =
-                                               asset.isHidden
-                                       })
+                    ForEach(Array(filteredVaultItems.prefix(hiddenDisplayLimit)),
+                            id: \.id) { item in
+                        VaultVideoCell(
+                            item: item,
+                            displayName:
+                                displayName(forID: item.id),
+                            onTap: {
+                                playVault(item,
+                                    in: filteredVaultItems)
+                            },
+                            onLongPress: { frame in
+                                menuAnchor = frame
+                                menuVaultItem = item
+                            })
+                        .onAppear {
+                            if item.id
+                                == filteredVaultItems.prefix(
+                                    hiddenDisplayLimit).last?.id,
+                               hiddenDisplayLimit
+                                < filteredVaultItems.count {
+                                hiddenDisplayLimit += 120
+                            }
+                        }
                     }
                 }
                 .padding(3)
+                }
+                if !unresolvedHiddenIDs.isEmpty {
+                    Text("有 \(unresolvedHiddenIDs.count) 个系统隐藏视频暂时读不到（分类记录还在）。请在照片 App 的「隐藏」相册里取消隐藏，回到源库会自动导入保险箱。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
                 }
             }
         }
@@ -1813,38 +2753,75 @@ struct PhotosBrowserView: View {
     /// order, for one asset. Stale IDs (category
     /// deleted elsewhere) never count as categorized.
     private func validCategoryIDs(
-        for asset: PHAsset) -> [String] {
-        let assigned = Set(hiddenCategoryRelations[
-            asset.localIdentifier] ?? [])
+        forID id: String) -> [String] {
+        let assigned = Set(
+            hiddenCategoryRelations[id] ?? [])
         return hiddenCategories
             .map { $0.id.uuidString }
             .filter { assigned.contains($0) }
     }
 
+    private func validCategoryIDs(
+        for asset: PHAsset) -> [String] {
+        validCategoryIDs(forID: asset.localIdentifier)
+    }
+
+    /// Counts cover vault items plus unresolved
+    /// system-hidden IDs: their relations survived
+    /// (build 88 screenshot showed 采访 0 while two
+    /// categorized videos sat as placeholders).
     private func hiddenCategoryCount(
         _ category: HiddenAlbumCategory) -> Int {
         let id = category.id.uuidString
-        return hiddenAssets.filter {
-            validCategoryIDs(for: $0).contains(id)
+        let vault = vaultItems.filter {
+            validCategoryIDs(forID: $0.id).contains(id)
         }.count
+        let unresolved = unresolvedHiddenIDs.filter {
+            validCategoryIDs(forID: $0).contains(id)
+        }.count
+        return vault + unresolved
     }
 
     private var uncategorizedHiddenCount: Int {
-        hiddenAssets.filter {
-            validCategoryIDs(for: $0).isEmpty
+        vaultItems.filter {
+            validCategoryIDs(forID: $0.id).isEmpty
+        }.count + unresolvedHiddenIDs.filter {
+            validCategoryIDs(forID: $0).isEmpty
         }.count
     }
 
-    private var filteredHiddenAssets: [PHAsset] {
-        guard let selected = selectedHiddenCategory
-        else { return hiddenAssets }
+    private var defaultHiddenCategorySelection: String {
+        hiddenCategories.first?.id.uuidString
+            ?? Self.uncategorizedSelection
+    }
+
+    /// Keep selection on a visible chip: first
+    /// category by default, 未分类 when no category
+    /// exists, and fall back the same way when the
+    /// selected category is deleted.
+    private func normalizeHiddenCategorySelection() {
+        guard let selected = selectedHiddenCategory,
+              selected == Self.uncategorizedSelection
+                || hiddenCategories.contains(
+                    where: { $0.id.uuidString == selected })
+        else {
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
+            return
+        }
+    }
+
+    private var filteredVaultItems: [HiddenVaultItem] {
+        let selected = selectedHiddenCategory
+            ?? defaultHiddenCategorySelection
         if selected == Self.uncategorizedSelection {
-            return hiddenAssets.filter {
-                validCategoryIDs(for: $0).isEmpty
+            return vaultItems.filter {
+                validCategoryIDs(forID: $0.id).isEmpty
             }
         }
-        return hiddenAssets.filter {
-            validCategoryIDs(for: $0).contains(selected)
+        return vaultItems.filter {
+            validCategoryIDs(forID: $0.id)
+                .contains(selected)
         }
     }
 
@@ -1853,12 +2830,6 @@ struct PhotosBrowserView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 hiddenCategoryChip(
-                    title: "全部",
-                    count: hiddenAssets.count,
-                    selected: selectedHiddenCategory == nil) {
-                    selectedHiddenCategory = nil
-                }
-                hiddenCategoryChip(
                     title: "未分类",
                     count: uncategorizedHiddenCount,
                     selected: selectedHiddenCategory
@@ -1866,13 +2837,14 @@ struct PhotosBrowserView: View {
                     selectedHiddenCategory =
                         Self.uncategorizedSelection
                 }
-                ForEach(hiddenCategories) { category in
+                ForEach(Array(hiddenCategories)) { category in
                     hiddenCategoryChip(
                         title: category.name,
                         count: hiddenCategoryCount(category),
                         selected: selectedHiddenCategory
                             == category.id.uuidString,
-                        onLongPress: {
+                        onLongPress: { frame in
+                            menuAnchor = frame
                             menuCategory = category
                         }) {
                         selectedHiddenCategory =
@@ -1889,11 +2861,11 @@ struct PhotosBrowserView: View {
                         Text("分类")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(AppTheme.accent)
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                     .background(
-                        Color.accentColor.opacity(0.15),
+                        AppTheme.cardSecondaryBackground(colorScheme),
                         in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -1907,296 +2879,192 @@ struct PhotosBrowserView: View {
 
     private func hiddenCategoryChip(
         title: String, count: Int, selected: Bool,
-        onLongPress: (() -> Void)? = nil,
+        onLongPress: ((CGRect) -> Void)? = nil,
         action: @escaping () -> Void) -> some View {
-        Button {
-            // Release after a long press opens the
-            // rename/delete menu, not the filter tap.
-            guard Date() >= suppressCategoryChipTapUntil
-            else { return }
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.caption.weight(.semibold))
-                    .opacity(0.75)
-            }
-            .foregroundStyle(selected
-                             ? Color.black : Color.primary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
-            .background(selected
-                        ? Color.accentColor
-                        : Color.secondary.opacity(0.15),
-                        in: Capsule())
-            .contentShape(Capsule())
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Text("\(count)")
+                .font(.caption.weight(.semibold))
+                .opacity(0.75)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    guard let onLongPress else { return }
-                    suppressCategoryChipTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+        .foregroundStyle(selected
+                         ? AppTheme.accent : Color.primary)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(selected
+                    ? Color.panelSelection
+                    : AppTheme.cardSecondaryBackground(colorScheme),
+                    in: Capsule())
+        .modifier(AlbumPressModifier(
+            onTap: action, onLongPress: onLongPress))
         .accessibilityLabel("\(title)，\(count) 个隐藏视频")
         .accessibilityHint(onLongPress == nil
                            ? "筛选隐藏视频"
-                           : "筛选隐藏视频，长按重命名或删除分类")
+                           : "筛选隐藏视频，长按备注或删除分类")
     }
 
     @ViewBuilder
     private var categoryPickerSheet: some View {
-        NavigationStack {
-            List {
-                Section {
-                    if hiddenCategories.isEmpty {
-                        Text("还没有分类，在下面新建一个。")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(hiddenCategories) { category in
-                            let id = category.id.uuidString
-                            let checked =
-                                categoryPickerSelection
-                                .contains(id)
-                            Button {
-                                if checked {
-                                    categoryPickerSelection
-                                        .remove(id)
-                                } else {
-                                    categoryPickerSelection
-                                        .insert(id)
-                                }
-                                categoryPickerError = ""
-                            } label: {
-                                HStack {
-                                    Text(category.name)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if checked {
-                                        Image(systemName:
-                                                "checkmark")
-                                            .font(.subheadline
-                                                .weight(.semibold))
-                                            .foregroundStyle(
-                                                Color.accentColor)
-                                    }
-                                }
-                                .contentShape(Rectangle())
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("选择分类（可多选）")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                if hiddenCategories.isEmpty {
+                    Text("还没有分类，在下面新建一个。")
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 12)
+                } else {
+                    ForEach(Array(hiddenCategories)) { category in
+                        let id = category.id.uuidString
+                        let checked = categoryPickerSelection
+                            .contains(id)
+                        OptionPanelRow(
+                            icon: "folder",
+                            title: category.name,
+                            trailing: "\(hiddenCategoryCount(category))",
+                            selected: checked) {
+                            if checked {
+                                categoryPickerSelection.remove(id)
+                            } else {
+                                categoryPickerSelection.insert(id)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(category.name)
-                            .accessibilityValue(checked
-                                                ? "已选" : "未选")
+                            categoryPickerError = ""
                         }
                     }
-                } header: {
-                    Text("选择分类（可多选）")
-                } footer: {
-                    Text("分类只保存在源库里。这里可多选；「移动到…」是单目的地，移动后只属于所选分类。主相册视频设置分类不会自动隐藏。")
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        TextField("新建分类",
-                                  text: $categoryPickerNewDraft)
-                            .textInputAutocapitalization(.never)
-                        Button("创建") {
-                            if let category = createCategory(
-                                named: categoryPickerNewDraft,
-                                onError: {
-                                    categoryPickerError = $0
-                                }) {
-                                categoryPickerSelection.insert(
-                                    category.id.uuidString)
-                                categoryPickerNewDraft = ""
-                                categoryPickerError = ""
-                            }
-                        }
-                        .fontWeight(.semibold)
-                        .disabled(categoryPickerNewDraft
-                            .trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                            .isEmpty)
-                    }
-                    if !categoryPickerError.isEmpty {
-                        Text(categoryPickerError)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
+                Text("分类只保存在源库保险箱里。这里可多选；「移动到…」是单目的地，移动后只属于所选分类。主相册视频设置分类不会自动移入保险箱。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                albumNewCategoryRow(
+                    placeholder: "新建分类",
+                    text: $categoryPickerNewDraft,
+                    buttonTitle: "创建",
+                    error: categoryPickerError) {
+                    if let category = createCategory(
+                        named: categoryPickerNewDraft,
+                        onError: { categoryPickerError = $0 }) {
+                        categoryPickerSelection.insert(
+                            category.id.uuidString)
+                        categoryPickerNewDraft = ""
+                        categoryPickerError = ""
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.bar)
-            }
-            .navigationTitle("设置分类")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        categoryPickerAsset = nil
-                    }
+                OptionPanelRow(icon: "checkmark",
+                               title: "保存",
+                               selected: true) {
+                    saveCategoryPicker()
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { saveCategoryPicker() }
-                        .fontWeight(.semibold)
+                OptionPanelRow(icon: "xmark",
+                               title: "取消") {
+                    activeAlbumCategorySheet = nil
                 }
             }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 14)
         }
     }
 
-
-    /// Build 82 move destination: single-destination
-    /// move. From the main album the destinations are
-    /// Hidden-uncategorized or one category (hide +
-    /// relation becomes only that category). From
-    /// Hidden the destinations are one category
-    /// (relation only) or out of Hidden (relations
-    /// kept). Multi-category tagging stays in
-    /// 设置分类.
+    /// Move destination: single-destination move.
+    /// From the main album: export into the vault
+    /// (uncategorized or one category), then hide
+    /// the Photos original. From the vault: one
+    /// category (relation only), out to the Photos
+    /// album, or out to 已添加到源库 (relations kept,
+    /// moving back restores them). Multi-category
+    /// tagging stays in 设置分类.
     private var moveDestinationSheet: some View {
-        let currentIDs = moveDestinationAsset.map {
+        let currentIDs = moveDestinationVaultItem.map {
+            validCategoryIDs(forID: $0.id)
+        } ?? moveDestinationAsset.map {
             validCategoryIDs(for: $0)
         } ?? []
-        return NavigationStack {
-            List {
-                Section {
-                    if !moveDestinationIsHidden {
-                        Button {
-                            moveToDestination(nil)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "eye.slash")
-                                    .foregroundStyle(
-                                        Color.accentColor)
-                                Text("隐藏相册（未分类）")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text("\(uncategorizedHiddenCount)")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("选择目的地")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                OptionPanelRow(
+                    icon: "tray",
+                    title: moveDestinationIsHidden
+                        ? "未分类" : "隐藏保险箱（未分类）",
+                    subtitle: moveDestinationIsHidden
+                        && currentIDs.isEmpty ? "当前" : nil,
+                    trailing: "\(uncategorizedHiddenCount)",
+                    selected: moveDestinationIsHidden
+                        && currentIDs.isEmpty) {
+                    if moveDestinationIsHidden {
+                        moveHiddenAssetToUncategorized()
+                    } else {
+                        moveToDestination(nil)
                     }
-                    ForEach(hiddenCategories) { category in
-                        let id = category.id.uuidString
-                        Button {
-                            if moveDestinationIsHidden {
-                                if let asset =
-                                    moveDestinationAsset {
-                                    moveHiddenAsset(
-                                        asset, to: category)
-                                }
-                            } else {
-                                moveToDestination(category)
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "folder")
-                                    .foregroundStyle(
-                                        Color.accentColor)
-                                Text(category.name)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if moveDestinationIsHidden
-                                    && currentIDs.contains(id) {
-                                    Text("当前")
-                                        .font(.footnote)
-                                        .foregroundStyle(
-                                            Color.accentColor)
-                                    Image(systemName: "checkmark")
-                                        .font(.subheadline
-                                            .weight(.semibold))
-                                        .foregroundStyle(
-                                            Color.accentColor)
-                                }
-                                Text("\(hiddenCategoryCount(category))")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(category.name)
-                        .accessibilityValue(
-                            moveDestinationIsHidden
+                }
+                ForEach(Array(hiddenCategories)) { category in
+                    let id = category.id.uuidString
+                    OptionPanelRow(
+                        icon: "folder",
+                        title: category.name,
+                        subtitle: moveDestinationIsHidden
                             && currentIDs.contains(id)
-                            ? "当前分类" : "")
+                            ? "当前" : nil,
+                        trailing: "\(hiddenCategoryCount(category))",
+                        selected: moveDestinationIsHidden
+                            && currentIDs.contains(id)) {
+                        if moveDestinationIsHidden {
+                            if let item =
+                                moveDestinationVaultItem {
+                                moveVaultItem(item,
+                                              to: category)
+                            } else if let asset =
+                                moveDestinationAsset {
+                                moveHiddenAsset(asset, to: category)
+                            }
+                        } else {
+                            moveToDestination(category)
+                        }
                     }
-                } header: {
-                    Text("选择目的地")
-                } footer: {
-                    Text(moveDestinationIsHidden
-                         ? "移动到分类后只属于该分类；需要多个分类用「设置分类」。移出隐藏会保留分类，下次移回自动恢复。"
-                         : "移动后只属于所选分类；需要多个分类用「设置分类」。")
                 }
                 if moveDestinationIsHidden {
-                    Section {
-                        Button {
-                            moveOutOfHidden()
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "eye")
-                                    .foregroundStyle(
-                                        Color.accentColor)
-                                Text("移出隐藏相册")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
+                    OptionPanelRow(icon: "eye",
+                                   title: "移出到相册") {
+                        moveOutOfHidden()
+                    }
+                    if moveDestinationVaultItem != nil {
+                        OptionPanelRow(
+                            icon: "tray.and.arrow.up",
+                            title: "移出到已添加到源库") {
+                            moveVaultItemToAddedList()
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        TextField("新建分类并移动",
-                                  text: $moveDestinationNewDraft)
-                            .textInputAutocapitalization(.never)
-                        Button("移动") {
-                            createAndMoveToNewCategory()
-                        }
-                        .fontWeight(.semibold)
-                        .disabled(moveDestinationNewDraft
-                            .trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                            .isEmpty)
-                    }
-                    if !moveDestinationError.isEmpty {
-                        Text(moveDestinationError)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
+                Text(moveDestinationIsHidden
+                     ? "移动到分类后只属于该分类；需要多个分类用「设置分类」。移出会保留分类，下次移回自动恢复。"
+                     : "移动会先把原视频导出到源库保险箱，再隐藏相册原件；移动后只属于所选分类，需要多个分类用「设置分类」。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                albumNewCategoryRow(
+                    placeholder: "新建分类并移动",
+                    text: $moveDestinationNewDraft,
+                    buttonTitle: "移动",
+                    error: moveDestinationError) {
+                    createAndMoveToNewCategory()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.bar)
-            }
-            .navigationTitle("移动到")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        moveDestinationAsset = nil
-                    }
+                OptionPanelRow(icon: "xmark",
+                               title: "取消") {
+                    activeAlbumCategorySheet = nil
                 }
             }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 14)
         }
     }
 
@@ -2292,7 +3160,8 @@ struct PhotosBrowserView: View {
         suppressOriginalWatermark(forAssetIDs: affected)
         syncWatermarks(forAssetIDs: affected)
         if selectedHiddenCategory == id {
-            selectedHiddenCategory = nil
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
         }
         AppLog.write("photos",
             "hidden category deleted total=\(hiddenCategories.count)")
@@ -2300,13 +3169,20 @@ struct PhotosBrowserView: View {
     }
 
     private func openCategoryPicker(_ asset: PHAsset) {
+        recoverWatermarkCategories(for: [asset])
+        openCategoryPicker(id: asset.localIdentifier)
+    }
+
+    private func openCategoryPicker(id: String) {
         func present() {
-            recoverWatermarkCategories(for: [asset])
             categoryPickerSelection = Set(
-                validCategoryIDs(for: asset))
+                validCategoryIDs(forID: id))
             categoryPickerNewDraft = ""
             categoryPickerError = ""
-            categoryPickerAsset = asset
+            categoryPickerID = id
+            activeAlbumCategorySheet = .categoryPicker
+            AppLog.write("photos",
+                "category picker presented categories=\(hiddenCategories.count)")
         }
         // The picker lists category names, so with
         // the Face ID lock on it needs the same
@@ -2325,27 +3201,30 @@ struct PhotosBrowserView: View {
     }
 
     private func saveCategoryPicker() {
-        guard let asset = categoryPickerAsset else { return }
+        guard let id = categoryPickerID else { return }
         let ordered = hiddenCategories
             .map { $0.id.uuidString }
             .filter { categoryPickerSelection.contains($0) }
         if ordered.isEmpty {
-            hiddenCategoryRelations.removeValue(
-                forKey: asset.localIdentifier)
+            hiddenCategoryRelations.removeValue(forKey: id)
         } else {
-            hiddenCategoryRelations[asset.localIdentifier] =
+            hiddenCategoryRelations[id] =
                 ordered
         }
         HiddenAlbumCategories.saveRelations(
             hiddenCategoryRelations)
-        if ordered.isEmpty {
-            suppressOriginalWatermark(
-                forAssetIDs: [asset.localIdentifier])
-        } else {
-            clearWatermarkSuppression(for: asset)
+        if !ordered.isEmpty {
+            knownHiddenAssetIDs.insert(id)
+            KnownHiddenAssets.save(knownHiddenAssetIDs)
         }
-        syncWatermark(for: asset)
-        categoryPickerAsset = nil
+        if ordered.isEmpty {
+            suppressOriginalWatermark(forAssetIDs: [id])
+        } else {
+            clearWatermarkSuppression(forID: id)
+        }
+        syncWatermark(forID: id)
+        activeAlbumCategorySheet = nil
+        categoryPickerID = nil
         AppLog.write("photos",
             "asset categories saved count=\(ordered.count)")
         showStatus(ordered.isEmpty
@@ -2361,6 +3240,10 @@ struct PhotosBrowserView: View {
             moveDestinationNewDraft = ""
             moveDestinationError = ""
             moveDestinationAsset = asset
+            moveDestinationVaultItem = nil
+            activeAlbumCategorySheet = .moveDestination
+            AppLog.write("photos",
+                "move destination presented hidden=\(isHidden) categories=\(hiddenCategories.count)")
         }
         // The sheet lists category names, so with the
         // Face ID lock on it needs the same
@@ -2378,26 +3261,57 @@ struct PhotosBrowserView: View {
         }
     }
 
+    private func openMoveDestination(
+        _ item: HiddenVaultItem) {
+        func present() {
+            moveDestinationIsHidden = true
+            moveDestinationNewDraft = ""
+            moveDestinationError = ""
+            moveDestinationAsset = nil
+            moveDestinationVaultItem = item
+            activeAlbumCategorySheet = .moveDestination
+            AppLog.write("photos",
+                "move destination presented vault=true categories=\(hiddenCategories.count)")
+        }
+        if hiddenFaceIDLock && !hiddenUnlocked {
+            authenticateHidden { ok in
+                if ok {
+                    hiddenUnlocked = true
+                    present()
+                }
+            }
+        } else {
+            present()
+        }
+    }
+
     /// Single-destination relation: exactly one
     /// category, or none for 未分类.
-    private func setMoveRelation(_ asset: PHAsset,
+    private func setMoveRelation(id: String,
                                  categoryID: String?) {
         if let categoryID {
-            hiddenCategoryRelations[asset.localIdentifier] =
-                [categoryID]
+            hiddenCategoryRelations[id] = [categoryID]
         } else {
-            hiddenCategoryRelations.removeValue(
-                forKey: asset.localIdentifier)
+            hiddenCategoryRelations.removeValue(forKey: id)
         }
         HiddenAlbumCategories.saveRelations(
             hiddenCategoryRelations)
-        if categoryID == nil {
-            suppressOriginalWatermark(
-                forAssetIDs: [asset.localIdentifier])
-        } else {
-            clearWatermarkSuppression(for: asset)
+        if categoryID != nil {
+            knownHiddenAssetIDs.insert(id)
+            KnownHiddenAssets.save(knownHiddenAssetIDs)
         }
-        syncWatermark(for: asset)
+        if categoryID == nil {
+            suppressOriginalWatermark(forAssetIDs: [id])
+        } else {
+            clearWatermarkSuppression(forID: id)
+        }
+        syncWatermark(forID: id)
+    }
+
+    private func setMoveRelation(_ asset: PHAsset,
+                                 categoryID: String?) {
+        setMoveRelation(id: asset.localIdentifier,
+                        categoryID: categoryID)
     }
 
     /// Main album -> Hidden (uncategorized when
@@ -2408,7 +3322,7 @@ struct PhotosBrowserView: View {
         _ category: HiddenAlbumCategory?) {
         guard let asset = moveDestinationAsset,
               !moveDestinationIsHidden else { return }
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         setHidden(
             asset, hidden: true,
             successStatus: category.map {
@@ -2429,10 +3343,21 @@ struct PhotosBrowserView: View {
         _ asset: PHAsset, to category: HiddenAlbumCategory) {
         setMoveRelation(asset,
                         categoryID: category.id.uuidString)
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         AppLog.write("photos",
             "asset moved destination categorized=true")
         showStatus("已移动到「\(category.name)」")
+    }
+
+    /// Hidden -> 未分类: relation only, stays hidden.
+    private func moveHiddenAssetToUncategorized() {
+        guard let asset = moveDestinationAsset,
+              moveDestinationIsHidden else { return }
+        setMoveRelation(asset, categoryID: nil)
+        activeAlbumCategorySheet = nil
+        AppLog.write("photos",
+            "asset moved destination categorized=false")
+        showStatus("已移动到未分类")
     }
 
     /// Hidden -> main album. Relations are kept, so
@@ -2440,7 +3365,7 @@ struct PhotosBrowserView: View {
     private func moveOutOfHidden() {
         guard let asset = moveDestinationAsset,
               moveDestinationIsHidden else { return }
-        moveDestinationAsset = nil
+        activeAlbumCategorySheet = nil
         setHidden(asset, hidden: false,
                   successStatus: "已移出隐藏相册")
     }
@@ -2456,7 +3381,7 @@ struct PhotosBrowserView: View {
         if moveDestinationIsHidden {
             moveHiddenAsset(asset, to: category)
         } else {
-            moveDestinationAsset = nil
+            activeAlbumCategorySheet = nil
             setHidden(
                 asset, hidden: true,
                 successStatus: "已移动到「\(category.name)」",
@@ -2492,7 +3417,8 @@ struct PhotosBrowserView: View {
             hiddenCategoryRelations)
         syncWatermarks(forAssetIDs: affected)
         if selectedHiddenCategory == id {
-            selectedHiddenCategory = nil
+            selectedHiddenCategory =
+                defaultHiddenCategorySelection
         }
     }
 
@@ -2577,14 +3503,17 @@ struct PhotosBrowserView: View {
         if !addedDocs.isEmpty {
             Section {
                 ForEach(addedDocs, id: \.self) { doc in
-                    AddedVideoRow(doc: doc, onTap: {
+                    AddedVideoRow(doc: doc, remark: fileRemarks[doc.path], onTap: {
                         AppLog.write("photos",
                             "added manual play name=\(doc.lastPathComponent)")
                         onPlay(doc, addedDocs.map {
                             PlaylistItem(url: $0,
-                                         title: $0.lastPathComponent)
+                                         title: fileRemarks[$0.path] ?? $0.lastPathComponent)
                         })
-                    }, onLongPress: { menuAdded = doc })
+                    }, onLongPress: { frame in
+                        menuAnchor = frame
+                        menuAdded = doc
+                    })
                     .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                               bottom: 6, trailing: 16))
                     .listRowBackground(Color.clear)
@@ -2676,7 +3605,7 @@ struct PhotosBrowserView: View {
         let items = (try? FileManager.default.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        addedDocs = items
+        let refreshed = items
             .filter {
                 videoExts.contains($0.pathExtension.lowercased())
                     && !hidden.contains(LocalFilesView.relKey($0))
@@ -2690,6 +3619,8 @@ struct PhotosBrowserView: View {
                     .contentModificationDate ?? .distantPast
                 return a > b
             }
+        if refreshed != addedDocs { addedDocs = refreshed }
+        AlbumAssetCache.addedDocs = addedDocs
     }
 
     private func deleteAdded(_ doc: URL) {
@@ -2776,27 +3707,214 @@ struct PhotosBrowserView: View {
         }
     }
 
+    /// Publish one reload phase on the main actor.
+    /// Returns false for a stale generation.
+    @discardableResult
+    private func applyReload(
+        visible: [PHAsset], hidden: [PHAsset],
+        generation: Int, phase: String,
+        totalCount: Int, fetchedHiddenCount: Int,
+        collectionCount: Int, collectionHiddenCount: Int,
+        fetchMs: Int, knownHiddenRecovered: Int = 0,
+        pruneKnownHiddenIDs: Set<String> = [],
+        unresolvedHiddenIDs: [String] = []) -> Bool {
+        guard generation == reloadGeneration else {
+            AppLog.write("photos",
+                "stale reload dropped gen=\(generation) phase=\(phase)")
+            return false
+        }
+        let byCreationDesc: (PHAsset, PHAsset) -> Bool = {
+            ($0.creationDate ?? .distantPast)
+                > ($1.creationDate ?? .distantPast)
+        }
+        var visibleResult = visible
+        var hiddenResult = hidden
+        for (id, expectedHidden) in Array(
+            pendingVisibilityHidden) {
+            let inHidden = hiddenResult.contains {
+                $0.localIdentifier == id
+            }
+            let inVisible = visibleResult.contains {
+                $0.localIdentifier == id
+            }
+            if (expectedHidden && inHidden)
+                || (!expectedHidden && inVisible) {
+                pendingVisibilityHidden
+                    .removeValue(forKey: id)
+                pendingVisibilityAssets
+                    .removeValue(forKey: id)
+                continue
+            }
+            guard let asset =
+                pendingVisibilityAssets[id]
+                ?? visibleResult.first(where: {
+                    $0.localIdentifier == id
+                })
+                ?? hiddenResult.first(where: {
+                    $0.localIdentifier == id
+                })
+            else { continue }
+            visibleResult.removeAll {
+                $0.localIdentifier == id
+            }
+            hiddenResult.removeAll {
+                $0.localIdentifier == id
+            }
+            if expectedHidden {
+                hiddenResult.append(asset)
+            } else {
+                visibleResult.append(asset)
+            }
+            AppLog.write("photos",
+                "pending visibility applied hidden=\(expectedHidden)")
+        }
+        // An asset recovered by known ID must not
+        // also stay in the main grid.
+        let hiddenIDs = Set(hiddenResult.map {
+            $0.localIdentifier
+        })
+        visibleResult.removeAll {
+            hiddenIDs.contains($0.localIdentifier)
+        }
+        visibleResult.sort(by: byCreationDesc)
+        hiddenResult.sort(by: byCreationDesc)
+        // Persist every hidden ID we have ever
+        // confirmed (fetch, known-ID recovery, or
+        // optimistic move) so a later fetch returning
+        // hidden=0 cannot lose it again; prune only
+        // IDs a by-ID fetch proved visible again.
+        // Never visible-prune: a categorized/watermark
+        // ID appearing in the visible fetch may be
+        // PhotoKit misreporting a still-hidden asset
+        // (build 85: knownHiddenIDs fell to 0 and the
+        // video vanished from both grids). Only an
+        // explicit in-app unhide/delete removes an ID.
+        _ = pruneKnownHiddenIDs
+        // Entry must not flash: phase=main can briefly
+        // know fewer hidden assets than the cached grid;
+        // keep cached hidden until hidden-union confirms.
+        if phase == "main", albumHasLoaded,
+           hiddenResult.count < hiddenAssets.count {
+            let have = Set(hiddenResult.map(\.localIdentifier))
+            hiddenResult += hiddenAssets.filter {
+                !have.contains($0.localIdentifier)
+            }
+            hiddenResult.sort(by: byCreationDesc)
+        }
+        if visibleResult.isEmpty, albumHasLoaded,
+           !assets.isEmpty {
+            visibleResult = assets
+        }
+        knownHiddenAssetIDs.formUnion(hiddenIDs)
+        KnownHiddenAssets.save(knownHiddenAssetIDs)
+        if assets.map(\.localIdentifier)
+            != visibleResult.map(\.localIdentifier) {
+            assets = visibleResult
+        }
+        if hiddenAssets.map(\.localIdentifier)
+            != hiddenResult.map(\.localIdentifier) {
+            hiddenAssets = hiddenResult
+        }
+        if !albumHasLoaded { albumHasLoaded = true }
+        if albumLoading { albumLoading = false }
+        if cachedVisibleCount != visibleResult.count {
+            cachedVisibleCount = visibleResult.count
+        }
+        if cachedHiddenCount != hiddenResult.count {
+            cachedHiddenCount = hiddenResult.count
+        }
+        let unresolved = unresolvedHiddenIDs.filter {
+            id in !hiddenResult.contains {
+                $0.localIdentifier == id
+            }
+        }
+        if self.unresolvedHiddenIDs != unresolved {
+            self.unresolvedHiddenIDs = unresolved
+        }
+        AlbumAssetCache.visible = visibleResult
+        AlbumAssetCache.hidden = hiddenResult
+        AlbumAssetCache.hasLoaded = true
+        UserDefaults.standard.set(
+            visibleResult.count,
+            forKey: "yuanku.albumCachedVisibleCount")
+        UserDefaults.standard.set(
+            hiddenResult.count,
+            forKey: "yuanku.albumCachedHiddenCount")
+        AppLog.write("photos",
+            "videos=\(visibleResult.count) hidden=\(hiddenResult.count) total=\(totalCount) fetchedHidden=\(fetchedHiddenCount) hiddenCollections=\(collectionCount) collectionHidden=\(collectionHiddenCount) knownHiddenRecovered=\(knownHiddenRecovered) knownHiddenIDs=\(knownHiddenAssetIDs.count) pendingVisibility=\(pendingVisibilityHidden.count) fetchMs=\(fetchMs) phase=\(phase)")
+        return true
+    }
+
     private func reload() {
-        guard status == .authorized || status == .limited else { return }
+        guard !AlbumWorkGate.paused else { return }
+        guard status == .authorized || status == .limited else {
+            albumLoading = false
+            return
+        }
+        // Background reload over a painted grid must
+        // not toggle loading UI (entry flash): only a
+        // genuinely empty first load shows progress.
+        if assets.isEmpty && !albumHasLoaded {
+            albumLoading = true
+        }
         reloadGeneration += 1
         let generation = reloadGeneration
-        // Build 56: fetch off the main thread (enumerating a
-        // large library synchronously froze first paint) and
-        // log timing for on-device verification.
+        let stemSnapshot = originalStemCache
+        // Known hidden IDs from three sources: IDs
+        // this app hid (persisted), category relation
+        // keys, and watermark display-name records.
+        // Relations/watermarks can also name a main-
+        // album video categorized before hiding, so
+        // recovery below checks isHidden per asset.
+        // Re-read persisted sources fresh: @State may
+        // predate a relation/watermark write from a
+        // previous presentation. Every relation key and
+        // watermark key is a known-hidden candidate and
+        // is persisted into the known set immediately,
+        // so a later visible fetch cannot prune it.
+        let freshRelations =
+            HiddenAlbumCategories.loadRelations()
+        if !freshRelations.isEmpty,
+           freshRelations != hiddenCategoryRelations {
+            hiddenCategoryRelations = freshRelations
+        }
+        let freshNames = AlbumAssetDisplayNames.load()
+        if !freshNames.isEmpty,
+           freshNames != assetDisplayNames {
+            assetDisplayNames = freshNames
+        }
+        var knownIDSnapshot = knownHiddenAssetIDs
+        knownIDSnapshot.formUnion(KnownHiddenAssets.load())
+        let relationIDs = Set(hiddenCategoryRelations.keys)
+        knownIDSnapshot.formUnion(relationIDs)
+        var watermarkIDs: Set<String> = []
+        for (id, stored) in assetDisplayNames
+        where !AlbumAssetDisplayNames
+            .parse(stored).categories.isEmpty {
+            watermarkIDs.insert(id)
+        }
+        knownIDSnapshot.formUnion(watermarkIDs)
+        if knownIDSnapshot != knownHiddenAssetIDs {
+            knownHiddenAssetIDs = knownIDSnapshot
+        }
+        KnownHiddenAssets.save(knownHiddenAssetIDs)
+        AppLog.write("photos",
+            "known hidden snapshot total=\(knownIDSnapshot.count) relations=\(relationIDs.count) watermarks=\(watermarkIDs.count)")
+        // Phase 1 (main grid first): one includeHidden
+        // fetch partitioned by isHidden, published as
+        // soon as it lands. Phase 2: smartAlbum union.
+        // Phase 3: watermark recovery with stems computed
+        // off-main -- PHAssetResource for ~570 assets on
+        // the main actor used to block first paint after
+        // the fetch, behind a false empty state.
         Task.detached(priority: .userInitiated) {
             let t0 = Date()
             let authorized = PHPhotoLibrary
                 .authorizationStatus(for: .readWrite)
                 == .authorized
             let options = PHFetchOptions()
-            // Build 83: fetch every video including
-            // hidden ones and partition by isHidden.
-            // The smartAlbumAllHidden-only fetch
-            // returned 0 after a successful hide
-            // (Scott log 2026-12-25 17:44), so it is
-            // now only a union fallback, never the
-            // sole source for the hidden grid.
             options.includeHiddenAssets = authorized
+            options.includeAllBurstAssets = true
             options.sortDescriptors = [
                 NSSortDescriptor(key: "creationDate", ascending: false)
             ]
@@ -2812,11 +3930,149 @@ struct PhotosBrowserView: View {
                 }
             }
             let fetchedHiddenCount = hiddenByID.count
+            // Known-ID recovery: list fetches can miss
+            // a still-hidden video entirely (main
+            // total drops by one, smartAlbum empty),
+            // but fetchAssets(withLocalIdentifiers:)
+            // with includeHiddenAssets resolves it.
+            var knownHiddenRecovered = 0
+            var pruneKnownIDs: Set<String> = []
+            if authorized, !knownIDSnapshot.isEmpty {
+                // Multi-path known-ID fetch: by-ID alone
+                // returned 0 for still-hidden assets
+                // (build 87 log fetched=0 wanted=2).
+                // Try by-ID, predicate (all media, no
+                // .video restriction), smartAlbumAllHidden
+                // full scan, and userLibrary scan, all
+                // with includeHidden+includeAllBurst.
+                var knownFound: [String: PHAsset] = [:]
+                func knownOpts() -> PHFetchOptions {
+                    let o = PHFetchOptions()
+                    o.includeHiddenAssets = true
+                    o.includeAllBurstAssets = true
+                    return o
+                }
+                let byID = PHAsset.fetchAssets(
+                    withLocalIdentifiers:
+                        Array(knownIDSnapshot),
+                    options: knownOpts())
+                byID.enumerateObjects { a, _, _ in
+                    knownFound[a.localIdentifier] = a
+                }
+                if knownFound.count < knownIDSnapshot.count {
+                    let po = knownOpts()
+                    po.predicate = NSPredicate(
+                        format: "localIdentifier IN %@",
+                        Array(knownIDSnapshot))
+                    let pred = PHAsset.fetchAssets(
+                        with: po)
+                    pred.enumerateObjects { a, _, _ in
+                        knownFound[a.localIdentifier] = a
+                    }
+                }
+                if knownFound.count < knownIDSnapshot.count {
+                    for subtype in [
+                        PHAssetCollectionSubtype
+                            .smartAlbumAllHidden,
+                        .smartAlbumUserLibrary,
+                    ] {
+                        let cols = PHAssetCollection
+                            .fetchAssetCollections(
+                                with: .smartAlbum,
+                                subtype: subtype,
+                                options: knownOpts())
+                        cols.enumerateObjects { col, _, _ in
+                            let r = PHAsset.fetchAssets(
+                                in: col,
+                                options: knownOpts())
+                            r.enumerateObjects { a, _, _ in
+                                if knownIDSnapshot.contains(
+                                    a.localIdentifier) {
+                                    knownFound[
+                                        a.localIdentifier] = a
+                                }
+                            }
+                        }
+                        if knownFound.count
+                            >= knownIDSnapshot.count {
+                            break
+                        }
+                    }
+                }
+                let knownResult = Array(knownFound.values)
+                AppLog.write("photos",
+                    "known hidden byID fetched=\(knownResult.count) wanted=\(knownIDSnapshot.count)")
+                let visibleIDs = Set(visible.map {
+                    $0.localIdentifier
+                })
+                for asset in knownResult {
+                    guard asset.mediaType == .video
+                    else { return }
+                    // Recover when PhotoKit says hidden
+                    // OR when a known ID is missing from
+                    // the visible fetch entirely -- the
+                    // isHidden flag itself is part of
+                    // what list fetches got wrong. A
+                    // known ID present in visible is a
+                    // categorized main-album video (or
+                    // externally unhidden): prune it.
+                    if asset.isHidden
+                        || !visibleIDs.contains(
+                            asset.localIdentifier) {
+                        if hiddenByID[
+                            asset.localIdentifier] == nil {
+                            knownHiddenRecovered += 1
+                        }
+                        hiddenByID[asset.localIdentifier]
+                            = asset
+                    } else {
+                        // Visible this round: do not
+                        // recover into hidden now, but
+                        // NEVER prune the persisted ID
+                        // (PhotoKit may be misreporting
+                        // a still-hidden asset).
+                        AppLog.write("photos",
+                            "known hidden visible this round, ID kept")
+                    }
+                }
+                if knownHiddenRecovered > 0 {
+                    visible.removeAll {
+                        hiddenByID[$0.localIdentifier]
+                            != nil
+                    }
+                }
+            }
+            let totalCount = result.count
+            let mainMs = Int(Date().timeIntervalSince(t0) * 1000)
+            let published = await MainActor.run {
+                applyReload(
+                    visible: visible,
+                    hidden: Array(hiddenByID.values),
+                    generation: generation, phase: "main",
+                    totalCount: totalCount,
+                    fetchedHiddenCount: fetchedHiddenCount,
+                    collectionCount: 0,
+                    collectionHiddenCount: 0,
+                    fetchMs: mainMs,
+                    knownHiddenRecovered:
+                        knownHiddenRecovered,
+                    pruneKnownHiddenIDs: pruneKnownIDs,
+                    unresolvedHiddenIDs:
+                        Array(knownIDSnapshot.filter {
+                            id in !hiddenByID.keys
+                                .contains(id)
+                                && !visible.contains {
+                                    $0.localIdentifier == id
+                                }
+                        }))
+            }
+            guard published else { return }
             var collectionCount = 0
             var collectionHiddenCount = 0
             if authorized {
                 let collectionOptions = PHFetchOptions()
                 collectionOptions.includeHiddenAssets = true
+                collectionOptions.includeAllBurstAssets = true
                 let cols = PHAssetCollection
                     .fetchAssetCollections(
                         with: .smartAlbum,
@@ -2826,6 +4082,7 @@ struct PhotosBrowserView: View {
                 cols.enumerateObjects { col, _, _ in
                     let ho = PHFetchOptions()
                     ho.includeHiddenAssets = true
+                    ho.includeAllBurstAssets = true
                     ho.sortDescriptors = [
                         NSSortDescriptor(
                             key: "creationDate",
@@ -2841,73 +4098,64 @@ struct PhotosBrowserView: View {
                             = asset
                     }
                 }
+                let unionMs = Int(
+                    Date().timeIntervalSince(t0) * 1000)
+                let stillCurrent = await MainActor.run {
+                    applyReload(
+                        visible: visible,
+                        hidden: Array(hiddenByID.values),
+                        generation: generation,
+                        phase: "hidden-union",
+                        totalCount: totalCount,
+                        fetchedHiddenCount: fetchedHiddenCount,
+                        collectionCount: collectionCount,
+                        collectionHiddenCount:
+                            collectionHiddenCount,
+                        fetchMs: unionMs,
+                        knownHiddenRecovered:
+                            knownHiddenRecovered,
+                        pruneKnownHiddenIDs:
+                            pruneKnownIDs,
+                        unresolvedHiddenIDs:
+                            Array(knownIDSnapshot.filter {
+                                id in !hiddenByID.keys
+                                    .contains(id)
+                                    && !visible.contains {
+                                        $0.localIdentifier
+                                            == id
+                                    }
+                            }))
+                }
+                guard stillCurrent else { return }
             }
-            let byCreationDesc: (PHAsset, PHAsset) -> Bool = {
-                ($0.creationDate ?? .distantPast)
-                    > ($1.creationDate ?? .distantPast)
+            // Watermark stems off-main, then apply.
+            let all = visible + Array(hiddenByID.values)
+            var stems = stemSnapshot
+            for asset in all
+            where stems[asset.localIdentifier] == nil {
+                let resources = PHAssetResource
+                    .assetResources(for: asset)
+                let resource = resources.first {
+                    $0.type == .video
+                } ?? resources.first {
+                    $0.type == .fullSizeVideo
+                } ?? resources.first
+                stems[asset.localIdentifier] =
+                    resource.map {
+                        ($0.originalFilename as NSString)
+                            .deletingPathExtension
+                    } ?? ""
             }
-            let hidden = Array(hiddenByID.values)
-                .sorted(by: byCreationDesc)
-            let totalCount = result.count
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let stemMs = Int(Date().timeIntervalSince(t0) * 1000)
             await MainActor.run {
-                // A slower older reload must not
-                // overwrite a newer move's grids.
                 guard generation == reloadGeneration
-                else {
-                    AppLog.write("photos",
-                        "stale reload dropped gen=\(generation)")
-                    return
-                }
-                var visibleResult = visible
-                var hiddenResult = hidden
-                for (id, expectedHidden) in Array(
-                    pendingVisibilityHidden) {
-                    let inHidden = hiddenResult.contains {
-                        $0.localIdentifier == id
-                    }
-                    let inVisible = visibleResult.contains {
-                        $0.localIdentifier == id
-                    }
-                    if (expectedHidden && inHidden)
-                        || (!expectedHidden && inVisible) {
-                        pendingVisibilityHidden
-                            .removeValue(forKey: id)
-                        pendingVisibilityAssets
-                            .removeValue(forKey: id)
-                        continue
-                    }
-                    guard let asset =
-                        pendingVisibilityAssets[id]
-                        ?? visibleResult.first(where: {
-                            $0.localIdentifier == id
-                        })
-                        ?? hiddenResult.first(where: {
-                            $0.localIdentifier == id
-                        })
-                    else { continue }
-                    visibleResult.removeAll {
-                        $0.localIdentifier == id
-                    }
-                    hiddenResult.removeAll {
-                        $0.localIdentifier == id
-                    }
-                    if expectedHidden {
-                        hiddenResult.append(asset)
-                    } else {
-                        visibleResult.append(asset)
-                    }
-                    AppLog.write("photos",
-                        "pending visibility applied hidden=\(expectedHidden)")
-                }
-                visibleResult.sort(by: byCreationDesc)
-                hiddenResult.sort(by: byCreationDesc)
-                assets = visibleResult
-                hiddenAssets = hiddenResult
+                else { return }
+                originalStemCache = stems
+                AlbumAssetCache.stems = stems
                 recoverWatermarkCategories(
-                    for: visibleResult + hiddenResult)
+                    for: all, stems: stems)
                 AppLog.write("photos",
-                    "videos=\(visibleResult.count) hidden=\(hiddenResult.count) total=\(totalCount) fetchedHidden=\(fetchedHiddenCount) hiddenCollections=\(collectionCount) collectionHidden=\(collectionHiddenCount) pendingVisibility=\(pendingVisibilityHidden.count) fetchMs=\(ms)")
+                    "watermark phase done assets=\(all.count) totalMs=\(stemMs)")
             }
         }
     }
@@ -2916,6 +4164,8 @@ struct PhotosBrowserView: View {
     /// A watermark-only record returns nil so the
     /// grid shows no name label for it.
     private func displayName(for asset: PHAsset) -> String? {
+        if let remark = fileRemarks[asset.localIdentifier],
+           !remark.isEmpty { return remark }
         guard assetExplicitNames
             .contains(asset.localIdentifier),
               let stored = assetDisplayNames[
@@ -3059,7 +4309,8 @@ struct PhotosBrowserView: View {
     /// never overrides a manual setting. Writes
     /// only on change, so reload cannot loop.
     private func recoverWatermarkCategories(
-        for fetched: [PHAsset]) {
+        for fetched: [PHAsset],
+        stems: [String: String]? = nil) {
         var createdCategories = 0
         var recoveredAssets = 0
         var syncedRecords = 0
@@ -3067,7 +4318,7 @@ struct PhotosBrowserView: View {
         var relationsChanged = false
         for asset in fetched {
             let id = asset.localIdentifier
-            let stem = originalStem(for: asset)
+            let stem = stems?[id] ?? originalStem(for: asset)
             if validCategoryIDs(for: asset).isEmpty {
                 var names: [String] = []
                 let stored = assetDisplayNames[id].map {
@@ -3149,38 +4400,241 @@ struct PhotosBrowserView: View {
         let stem = (filename as NSString)
             .deletingPathExtension
         originalStemCache[asset.localIdentifier] = stem
+        AlbumAssetCache.stems[asset.localIdentifier] = stem
         return stem
     }
 
+    private func displayName(forID id: String) -> String? {
+        if let remark = fileRemarks[id], !remark.isEmpty {
+            return remark
+        }
+        guard assetExplicitNames.contains(id),
+              let stored = assetDisplayNames[id]
+        else { return nil }
+        let base = AlbumAssetDisplayNames.parse(stored).base
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return base.isEmpty ? nil : base
+    }
+
+    private func clearWatermarkSuppression(forID id: String) {
+        if assetWatermarkSuppressed.remove(id) != nil {
+            AlbumAssetDisplayNames.saveSuppressed(
+                assetWatermarkSuppressed)
+        }
+    }
+
+    @discardableResult
+    private func syncWatermark(forID id: String) -> Bool {
+        syncWatermark(
+            assetID: id,
+            originalStem: fetchedAsset(id: id).map {
+                originalStem(for: $0)
+            } ?? vaultItems.first { $0.id == id }?
+                .originalStem)
+    }
+
+    /// Load file-metadata remarks for the visible grid
+    /// (first page) + vault + added docs, background.
+    /// File metadata wins over the 源库 record.
+    private func refreshFileRemarks() {
+        guard !AlbumWorkGate.paused else { return }
+        let page = Array(assets.prefix(24))  // lazy: visible page only
+        let vault = vaultItems
+        let docs = addedDocs
+        Task {
+            var found: [String: String] = [:]
+            for asset in page {
+                if AlbumWorkGate.paused { return }
+                if let remark = await VideoRemarkMetadata
+                    .read(asset: asset) {
+                    found[asset.localIdentifier] = remark
+                }
+            }
+            for item in vault {
+                if let remark = await VideoRemarkMetadata
+                    .read(url: item.fileURL) {
+                    found[item.id] = remark
+                }
+            }
+            for doc in docs {
+                if let remark = await VideoRemarkMetadata
+                    .read(url: doc) {
+                    found[doc.path] = remark
+                }
+            }
+            await MainActor.run {
+                // Merge, never replace: earlier pages keep
+                // their remarks; unchanged dict = no rerender.
+                let merged = fileRemarks.merging(found) { _, n in n }
+                if merged != fileRemarks { fileRemarks = merged }
+            }
+        }
+    }
+
+    private func cleanedRemark(_ raw: String) -> String {
+        AlbumAssetDisplayNames.parse(
+            raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)).base
+    }
+
+    /// Album remark: write into the video file by
+    /// replacing the asset with a remark-carrying
+    /// copy; records migrate old ID -> new ID.
+    /// Failure keeps the original and says so.
     private func saveAssetDisplayName(_ asset: PHAsset,
                                       to raw: String) {
-        // The field edits the base name only; any
-        // yky+ segments typed or pasted are stripped
-        // and the current category watermark is
-        // rewritten around the new base.
-        let cleaned = AlbumAssetDisplayNames.parse(
-            raw.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: ":", with: "-")
-        ).base
-        if cleaned.isEmpty {
-            assetExplicitNames.remove(asset.localIdentifier)
-            AlbumAssetDisplayNames.saveExplicit(
-                assetExplicitNames)
-            syncWatermark(
-                for: asset,
-                baseOverride: AlbumAssetDisplayNames
-                    .parse(originalStem(for: asset)).base)
-            AppLog.write("photos", "asset display name cleared")
-            showStatus("已恢复默认显示名称")
-        } else {
-            assetExplicitNames.insert(asset.localIdentifier)
-            AlbumAssetDisplayNames.saveExplicit(
-                assetExplicitNames)
-            syncWatermark(for: asset, baseOverride: cleaned)
-            AppLog.write("photos", "asset display name saved")
-            showStatus("已重命名")
+        let cleaned = cleanedRemark(raw)
+        showStatus("正在把备注写入视频文件…")
+        Task { @MainActor in
+            do {
+                let newID = try await VideoRemarkMetadata
+                    .replaceAsset(asset, remark: cleaned)
+                migrateAssetRecords(
+                    from: asset.localIdentifier, to: newID)
+                if cleaned.isEmpty {
+                    fileRemarks.removeValue(forKey: newID)
+                    assetExplicitNames.remove(newID)
+                    showStatus("已清除备注，恢复原名")
+                } else {
+                    fileRemarks[newID] = cleaned
+                    assetExplicitNames.insert(newID)
+                    syncWatermark(
+                        assetID: newID,
+                        originalStem: originalStem(for: asset),
+                        baseOverride: cleaned)
+                    showStatus("备注已写入视频文件")
+                }
+                AlbumAssetDisplayNames.saveExplicit(
+                    assetExplicitNames)
+                AppLog.write("photos",
+                    "asset remark written to file empty=\(cleaned.isEmpty)")
+                reload()
+            } catch {
+                AppLog.write("photos",
+                    "asset remark write failed")
+                showStatus("备注写入失败，原件保留：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func migrateAssetRecords(
+        from oldID: String, to newID: String) {
+        guard oldID != newID else { return }
+        if let value = assetDisplayNames.removeValue(
+            forKey: oldID) {
+            assetDisplayNames[newID] = value
+            AlbumAssetDisplayNames.save(assetDisplayNames)
+        }
+        if assetExplicitNames.remove(oldID) != nil {
+            assetExplicitNames.insert(newID)
+        }
+        if assetWatermarkSuppressed.remove(oldID) != nil {
+            assetWatermarkSuppressed.insert(newID)
+            AlbumAssetDisplayNames.saveSuppressed(
+                assetWatermarkSuppressed)
+        }
+        if let relations = hiddenCategoryRelations
+            .removeValue(forKey: oldID) {
+            hiddenCategoryRelations[newID] = relations
+            HiddenAlbumCategories.saveRelations(
+                hiddenCategoryRelations)
+        }
+        if knownHiddenAssetIDs.remove(oldID) != nil {
+            knownHiddenAssetIDs.insert(newID)
+            KnownHiddenAssets.save(knownHiddenAssetIDs)
+        }
+        if let stem = originalStemCache.removeValue(
+            forKey: oldID) {
+            originalStemCache[newID] = stem
+            AlbumAssetCache.stems = originalStemCache
+        }
+        fileRemarks.removeValue(forKey: oldID)
+    }
+
+    private func refreshVaultItems() {
+        let loaded = HiddenVault.load()
+        if loaded != vaultItems { vaultItems = loaded }
+        AlbumAssetCache.vaultItems = loaded
+    }
+    private func deleteVaultItem(_ item: HiddenVaultItem) {
+        HiddenVault.removeFiles(item)
+        vaultItems.removeAll { $0.id == item.id }
+        HiddenVault.save(vaultItems)
+        AlbumAssetCache.vaultItems = vaultItems
+        showStatus("已删除保险箱视频")
+    }
+    private func moveVaultItem(_ item: HiddenVaultItem, to category: HiddenAlbumCategory) {
+        hiddenCategoryRelations[item.id] = [category.id.uuidString]
+        HiddenAlbumCategories.saveRelations(hiddenCategoryRelations)
+        syncWatermark(forID: item.id)
+        activeAlbumCategorySheet = nil
+        moveDestinationVaultItem = nil
+        showStatus("已移动到「\(category.name)」")
+    }
+    private func moveVaultItemToAddedList() {
+        guard let item = moveDestinationVaultItem else { return }
+        let dest = LocalFilesView.docsDir().appendingPathComponent(item.originalFilename)
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.copyItem(at: item.fileURL, to: dest)
+        deleteVaultItem(item)
+        refreshAddedDocs()
+        activeAlbumCategorySheet = nil
+        moveDestinationVaultItem = nil
+    }
+    private func playVault(_ item: HiddenVaultItem, in context: [HiddenVaultItem]) {
+        let list = context.map { PlaylistItem(url: $0.fileURL, title: displayName(forID: $0.id) ?? $0.originalStem, photoAssetID: $0.id) }
+        onPlay(item.fileURL, list)
+    }
+
+    /// Vault remark: write into the vault file itself.
+    private func saveVaultDisplayName(
+        _ item: HiddenVaultItem, to raw: String) {
+        let cleaned = cleanedRemark(raw)
+        showStatus("正在把备注写入视频文件…")
+        Task { @MainActor in
+            do {
+                try await VideoRemarkMetadata.writeInPlace(
+                    url: item.fileURL, remark: cleaned)
+                if cleaned.isEmpty {
+                    fileRemarks.removeValue(forKey: item.id)
+                    assetExplicitNames.remove(item.id)
+                    showStatus("已清除备注，恢复原名")
+                } else {
+                    fileRemarks[item.id] = cleaned
+                    assetExplicitNames.insert(item.id)
+                    syncWatermark(
+                        assetID: item.id,
+                        originalStem: item.originalStem,
+                        baseOverride: cleaned)
+                    showStatus("备注已写入视频文件")
+                }
+                AlbumAssetDisplayNames.saveExplicit(
+                    assetExplicitNames)
+            } catch {
+                showStatus("备注写入失败，原文件保留：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Added local file remark: direct in-place write.
+    private func saveAddedRemark(_ doc: URL, to raw: String) {
+        let cleaned = cleanedRemark(raw)
+        showStatus("正在把备注写入视频文件…")
+        Task { @MainActor in
+            do {
+                try await VideoRemarkMetadata.writeInPlace(
+                    url: doc, remark: cleaned)
+                if cleaned.isEmpty {
+                    fileRemarks.removeValue(forKey: doc.path)
+                    showStatus("已清除备注")
+                } else {
+                    fileRemarks[doc.path] = cleaned
+                    showStatus("备注已写入视频文件")
+                }
+                refreshAddedDocs()
+            } catch {
+                showStatus("备注写入失败，原文件保留：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -3223,6 +4677,15 @@ struct PhotosBrowserView: View {
                         asset.localIdentifier] = asset
                     pendingVisibilityHidden[
                         asset.localIdentifier] = hidden
+                    if hidden {
+                        knownHiddenAssetIDs.insert(
+                            asset.localIdentifier)
+                    } else {
+                        knownHiddenAssetIDs.remove(
+                            asset.localIdentifier)
+                    }
+                    KnownHiddenAssets.save(
+                        knownHiddenAssetIDs)
                     assets.removeAll {
                         $0.localIdentifier
                             == asset.localIdentifier
@@ -3289,6 +4752,10 @@ struct PhotosBrowserView: View {
                         forKey: asset.localIdentifier)
                     pendingVisibilityHidden.removeValue(
                         forKey: asset.localIdentifier)
+                    knownHiddenAssetIDs.remove(
+                        asset.localIdentifier)
+                    KnownHiddenAssets.save(
+                        knownHiddenAssetIDs)
                     if assetDisplayNames.removeValue(
                         forKey: asset.localIdentifier) != nil {
                         AlbumAssetDisplayNames.save(
@@ -3419,10 +4886,10 @@ struct PhotosBrowserView: View {
 /// by the section (移除 record vs 删除 file).
 private struct AddedVideoRow: View {
     var doc: URL
+    var remark: String? = nil
     var onTap: () -> Void
-    var onLongPress: () -> Void = {}
+    var onLongPress: (CGRect) -> Void = { _ in }
     @State private var durationSeconds: Double?
-    @State private var suppressTapUntil = Date.distantPast
 
     private var infoText: String {
         var parts: [String] = []
@@ -3447,12 +4914,7 @@ private struct AddedVideoRow: View {
     }
 
     var body: some View {
-        Button {
-            // Release after a long press must not also play.
-            guard Date() >= suppressTapUntil else { return }
-            onTap()
-        } label: {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
                 AddedVideoThumbnail(url: doc,
                                     aspect: 16.0 / 9.0,
                                     durationBinding:
@@ -3460,7 +4922,7 @@ private struct AddedVideoRow: View {
                     .frame(width: 132, height: 74)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(doc.lastPathComponent)
+                    Text(remark ?? doc.lastPathComponent)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
@@ -3472,21 +4934,10 @@ private struct AddedVideoRow: View {
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    suppressTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+        .modifier(AlbumPressModifier(
+            onTap: onTap, onLongPress: onLongPress))
         .accessibilityLabel(
             "已添加视频，\(doc.lastPathComponent)")
         .accessibilityHint(
@@ -3512,6 +4963,24 @@ private struct AddedVideoThumbnail: View {
     var durationBinding: Binding<Double?>? = nil
     @State private var thumb: UIImage?
     @State private var durationSeconds: Double?
+    init(url: URL, aspect: CGFloat = 1,
+         durationBinding: Binding<Double?>? = nil) {
+        self.url = url
+        self.aspect = aspect
+        self.durationBinding = durationBinding
+        // Synchronous memory hit on first frame: no
+        // placeholder -> image flash on re-entry.
+        let v = try? url.resourceValues(
+            forKeys: [.fileSizeKey,
+                      .contentModificationDateKey])
+        let key = "\(url.path)|\(v?.fileSize ?? 0)|\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+            as NSString
+        _thumb = State(initialValue:
+            Self.cache.object(forKey: key))
+        _durationSeconds = State(initialValue:
+            Self.durationCache.object(forKey: key)?
+                .doubleValue)
+    }
     private static let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 120
@@ -3520,6 +4989,10 @@ private struct AddedVideoThumbnail: View {
     }()
     private static let durationCache =
         NSCache<NSString, NSNumber>()
+    static func clearThumbnailCache() {
+        cache.removeAllObjects()
+        durationCache.removeAllObjects()
+    }
 
     private var cacheKey: String {
         let v = try? url.resourceValues(
@@ -3545,7 +5018,7 @@ private struct AddedVideoThumbnail: View {
         // Shape defined by the fill like PhotoAssetCell;
         // the image fills and clips, so portrait/landscape
         // thumbnails stay equal size.
-        Color(.tertiarySystemFill)
+        Color(red: 35/255, green: 35/255, blue: 44/255)
             .aspectRatio(aspect, contentMode: .fit)
             .overlay {
                 if let thumb {
@@ -3658,32 +5131,51 @@ private struct PhotoAssetCell: View {
     var displayName: String? = nil
     var loading: Bool
     var onTap: () -> Void
-    var onLongPress: () -> Void = {}
-    @State private var suppressTapUntil = Date.distantPast
+    var onLongPress: (CGRect) -> Void = { _ in }
     @State private var thumb: UIImage?
     @State private var requestID: PHImageRequestID?
+    @Environment(\.colorScheme) private var colorScheme
+    init(asset: PHAsset, displayName: String? = nil,
+         loading: Bool, onTap: @escaping () -> Void,
+         onLongPress: @escaping (CGRect) -> Void = { _ in }) {
+        self.asset = asset
+        self.displayName = displayName
+        self.loading = loading
+        self.onTap = onTap
+        self.onLongPress = onLongPress
+        _thumb = State(initialValue: Self.cache.object(
+            forKey: asset.localIdentifier as NSString))
+    }
     /// Build 56: shared thumbnail cache so scrolling back
     /// does not re-request (and re-decode) every cell.
-    private static let cache = NSCache<NSString, UIImage>()
+    /// Sized to hold several screens of grid thumbs:
+    /// the default NSCache evicted under memory
+    /// pressure, so re-entering 相册 repainted
+    /// placeholders then images -- the entry flash.
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 600
+        c.totalCostLimit = 128 << 20
+        return c
+    }()
     /// Build 57: drop the cached thumbnail when a video is
     /// removed from the 源库 album list.
     static func evictThumbnail(id: String) {
         cache.removeObject(forKey: id as NSString)
     }
+    static func clearThumbnailCache() {
+        cache.removeAllObjects()
+    }
 
     var body: some View {
-        Button {
-            guard Date() >= suppressTapUntil else { return }
-            onTap()
-        } label: {
-            // Build 56 fix: the cell size must come from the
+        // Build 56 fix: the cell size must come from the
             // grid column, not the thumbnail. Previously
             // Image.scaledToFill with no frame let each
             // thumbnail's intrinsic aspect size the cell, so
             // portrait/landscape videos made unequal, cropped
             // columns (Scott screenshot). A clear square
             // defines the cell; the image fills and clips.
-            Color(.tertiarySystemFill)
+            AppTheme.cardSecondaryBackground(colorScheme)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     if let thumb {
@@ -3726,25 +5218,15 @@ private struct PhotoAssetCell: View {
                             .padding(4)
                     }
                 }
-                .clipped()
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45,
-                             maximumDistance: 14)
-                .onEnded { _ in
-                    suppressTapUntil =
-                        Date().addingTimeInterval(0.6)
-                    UINotificationFeedbackGenerator()
-                        .notificationOccurred(.success)
-                    onLongPress()
-                })
+            .clipped()
+            .modifier(AlbumPressModifier(
+                onTap: onTap, onLongPress: onLongPress))
         .accessibilityLabel(displayName.map {
             "相册视频，\($0)，时长 \(durationText)"
         } ?? "相册视频，时长 \(durationText)")
-        .accessibilityHint("播放，带实时翻译")
+        .accessibilityHint("点按播放带实时翻译，长按备注、移动到、设置分类或删除")
         .task(id: asset.localIdentifier) {
+            guard !AlbumWorkGate.paused else { return }
             let key = asset.localIdentifier as NSString
             if let cached = Self.cache.object(forKey: key) {
                 thumb = cached
@@ -3766,12 +5248,25 @@ private struct PhotoAssetCell: View {
                 guard let image else { return }
                 let degraded = (info?[PHImageResultIsDegradedKey]
                                 as? Bool) ?? false
-                if !degraded {
-                    Self.cache.setObject(image, forKey: key)
-                    AppLog.write("photos",
-                        "thumbMs=\(Int(Date().timeIntervalSince(t0) * 1000))")
+                // Cache degraded too (first paint on
+                // re-entry must hit memory synchronously,
+                // no placeholder); the full image
+                // replaces it when it lands.
+                let cost = Int(image.size.width
+                    * image.size.height
+                    * image.scale * image.scale * 4)
+                if !degraded
+                    || Self.cache.object(forKey: key) == nil {
+                    Self.cache.setObject(image, forKey: key,
+                                         cost: cost)
                 }
-                Task { @MainActor in thumb = image }
+                // Perf: no per-thumbnail log line (build87:
+                // 714/1000 log lines were thumbMs, evicting
+                // subtitle/player evidence from 500 cap).
+                _ = t0
+                Task { @MainActor in
+                    if !degraded || thumb == nil { thumb = image }
+                }
             }
         }
         .onDisappear {
@@ -3936,5 +5431,30 @@ struct DownloadTasksSection: View {
             parts.append(DownloadManager.sizeText(Int64(speed)) + "/s")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct VaultVideoCell: View {
+    let item: HiddenVaultItem
+    let displayName: String?
+    let onTap: () -> Void
+    let onLongPress: (CGRect) -> Void
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if let thumb = item.thumbURL, let img = UIImage(contentsOfFile: thumb.path) {
+                    Image(uiImage: img).resizable().scaledToFill()
+                } else { Color.gray.opacity(0.3) }
+                Text(displayName ?? item.originalStem)
+                    .font(.caption2).lineLimit(1).foregroundStyle(.white)
+                    .padding(4)
+            }
+            .frame(width: geo.size.width, height: geo.size.width)
+            .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture { onTap() }
+            .onLongPressGesture { onLongPress(geo.frame(in: .global)) }
+        }
+        .aspectRatio(1, contentMode: .fit)
     }
 }
