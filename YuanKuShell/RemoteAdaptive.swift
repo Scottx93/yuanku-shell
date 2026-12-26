@@ -207,20 +207,23 @@ final class RemoteAdaptive {
     }
 
     /// Quality tier the measured throughput supports, same
-    /// thresholds as the nettest suggestion (~20% headroom):
-    /// >=6 original / >=3.9 1080 / >=2.4 720 / >=1.0 480 /
+    /// thresholds as the nettest suggestion:
+    /// >=25 original / >=3.9 1080 / >=2.4 720 / >=1.0 480 /
     /// else 360. nil when nothing measured yet. Used by
     /// the player 自动码率 before any speed test exists.
     var suggestedQualityKey: String? {
         lock.lock(); defer { lock.unlock() }
         guard throughputMbps > 0 else { return nil }
-        switch throughputMbps {
-        case 6...: return "original"
-        case 3.9...: return "1080"
-        case 2.4...: return "720"
-        case 1.0...: return "480"
-        default: return "360"
-        }
+        // Latency discount: aggregate throughput overstates
+        // what one stream sustains at high RTT.
+        return NetQualityPolicy.key(forMbps: throughputMbps,
+                                    latencyMs: latencyMs)
+    }
+    /// EWMA small-request latency, 0 = no sample. The
+    /// original-tier proxy sizes its lane count from it.
+    var latencySnapshot: Double {
+        lock.lock(); defer { lock.unlock() }
+        return latencyMs
     }
     /// Build 78 ABR snapshot: throughput + stalls/min.
     var abrSnapshot: (mbps: Double, stallsPerMin: Int) {
