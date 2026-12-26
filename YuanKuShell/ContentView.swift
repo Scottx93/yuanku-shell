@@ -3780,14 +3780,26 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(
             WKUserScript(source: downloadJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
-        // Build 43 persistent image cache in the web list:
-        // list thumbnail <img>s pointing at /api/thumb,
-        // /api/cover or photos/<name> are swapped to the
-        // on-device cache (yuanku-cache://, served by
-        // PersistentImageCacheSchemeHandler) when native
-        // confirms a hit; a miss keeps the original URL and
-        // triggers ensureForWeb so the next render hits.
-        // Only list thumbnails: lightbox/viewer/modal images
+        // Build 43 persistent image cache in the web list,
+        // build 104 cover originals: list cover <img>s (the
+        // page still emits /api/thumb?type=cover&w=480 URLs)
+        // are intercepted before that thumbnail is downloaded
+        // -- src setter / setAttribute override plus an
+        // immediate MutationObserver scan that swaps in a
+        // placeholder, aborting any parser-started thumb
+        // fetch -- and are served the server cover ORIGINAL
+        // from the on-device cache (yuanku-cache://), scaled
+        // down by the page CSS. A cache miss keeps the
+        // placeholder (weak links never block the list) while
+        // ensureForWeb downloads /api/cover in the background;
+        // the result swaps in when it lands. If that download
+        // fails, the fallback is the /api/cover original URL
+        // itself, never the 480 thumb. The cover key carries
+        // the sha8 version (rel#<sha8> from v= / rel#), so a
+        // replaced cover misses the old entry. Actor photos
+        // keep the build 43 behaviour exactly (w=240 thumb,
+        // original URL stays on a miss, late swap).
+        // Only list images: lightbox/viewer/modal images
         // and wide (>420pt) images are never rewritten, so
         // the original-image lightbox and login cookies are
         // untouched. The server page itself is unchanged;
@@ -3801,11 +3813,87 @@ struct WebView: UIViewRepresentable {
           var asked = {};   // kind\nkey -> true (message sent)
           var dead = {};    // ensure failed / cache load failed
           var timer = null;
+          var lastScan = 0;
+          var PLACEHOLDER = 'data:image/gif;base64,'
+            + 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+          // Build 104: stop the 480 thumb at the source. Any
+          // JS-assigned cover-thumb src becomes the placeholder
+          // (original URL stashed for scan) so no thumbnail
+          // request is ever issued; parser-inserted <img>s
+          // (innerHTML) bypass this and are placeholder-swapped
+          // by the immediate observer scan, aborting the fetch.
+          function isCoverThumb(raw){
+            try {
+              var u = new URL(raw, location.href);
+              return u.pathname.indexOf('/api/thumb') >= 0
+                && u.searchParams.get('type') === 'cover';
+            } catch (e) { return false; }
+          }
+          function stashPlaceholder(img, raw){
+            img.dataset.ykOrig = new URL(raw, location.href).href;
+            img.removeAttribute('onerror');
+            img.onerror = null;
+            img.dataset.ykPlaceholder = '1';
+          }
+          try {
+            var srcDesc = Object.getOwnPropertyDescriptor(
+              HTMLImageElement.prototype, 'src');
+            if (srcDesc && srcDesc.set && srcDesc.configurable) {
+              Object.defineProperty(HTMLImageElement.prototype, 'src', {
+                configurable: true, enumerable: srcDesc.enumerable,
+                get: srcDesc.get,
+                set: function(v){
+                  if (isCoverThumb(v)) {
+                    stashPlaceholder(this, v);
+                    srcDesc.set.call(this, PLACEHOLDER);
+                    schedule();
+                  } else {
+                    srcDesc.set.call(this, v);
+                  }
+                }
+              });
+            }
+            var origSetAttr = Element.prototype.setAttribute;
+            Element.prototype.setAttribute = function(name, value){
+              if (this.tagName === 'IMG'
+                  && String(name).toLowerCase() === 'src'
+                  && isCoverThumb(value)) {
+                stashPlaceholder(this, value);
+                origSetAttr.call(this, 'src', PLACEHOLDER);
+                schedule();
+                return;
+              }
+              return origSetAttr.call(this, name, value);
+            };
+          } catch (e) {}
+          function coverOriginalUrl(key){
+            var m = String(key).match(/^(.*)#([0-9a-f]{8,64})$/);
+            return '/api/cover?rel=' + encodeURIComponent(key)
+              + (m ? '&v=' + m[2] : '');
+          }
+          function applyFallback(img){
+            // Ensure failed: load the /api/cover original
+            // directly (still never the 480 thumb). A failure
+            // here removes the img, as the page's own onerror
+            // would have.
+            delete img.dataset.ykPlaceholder;
+            img.onerror = function(){ img.remove(); };
+            if (img.dataset.ykFallback) img.src = img.dataset.ykFallback;
+          }
           // Build 49: actor-photo version (?v=/?t=, or a
           // version already inside the file value) is part
           // of the cache key, so a same-name photo replace
           // misses the old entry instead of showing stale
-          // for 24h (cover rels already carry #<sha>).
+          // for 24h. Build 104: covers likewise -- the sha8
+          // from v= (thumb URL) or rel#<sha8> (/api/cover URL)
+          // is part of the cover key.
+          function coverKey(rel, u){
+            var v = u.searchParams.get('v') || '';
+            var m = String(rel).match(/^(.*)#([0-9a-fA-F]{8,64})$/);
+            var base = m ? m[1] : rel;
+            if (!v && m) v = m[2];
+            return v ? base + '#' + v.toLowerCase() : base;
+          }
           function photoKey(file, u){
             var v = u.searchParams.get('v') || u.searchParams.get('t') || '';
             var q = file.indexOf('?');
@@ -3826,9 +3914,12 @@ struct WebView: UIViewRepresentable {
             var p = u.pathname;
             if (p.indexOf('/api/thumb') >= 0) {
               var type = u.searchParams.get('type');
+              // Build 104: any cover thumb width is intercepted
+              // (the cached file is the original either way);
+              // large views are excluded by isLargeView.
               if (type === 'cover') {
                 var rel = u.searchParams.get('rel');
-                if (rel && !(w > 480)) return {kind:'cover', key:rel};
+                if (rel) return {kind:'cover', key:coverKey(rel, u)};
               }
               if (type === 'photo' || type === 'actorPhoto') {
                 var f = u.searchParams.get('file');
@@ -3836,21 +3927,21 @@ struct WebView: UIViewRepresentable {
               }
               // No/unknown type: infer from the parameter.
               var rel0 = u.searchParams.get('rel');
-              if (rel0 && !(w > 480)) return {kind:'cover', key:rel0};
+              if (rel0) return {kind:'cover', key:coverKey(rel0, u)};
               var f0 = u.searchParams.get('file');
               if (f0 && !(w > 240)) return {kind:'photo', key:photoKey(f0, u)};
               return null;
             }
             if (p.indexOf('/api/cover') >= 0) {
               var rel2 = u.searchParams.get('rel');
-              if (rel2 && !(w > 480)) return {kind:'cover', key:rel2};
+              if (rel2) return {kind:'cover', key:coverKey(rel2, u)};
               // Path form /api/cover/<rel>: a wrong guess only
-              // costs one ensure 404, the original stays.
+              // costs one ensure 404, then the original loads.
               var rest = p.slice(p.indexOf('/api/cover') + 10)
                 .replace(/^\/+/, '');
-              if (rest && !(w > 480)) {
+              if (rest) {
                 try { rest = decodeURIComponent(rest); } catch (e) {}
-                return {kind:'cover', key:rest};
+                return {kind:'cover', key:coverKey(rest, u)};
               }
               return null;
             }
@@ -3883,16 +3974,18 @@ struct WebView: UIViewRepresentable {
               img.dataset.ykErr = '1';
               img.addEventListener('error', function(){
                 // Cache file evicted between check and load:
-                // fall back to the original URL once, and do
-                // not swap this image again on this page.
+                // fall back once (cover: /api/cover original,
+                // never the 480 thumb; photo: its thumb URL),
+                // and do not swap this image again on this page.
                 if (img.src.indexOf('yuanku-cache:') === 0
-                    && img.dataset.ykOrig) {
+                    && (img.dataset.ykFallback || img.dataset.ykOrig)) {
                   var id = img.dataset.ykId;
                   if (id) { dead[id] = true; delete hits[id]; }
-                  img.src = img.dataset.ykOrig;
+                  applyFallback(img);
                 }
               });
             }
+            delete img.dataset.ykPlaceholder;
             if (img.hasAttribute('srcset')) img.removeAttribute('srcset');
             if (img.hasAttribute('sizes')) img.removeAttribute('sizes');
             delete img.dataset.ykFor;
@@ -3902,6 +3995,13 @@ struct WebView: UIViewRepresentable {
             var raw = img.currentSrc || img.src || '';
             var c = parse(raw);
             if (c) return {info:c, raw:raw};
+            // Build 104: src already placeholder-swapped by
+            // the setter override; the stashed thumb URL is
+            // the identity (it is never loaded).
+            if (raw === PLACEHOLDER && img.dataset.ykOrig) {
+              c = parse(img.dataset.ykOrig);
+              if (c) return {info:c, raw:img.dataset.ykOrig};
+            }
             var lazy = img.getAttribute('data-src')
               || img.getAttribute('data-original') || '';
             c = parse(lazy);
@@ -3928,8 +4028,27 @@ struct WebView: UIViewRepresentable {
               img.dataset.ykFor = id + '|' + cand.raw;
               img.dataset.ykId = id;
               img.dataset.ykOrig = cand.raw;
+              img.dataset.ykFallback = cand.info.kind === 'cover'
+                ? coverOriginalUrl(cand.info.key) : cand.raw;
               if (hits[id]) { swap(img, hits[id]); continue; }
-              if (dead[id]) continue;
+              if (dead[id]) {
+                if (cand.info.kind === 'cover') applyFallback(img);
+                continue;
+              }
+              if (cand.info.kind === 'cover') {
+                // Placeholder first, original downloads in the
+                // background: the list never waits on a weak
+                // link, and replacing src aborts any thumb
+                // fetch the parser already started. The page's
+                // onerror="this.remove()" must not fire for
+                // the placeholder/aborted thumb.
+                img.removeAttribute('onerror');
+                img.onerror = null;
+                if (img.src !== PLACEHOLDER) {
+                  img.dataset.ykPlaceholder = '1';
+                  img.src = PLACEHOLDER;
+                }
+              }
               (pending[id] = pending[id] || []).push(img);
               if (!asked[id] && !askSeen[id]) {
                 askSeen[id] = true;
@@ -3965,7 +4084,15 @@ struct WebView: UIViewRepresentable {
               delete asked[id];
               var imgs = pending[id] || [];
               delete pending[id];
-              if (!e.url) { dead[id] = true; return; }
+              if (!e.url) {
+                dead[id] = true;
+                if (e.kind === 'cover') {
+                  imgs.forEach(function(img){
+                    if (img.dataset.ykId === id) applyFallback(img);
+                  });
+                }
+                return;
+              }
               hits[id] = e.url;
               imgs.forEach(function(img){
                 if (img.dataset.ykId !== id) return;
@@ -3973,15 +4100,26 @@ struct WebView: UIViewRepresentable {
                 // Late ensure result: the original already
                 // loaded fine, swapping would only flicker.
                 // Future renders hit via `hits` immediately.
-                if (e.late && img.complete && img.naturalWidth > 0) return;
+                // A placeholder cover always swaps: it is
+                // waiting for exactly this original.
+                if (e.late && img.complete && img.naturalWidth > 0
+                    && !img.dataset.ykPlaceholder) return;
                 if (isLargeView(img)) return;
                 swap(img, e.url);
               });
             });
           };
           function schedule(){
+            // Build 104: scan (near-)immediately so parser-
+            // inserted cover thumbs are placeholder-swapped
+            // before their fetch gets anywhere; throttle to
+            // one scan per 30ms with a trailing run.
+            var now = Date.now();
+            if (now - lastScan >= 30) { lastScan = now; scan(); return; }
             if (timer) return;
-            timer = setTimeout(function(){ timer = null; scan(); }, 120);
+            timer = setTimeout(function(){
+              timer = null; lastScan = Date.now(); scan();
+            }, 30);
           }
           document.addEventListener('DOMContentLoaded', schedule);
           new MutationObserver(schedule).observe(
@@ -3995,10 +4133,12 @@ struct WebView: UIViewRepresentable {
             WKUserScript(source: imageCacheJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
         // Build 74: hand the adaptive tier to the library
-        // page (cover thumb width + grid page size). The
-        // page falls back to a connection estimate in a
-        // plain browser; a tier change applies on the next
-        // library reload.
+        // page (grid page size; cover thumb width only shapes
+        // the URL the page emits -- build 104 intercepts it
+        // and downloads the cover original instead, so the
+        // width no longer decides what is fetched). The page
+        // falls back to a connection estimate in a plain
+        // browser; a tier change applies on the next reload.
         let netParams = RemoteAdaptive.shared.params
         let netTierJS = "window.__yuankuNetTier='"
             + RemoteAdaptive.shared.currentTier.key + "';"
@@ -4086,15 +4226,16 @@ struct WebView: UIViewRepresentable {
         func userContentController(_ userContentController: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
             if message.name == "yuankuImageCache" {
-                // Build 43: page asks which list thumbnails are
-                // in the persistent cache. Hits are answered
-                // at once with a yuanku-cache:// URL to swap
-                // in; misses keep their original URL and are
-                // ensured in the background (deduped/capped in
-                // PersistentImageCache.ensureForWeb), answered
-                // late only so a broken original can still be
-                // replaced. Nothing is sent to the server here
-                // beyond the cache's own thumb fetch.
+                // Build 43: page asks which list images are in
+                // the persistent cache. Hits are answered at
+                // once with a yuanku-cache:// URL to swap in;
+                // misses are ensured in the background
+                // (deduped/capped in ensureForWeb) and answered
+                // late -- covers show a placeholder meanwhile
+                // and swap in the downloaded ORIGINAL (build
+                // 104), photos keep their thumb URL meanwhile.
+                // Nothing is sent to the server here beyond the
+                // cache's own cover-original / photo-thumb fetch.
                 guard let raw = message.body as? [[String: Any]],
                       let webView = message.webView else { return }
                 var seen = Set<String>()
@@ -4109,6 +4250,13 @@ struct WebView: UIViewRepresentable {
                         return (kind, key)
                     }
                 guard !asks.isEmpty else { return }
+                // The ensure path needs a started cache (base /
+                // handshake); start is idempotent per server.
+                if !parent.serverURL.isEmpty,
+                   !PersistentImageCache.shared.hasStartedServer {
+                    PersistentImageCache.shared
+                        .start(serverURL: parent.serverURL)
+                }
                 Task { @MainActor in
                     var hits: [[String: Any]] = []
                     var misses: [(kind: String, key: String)] = []

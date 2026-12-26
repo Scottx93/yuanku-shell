@@ -4,6 +4,7 @@ import Combine
 import CryptoKit
 import Network
 import WebKit
+import ImageIO
 
 /// Persistent image cache (protocol 0.2, build 42;
 /// build 43 wires it into the 资源库 web list, see
@@ -11,16 +12,30 @@ import WebKit
 ///
 /// Long-lived on-device cache for exactly two image kinds declared by
 /// the server handshake (`GET /api/capabilities` ->
-/// `cachePolicy.persistentImages`): cover thumbnails (w=480) and actor
-/// photos (w=240), both server-sized JPEGs from `GET /api/thumb` with
-/// ETag / 24h revalidation / sync-delete. Subtitles are NOT cached
+/// `cachePolicy.persistentImages`): cover ORIGINALS and actor photos
+/// (w=240 thumb). Build 104: list covers no longer download the
+/// w=480 server thumbnail; they download the server cover file
+/// itself via `GET /api/cover?rel=<rel>#<sha8>&v=<sha8>` (verbatim
+/// bytes, JPG/PNG/WebP/GIF) and the list scales it down locally
+/// (web CSS / SwiftUI frame). The cache key carries the cover
+/// version: `cover-orig|<rel>#<sha8>`, sha8 = first 8 hex of the
+/// cover file's SHA256 as declared by `GET /api/covers`, so a
+/// replaced cover is a new key and never shows stale; the stored
+/// bytes are verified against that sha8 before they are kept.
+/// Actor photos are unchanged (w=240 `GET /api/thumb` JPEG).
+/// ETag / 24h revalidation / sync-delete apply to both.
+/// Subtitles are NOT cached
 /// here (separate subtitle store) and video segments are playback
 /// temporary (PlayerCache, cleared on player exit) — neither is
 /// touched by this engine.
 ///
 /// Manifest sources (existing, documented interfaces only):
-/// - covers: `GET /api/covers` -> `{covers: {<rel>: <cover url>}}`,
-///   the keys are the rels that have a cover.
+/// - covers: `GET /api/covers` -> `{covers: {<rel>: <cover url>}}`;
+///   the url is `/api/cover?rel=<rel>#<sha8>&v=<sha8>`, parsed for
+///   the version that goes into the cache key. A rel -> version
+///   map is persisted (UserDefaults, per server hash) so the
+///   synchronous lookups for plain rels (detail / downloads) can
+///   find the versioned entry without reading the index.
 /// - actor photos: no dedicated list endpoint exists, so the list is
 ///   `actors[].photo` from the library `data.js`
 ///   (`/演员浏览器/data.js`, protocol 6.1) unioned with
@@ -28,7 +43,10 @@ import WebKit
 ///   Thumb requests only ever send `file=photos/<basename>`.
 ///
 /// Layout: Application Support/PersistentImageCache/<serverHash>/
-/// with one `<sha256(key)>.jpg` per image plus `index.json`
+/// with one `<sha256(key)>.<ext>` per image (ext from the actual
+/// bytes: jpg/png/webp/gif for cover originals, jpg for photos)
+/// plus `index.json`. Legacy build <=103 `cover|<rel>` w=480
+/// thumbnail entries are purged on load and never served.
 /// (key/etag/bytes/lastAccess/lastValidated/type + handshake meta).
 /// serverHash = first 16 hex chars of SHA256("<host>:<port>"), so
 /// different servers never share entries. Excluded from backup.
@@ -53,14 +71,22 @@ final class PersistentImageCache: ObservableObject {
     private let pathState = PICLocked<Bool>(false)
     private var runningTask: Task<Void, Never>?
     private var runningBase: String?
+    /// Last server passed to `start`, so an on-demand ensure
+    /// can prime the engine even if it races the background
+    /// run's handshake. `hasStartedServer` lets callers start
+    /// the cache once without re-handshaking per list batch.
+    private(set) var hasStartedServer = false
+    private var lastBase: String?
+    private var primedBase: String?
     /// Server whose prefetch was paused because the path was
     /// expensive (cellular); retried when the path turns cheap.
     private var pendingBase: String?
     /// Monotonic token so a clearAll / server switch invalidates any
     /// in-flight run before it can write files back.
     private var runToken = 0
-    /// Build 43 web-list ensure gate: at most 4 on-demand
-    /// fetches at once, deduped by kind|key, so a list page
+    /// Build 43 web-list ensure gate: on-demand fetches
+    /// capped by the adaptive tier (build 104; was fixed 4),
+    /// deduped by kind|key, so a list page
     /// full of cache misses cannot flood the server (the
     /// background prefetch is already fetching the same set;
     /// by the time a queued ensure runs the file usually
@@ -121,8 +147,15 @@ final class PersistentImageCache: ObservableObject {
         runningTask = nil
         runningBase = nil
         pendingBase = nil
+        primedBase = nil
         usageText = Self.formatUsage(0)
         detailText = "封面 0 · 头像 0"
+        // Version maps are part of the cache: drop them too, so
+        // a cleared cache cannot resurrect stale version keys.
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+        where key.hasPrefix("persistentImageCacheCoverVersions.") {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         Task { [engine] in
             await engine.clearAll(token: token)
             self.refreshUsage()
@@ -135,6 +168,8 @@ final class PersistentImageCache: ObservableObject {
     /// after a completed sync, do no network prefetch work.
     func start(serverURL: String) {
         guard let base = Self.normalizeBase(serverURL) else { return }
+        hasStartedServer = true
+        lastBase = base
         if runningTask != nil {
             if runningBase == base { return }
             runningTask?.cancel()
@@ -164,11 +199,17 @@ final class PersistentImageCache: ObservableObject {
 
     // MARK: - On-demand lookup (for list UI / future wiring)
 
-    /// Local file for a cover thumbnail if already cached, else nil.
-    /// Synchronous and index-free (deterministic file name); touches
-    /// lastAccess (throttled) so LRU reflects real use.
+    /// Local file for a cover ORIGINAL if already cached, else nil.
+    /// `rel` may be plain or carry `#<sha8>` (web list); a plain
+    /// rel resolves its version through the persisted rel ->
+    /// version map. Synchronous and index-free (deterministic
+    /// file name); touches lastAccess (throttled) for LRU.
     func cachedCoverURL(rel: String) -> URL? {
-        cachedFileURL(key: "cover|" + rel)
+        guard let hash = currentServerHash else { return nil }
+        for key in Self.coverCandidateKeys(rel: rel, serverHash: hash) {
+            if let url = cachedFileURL(key: key) { return url }
+        }
+        return nil
     }
 
     /// Local file for an actor photo (`photos/<name>.jpg`, query
@@ -184,14 +225,29 @@ final class PersistentImageCache: ObservableObject {
     /// inside the revalidation window. Nil when `start` has not
     /// completed a handshake yet or the fetch fails / 404s.
     func ensureCoverCached(rel: String) async -> URL? {
-        await engine.ensureCached(type: "cover", key: "cover|" + rel, rel: rel)
+        await primeEngine()
+        return await engine.ensureCover(rel: rel)
     }
 
     func ensurePhotoCached(file: String) async -> URL? {
         guard let normalized = Self.normalizePhotoFile(file) else { return nil }
+        await primeEngine()
         return await engine.ensureCached(
             type: "photo", key: "photo|" + normalized,
             rel: Self.photoFileForRequest(normalized))
+    }
+
+    /// Give the engine base + cookies synchronously-ordered
+    /// before an ensure, so a first-render ensure does not
+    /// lose the race against the background run's handshake.
+    private func primeEngine() async {
+        guard let lastBase, primedBase != lastBase else { return }
+        primedBase = lastBase
+        let cookies = await Self.cookieHeader(forBase: lastBase)
+        await engine.prime(base: lastBase, cookieHeader: cookies,
+                           refreshCookies: {
+                               await Self.cookieHeader(forBase: lastBase)
+                           })
     }
 
     private func cachedFileURL(key: String) -> URL? {
@@ -210,17 +266,85 @@ final class PersistentImageCache: ObservableObject {
     /// hostile rel/file cannot escape the cache directory.
     nonisolated static func cachedFileURL(key: String,
                                           serverHash hash: String) -> URL? {
-        let url = PersistentImageCacheEngine.rootDirectory()
+        // Cover originals keep their real extension; probe the
+        // four image extensions (photo thumbs are always jpg,
+        // found on the first probe).
+        let dir = PersistentImageCacheEngine.rootDirectory()
             .appendingPathComponent(hash, isDirectory: true)
-            .appendingPathComponent(PersistentImageCacheEngine.fileName(forKey: key))
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
+        for ext in PersistentImageCacheEngine.imageExtensions {
+            let url = dir.appendingPathComponent(
+                PersistentImageCacheEngine.fileName(forKey: key, ext: ext))
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
     }
 
     nonisolated static func cachedCoverFileURL(rel: String) -> URL? {
         guard let hash = UserDefaults.standard
             .string(forKey: "persistentImageCacheServerHash") else { return nil }
-        return cachedFileURL(key: "cover|" + rel, serverHash: hash)
+        for key in coverCandidateKeys(rel: rel, serverHash: hash) {
+            if let url = cachedFileURL(key: key, serverHash: hash) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    // MARK: Cover version keys (build 104)
+
+    /// Split `rel#<sha8>` (server rule: trailing # + 8 hex).
+    /// A filename merely containing '#' is left alone.
+    nonisolated static func splitCoverVersion(
+        _ rel: String) -> (base: String, version: String?) {
+        guard let hash = rel.lastIndex(of: "#") else { return (rel, nil) }
+        let suffix = String(rel[rel.index(after: hash)...])
+        let base = String(rel[..<hash])
+        guard !base.isEmpty, isCoverVersion(suffix) else { return (rel, nil) }
+        return (base, suffix.lowercased())
+    }
+
+    nonisolated static func isCoverVersion(_ text: String) -> Bool {
+        (8...64).contains(text.count) && text.allSatisfy {
+            $0.isNumber || ("a"..."f").contains($0)
+                || ("A"..."F").contains($0)
+        }
+    }
+
+    /// The one cover cache key form: version inside the key, so
+    /// a replaced cover can never hit the old entry.
+    nonisolated static func coverCacheKey(base: String,
+                                          version: String?) -> String {
+        "cover-orig|" + base + "#" + (version ?? "noversion")
+    }
+
+    nonisolated static func coverVersionMapKey(serverHash: String) -> String {
+        "persistentImageCacheCoverVersions." + serverHash
+    }
+
+    nonisolated static func coverVersionMap(
+        serverHash: String) -> [String: String] {
+        UserDefaults.standard
+            .dictionary(forKey: coverVersionMapKey(serverHash: serverHash))?
+            .compactMapValues { $0 as? String } ?? [:]
+    }
+
+    /// Keys to probe for a cover lookup, best first: the exact
+    /// versioned key (from the rel itself or the persisted map),
+    /// then the no-version key (cover stored before the server
+    /// declared a sha for it).
+    nonisolated static func coverCandidateKeys(
+        rel: String, serverHash: String) -> [String] {
+        let (base, version) = splitCoverVersion(rel)
+        let resolved = version
+            ?? coverVersionMap(serverHash: serverHash)[base]
+        var keys: [String] = []
+        if let resolved {
+            keys.append(coverCacheKey(base: base, version: resolved))
+        }
+        keys.append(coverCacheKey(base: base, version: nil))
+        return keys
     }
 
     nonisolated static func cachedPhotoFileURL(file: String) -> URL? {
@@ -260,7 +384,12 @@ final class PersistentImageCache: ObservableObject {
     }
 
     private func acquireEnsureSlot() async {
-        if ensureActive < 4 {
+        // Build 104: cover originals are far larger than the
+        // old thumbs, so on-demand downloads follow the
+        // adaptive tier (1 on a slow link) instead of a fixed
+        // 4, and never crowd out the list itself.
+        if ensureActive < max(1, RemoteAdaptive.shared
+                                  .params.imageConcurrency) {
             ensureActive += 1
             return
         }
@@ -418,8 +547,14 @@ final class PersistentImageCacheSchemeHandler: NSObject,
                 URLError(.fileDoesNotExist))
             return
         }
+        // Cover originals may be png/webp/gif; serve the real
+        // type from the stored extension.
+        let mime = ["jpg": "image/jpeg", "jpeg": "image/jpeg",
+                    "png": "image/png", "webp": "image/webp",
+                    "gif": "image/gif"][fileURL.pathExtension.lowercased()]
+            ?? "image/jpeg"
         let response = URLResponse(
-            url: url, mimeType: "image/jpeg",
+            url: url, mimeType: mime,
             expectedContentLength: data.count,
             textEncodingName: nil)
         urlSchemeTask.didReceive(response)
@@ -461,12 +596,17 @@ private struct PICPolicy: Sendable {
     var coverEnabled = true
     var photoEnabled = true
     var endpoint = "/api/thumb"
-    var coverWidth = 480
     var photoWidth = 240
     var revalidateSeconds: TimeInterval = 86_400
     var capBytes: Int64 = 90 * 1024 * 1024
     var forecastCovers: Int?
     var forecastPhotos: Int?
+    /// Build 104: server-declared total bytes of the cover
+    /// original files / estimated actor-photo thumb bytes,
+    /// used to size the cap for originals (the suggested
+    /// limit is thumb-based and far too small for them).
+    var coverOriginalBytes: Int64?
+    var photoThumbBytes: Int64?
 }
 
 private struct PICEntry: Codable, Sendable {
@@ -491,8 +631,9 @@ private struct PICIndex: Codable, Sendable {
 
 private struct PICItem: Sendable {
     var type: String            // "cover" | "photo"
-    var key: String             // "cover|<rel>" | "photo|photos/<name>"
-    var rel: String             // video rel, or photos/<name>
+    var key: String             // "cover-orig|<rel>#<sha8>" | "photo|photos/<name>"
+    var rel: String             // video rel (no version), or photos/<name>
+    var version: String?        // cover sha8, nil for photos / undeclared
 }
 
 private actor PersistentImageCacheEngine {
@@ -524,9 +665,16 @@ private actor PersistentImageCacheEngine {
     private var lastGetFailure: String?
     private var refreshCookies: (@Sendable () async -> String?)?
     private var dirtySinceSave = 0
+    /// rel -> cover sha8, mirrored to UserDefaults for the
+    /// synchronous facade lookups (see coverVersionMap).
+    private var coverVersions: [String: String] = [:]
 
     private static let lowSpaceThreshold: Int64 = 500 * 1024 * 1024
     private static let maxThumbBytes = 5 * 1024 * 1024
+    /// Cover originals: manual uploads are capped at 10MB
+    /// server-side; allow headroom, reject anything absurd.
+    private static let maxCoverBytes = 16 * 1024 * 1024
+    nonisolated static let imageExtensions = ["jpg", "png", "webp", "gif"]
     // Build 74: prefetch parallelism follows the adaptive
     // tier (1 slow link / 2 balanced / 4 LAN) and pauses
     // while the player is open in yielding tiers, so cover
@@ -549,8 +697,29 @@ private actor PersistentImageCacheEngine {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated static func fileName(forKey key: String) -> String {
-        sha256Hex(key) + ".jpg"
+    nonisolated static func fileName(forKey key: String,
+                                     ext: String = "jpg") -> String {
+        sha256Hex(key) + "." + ext
+    }
+
+    /// Real format from magic bytes; nil when not an image we
+    /// store. Cover originals accept all four (server cover
+    /// files are JPG/PNG/WebP/GIF); photo thumbs must be JPEG.
+    nonisolated static func imageExtension(for data: Data,
+                                           cover: Bool) -> String? {
+        guard data.count > 12 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0xFF, b[1] == 0xD8 { return "jpg" }
+        guard cover else { return nil }
+        if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 {
+            return "png"
+        }
+        if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46 { return "gif" }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 {
+            return "webp"
+        }
+        return nil
     }
 
     // MARK: Run
@@ -571,6 +740,7 @@ private actor PersistentImageCacheEngine {
         if serverHash != hash { saveIndex(force: true) }
         self.base = base
         serverHash = hash
+        coverVersions = PersistentImageCache.coverVersionMap(serverHash: hash)
         let dir = Self.rootDirectory().appendingPathComponent(hash, isDirectory: true)
         directory = dir
         ensureDirectory(dir)
@@ -626,16 +796,23 @@ private actor PersistentImageCacheEngine {
         var items: [PICItem] = []
         var coversKnown = false
         var photosKnown = false
-        if policy.coverEnabled, let rels = await fetchCoverManifest(base: base) {
+        if policy.coverEnabled,
+           let covers = await fetchCoverManifest(base: base) {
             coversKnown = true
-            items += rels.map { PICItem(type: "cover", key: "cover|" + $0, rel: $0) }
+            items += covers.map {
+                PICItem(type: "cover",
+                        key: PersistentImageCache.coverCacheKey(
+                            base: $0.rel, version: $0.version),
+                        rel: $0.rel, version: $0.version)
+            }
         }
         guard token == currentToken else { return .cancelled }
         if policy.photoEnabled,
            let photos = await fetchPhotoManifest(base: base) {
             photosKnown = photos.complete
             items += photos.files.map {
-                PICItem(type: "photo", key: "photo|" + $0, rel: $0)
+                PICItem(type: "photo", key: "photo|" + $0, rel: $0,
+                        version: nil)
             }
         }
         guard token == currentToken else { return .cancelled }
@@ -719,7 +896,8 @@ private actor PersistentImageCacheEngine {
            endpoint.hasPrefix("/") {
             policy.endpoint = endpoint
         }
-        policy.coverWidth = Self.defaultWidth(thumb?["cover"], fallback: 480)
+        // Build 104: cover thumb width is not read any more;
+        // covers are originals from /api/cover, not /api/thumb.
         policy.photoWidth = Self.defaultWidth(thumb?["actorPhoto"]
                                               ?? thumb?["photo"],
                                               fallback: 240)
@@ -738,10 +916,28 @@ private actor PersistentImageCacheEngine {
             ?? Self.number(images["limitBytes"])
             ?? Self.number(images["capBytes"])
         if let suggested {
-            policy.capBytes = min(max(suggested.int64Value,
-                                      16 * 1024 * 1024),
-                                  512 * 1024 * 1024)
+            policy.capBytes = suggested.int64Value
         }
+        // Build 104: covers are originals now, so size the cap
+        // from the forecast original bytes (+15% headroom for
+        // growth/replacements) plus the photo thumbs. Without
+        // a declared original total, estimate 400KB per cover.
+        // The cap is a ceiling, not an allocation; the
+        // low-space guard still halves it and pauses prefetch.
+        let forecastDict = forecast
+        policy.coverOriginalBytes = Self.number(
+            (forecastDict?["covers"] as? [String: Any])?["originalBytes"])?
+            .int64Value
+        policy.photoThumbBytes = Self.number(
+            (forecastDict?["actorPhotos"] as? [String: Any])?
+                ["estimatedThumbBytes"])?.int64Value
+        let coverBytes = policy.coverOriginalBytes
+            ?? Int64(policy.forecastCovers ?? 0) * 400_000
+        let originalCap = Int64(Double(coverBytes) * 1.15)
+            + Int64(Double(policy.photoThumbBytes ?? 0) * 1.5)
+        policy.capBytes = min(max(policy.capBytes, originalCap,
+                                  16 * 1024 * 1024),
+                              2 * 1024 * 1024 * 1024)
         return policy
     }
 
@@ -771,20 +967,64 @@ private actor PersistentImageCacheEngine {
 
     // MARK: Manifests
 
-    /// Cover rels from GET /api/covers ({covers: {rel: url}}).
-    /// Nil on any failure (unknown, do not sync-delete).
-    private func fetchCoverManifest(base: String) async -> [String]? {
+    /// Covers from GET /api/covers ({covers: {rel: url}}), with
+    /// the sha8 version parsed out of each cover url
+    /// (`/api/cover?rel=<rel>#<sha8>&v=<sha8>`). Nil on any
+    /// failure (unknown, do not sync-delete). A successful
+    /// manifest replaces the persisted rel -> version map, so
+    /// plain-rel lookups always resolve the current version.
+    private func fetchCoverManifest(base: String)
+        async -> [(rel: String, version: String?)]? {
         guard let json = await getJSON(base + "/api/covers"),
               let root = json as? [String: Any] else { return nil }
+        var out: [(rel: String, version: String?)] = []
         if let covers = root["covers"] as? [String: Any] {
-            return covers.keys.filter { !$0.isEmpty }.sorted()
-        }
-        if let covers = root["covers"] as? [Any] {
-            let rels = covers.compactMap { entry -> String? in
-                if let rel = entry as? String { return rel }
-                return (entry as? [String: Any])?["rel"] as? String
+            for (rel, raw) in covers where !rel.isEmpty {
+                out.append((rel, Self.coverVersion(fromURL: raw as? String)))
             }
-            return rels.filter { !$0.isEmpty }.sorted()
+        } else if let covers = root["covers"] as? [Any] {
+            for entry in covers {
+                if let rel = entry as? String, !rel.isEmpty {
+                    out.append((rel, nil))
+                } else if let dict = entry as? [String: Any],
+                          let rel = dict["rel"] as? String, !rel.isEmpty {
+                    out.append((rel, Self.coverVersion(
+                        fromURL: dict["url"] as? String)))
+                }
+            }
+        } else {
+            return nil
+        }
+        out.sort { $0.rel < $1.rel }
+        var map: [String: String] = [:]
+        for item in out {
+            if let version = item.version { map[item.rel] = version }
+        }
+        coverVersions = map
+        persistCoverVersions()
+        return out
+    }
+
+    private func persistCoverVersions() {
+        guard let serverHash else { return }
+        UserDefaults.standard.set(
+            coverVersions,
+            forKey: PersistentImageCache.coverVersionMapKey(
+                serverHash: serverHash))
+    }
+
+    /// sha8 from a cover url's `v=` parameter, falling back to
+    /// the `#<sha8>` inside its `rel=` parameter.
+    private static func coverVersion(fromURL raw: String?) -> String? {
+        guard let raw,
+              let comps = URLComponents(string: raw) else { return nil }
+        let items = comps.queryItems ?? []
+        if let v = items.first(where: { $0.name == "v" })?.value,
+           PersistentImageCache.isCoverVersion(v) {
+            return v.lowercased()
+        }
+        if let rel = items.first(where: { $0.name == "rel" })?.value {
+            return PersistentImageCache.splitCoverVersion(rel).version
         }
         return nil
     }
@@ -953,33 +1193,55 @@ private actor PersistentImageCacheEngine {
         return .completed
     }
 
-    /// One conditional thumb fetch. 304 refreshes lastValidated
-    /// only (lastAccess is reserved for real use, otherwise every
-    /// revalidation would flatten LRU order); 200 stores the file;
-    /// 404 sync-deletes the local entry.
-    private func fetch(_ item: PICItem, token: Int) async -> PICFetchResult {
+    /// One conditional fetch: cover ORIGINAL from /api/cover
+    /// (build 104, no w= thumb), actor photo thumb from
+    /// /api/thumb as before. 304 refreshes lastValidated only
+    /// (lastAccess is reserved for real use, otherwise every
+    /// revalidation would flatten LRU order); 200 stores the
+    /// file verbatim (cover bytes verified against the key's
+    /// sha8 first); 404 sync-deletes the local entry.
+    /// `logStored` (on-demand ensure only) logs the stored
+    /// original's bytes / pixel size / sha check for evidence.
+    private func fetch(_ item: PICItem, token: Int,
+                       logStored: Bool = false) async -> PICFetchResult {
         guard token == currentToken, let base, let policy,
               let directory else { return .skipped }
         let now = Date().timeIntervalSince1970
         let existing = index.entries[item.key]
-        let fileURL = directory.appendingPathComponent(
-            Self.fileName(forKey: item.key))
-        let haveFile = FileManager.default.fileExists(atPath: fileURL.path)
+        // Existing file may carry any image extension (cover
+        // originals); the index entry names it exactly.
+        let existingURL = existing.map {
+            directory.appendingPathComponent($0.fileName)
+        } ?? Self.imageExtensions.lazy.map {
+            directory.appendingPathComponent(
+                Self.fileName(forKey: item.key, ext: $0))
+        }.first {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+        let haveFile = existingURL.map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } ?? false
         // Already validated inside the window (e.g. resuming a
         // paused run): no request at all.
         if let existing, haveFile,
            now - existing.lastValidated < policy.revalidateSeconds {
             return .skipped
         }
-        // Cover width follows the tier (240 slow / 480 else),
-        // never above the server-declared default.
-        let width = item.type == "cover"
-            ? min(policy.coverWidth,
-                  RemoteAdaptive.shared.params.coverThumbWidth)
-            : policy.photoWidth
-        let param = item.type == "cover" ? "rel" : "file"
-        let urlText = base + policy.endpoint
-            + "?type=\(item.type)&\(param)=\(Self.queryEncode(item.rel))&w=\(width)"
+        let urlText: String
+        if item.type == "cover" {
+            // Server cover file itself, version in both rel and
+            // v exactly as /api/covers declares it. No w=: the
+            // list scales the original down locally.
+            let versionedRel = item.rel
+                + (item.version.map { "#" + $0 } ?? "")
+            urlText = base + "/api/cover?rel="
+                + Self.queryEncode(versionedRel)
+                + (item.version.map { "&v=" + $0 } ?? "")
+        } else {
+            urlText = base + policy.endpoint
+                + "?type=photo&file=\(Self.queryEncode(item.rel))"
+                + "&w=\(policy.photoWidth)"
+        }
         guard let url = URL(string: urlText) else { return .failed }
 
         var attempt = 0
@@ -1028,15 +1290,36 @@ private actor PersistentImageCacheEngine {
                 }
                 return .notModified
             case 200:
-                guard data.count <= Self.maxThumbBytes,
-                      data.count > 2, data[0] == 0xFF, data[1] == 0xD8
+                let isCover = item.type == "cover"
+                guard data.count <= (isCover ? Self.maxCoverBytes
+                                             : Self.maxThumbBytes),
+                      let ext = Self.imageExtension(for: data,
+                                                    cover: isCover)
                 else {
                     // A redirect to the login page lands here as
                     // 200 text/html: that is an auth failure, not
-                    // a bad thumbnail.
+                    // a bad image.
                     return http.mimeType == "text/html"
                         ? .authFailed : .failed
                 }
+                // Build 104 verification: the version in the
+                // key is the cover file's SHA256 prefix, so the
+                // downloaded original must hash to it. A
+                // mismatch means the cover was replaced between
+                // manifest and fetch: store nothing under the
+                // stale version (ensure re-resolves once,
+                // prefetch retries next sync).
+                if isCover, let version = item.version {
+                    let digest = SHA256.hash(data: data)
+                        .map { String(format: "%02x", $0) }.joined()
+                    guard digest.hasPrefix(version) else {
+                        AppLog.write("imagecache",
+                            "cover-orig sha mismatch bytes=\(data.count) not stored")
+                        return .failed
+                    }
+                }
+                let fileURL = directory.appendingPathComponent(
+                    Self.fileName(forKey: item.key, ext: ext))
                 let tmp = directory.appendingPathComponent(
                     ".tmp-" + UUID().uuidString)
                 do {
@@ -1045,6 +1328,12 @@ private actor PersistentImageCacheEngine {
                         try FileManager.default.removeItem(at: fileURL)
                     }
                     try FileManager.default.moveItem(at: tmp, to: fileURL)
+                    // Format changed under the same key (jpg ->
+                    // png replace with no version): drop the old
+                    // file so usage/orphan math stays exact.
+                    if let existingURL, existingURL != fileURL {
+                        try? FileManager.default.removeItem(at: existingURL)
+                    }
                 } catch {
                     try? FileManager.default.removeItem(at: tmp)
                     return .failed
@@ -1059,14 +1348,27 @@ private actor PersistentImageCacheEngine {
                     fileName: fileURL.lastPathComponent)
                 dirtySinceSave += 1
                 saveIndex()
+                if logStored, isCover {
+                    var px = "?"
+                    if let src = CGImageSourceCreateWithData(
+                            data as CFData, nil),
+                       let props = CGImageSourceCopyPropertiesAtIndex(
+                            src, 0, nil) as? [CFString: Any],
+                       let w = props[kCGImagePropertyPixelWidth] as? Int,
+                       let h = props[kCGImagePropertyPixelHeight] as? Int {
+                        px = "\(w)x\(h)"
+                    }
+                    AppLog.write("imagecache",
+                        "cover-orig stored bytes=\(data.count) px=\(px) ext=\(ext) sha8=\(item.version ?? "none") verified=\(item.version != nil)")
+                }
                 return .stored
             case 404:
                 if let entry = index.entries.removeValue(forKey: item.key) {
                     removeFile(entry.fileName)
                     dirtySinceSave += 1
                     saveIndex()
-                } else {
-                    removeFile(fileURL.lastPathComponent)
+                } else if let existingURL {
+                    removeFile(existingURL.lastPathComponent)
                 }
                 return .gone
             case 401, 403:
@@ -1084,22 +1386,121 @@ private actor PersistentImageCacheEngine {
         }
     }
 
-    /// On-demand single fetch (see facade). Uses the policy/base of
-    /// the last handshake; without one, only an existing file counts.
-    func ensureCached(type: String, key: String, rel: String) async -> URL? {
-        guard let directory else { return nil }
-        let fileURL = directory.appendingPathComponent(Self.fileName(forKey: key))
-        let haveFile = FileManager.default.fileExists(atPath: fileURL.path)
-        guard policy != nil, base != nil else {
-            return haveFile ? fileURL : nil
+    /// Adopt base/cookies from an ensure that raced the
+    /// background run. No-op when already on this server.
+    func prime(base: String, cookieHeader: String?,
+               refreshCookies: @escaping @Sendable () async -> String?) {
+        if let cookieHeader { self.cookieHeader = cookieHeader }
+        self.refreshCookies = refreshCookies
+        guard self.base != base || directory == nil,
+              let hash = PersistentImageCache.serverHash(forBase: base)
+        else { return }
+        if serverHash != hash { saveIndex(force: true) }
+        self.base = base
+        serverHash = hash
+        coverVersions = PersistentImageCache.coverVersionMap(serverHash: hash)
+        let dir = Self.rootDirectory()
+            .appendingPathComponent(hash, isDirectory: true)
+        directory = dir
+        ensureDirectory(dir)
+        loadIndex()
+    }
+
+    /// Handshake on demand: an ensure that lands before the
+    /// background run's handshake finished (first list render)
+    /// must not fail just for that -- it handshakes itself.
+    /// Nil only when no server was ever started / unreachable.
+    private func ensurePolicy() async -> Bool {
+        if policy != nil { return true }
+        guard let base else { return false }
+        if directory == nil, let serverHash {
+            let dir = Self.rootDirectory()
+                .appendingPathComponent(serverHash, isDirectory: true)
+            directory = dir
+            ensureDirectory(dir)
+            loadIndex()
         }
-        let item = PICItem(type: type, key: key, rel: rel)
-        // Force past the recently-validated skip only when the file
-        // is actually missing; fetch() already handles both.
+        guard let fetched = await handshake(base: base) else {
+            return false
+        }
+        policy = fetched
+        return true
+    }
+
+    private func storedFileURL(key: String) -> URL? {
+        guard let directory else { return nil }
+        if let entry = index.entries[key] {
+            let url = directory.appendingPathComponent(entry.fileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return PersistentImageCache.cachedFileURL(
+            key: key, serverHash: serverHash ?? "")
+    }
+
+    /// On-demand cover ORIGINAL (see facade). `rel` may carry
+    /// `#<sha8>` (web list) or be plain (detail/downloads);
+    /// a plain rel resolves its version from the persisted map,
+    /// else one manifest fetch. Background download only: the
+    /// caller shows a placeholder / old cache meanwhile, so a
+    /// weak link never blocks the list on this.
+    func ensureCover(rel: String) async -> URL? {
+        let (baseRel, givenVersion) =
+            PersistentImageCache.splitCoverVersion(rel)
+        // Already stored under the exact version: no network.
+        if let givenVersion,
+           let url = storedFileURL(key: PersistentImageCache
+               .coverCacheKey(base: baseRel, version: givenVersion)) {
+            return url
+        }
+        guard await ensurePolicy(), let base else {
+            // Offline / no handshake: any stored copy (known
+            // version or no-version) still beats a placeholder.
+            if let known = coverVersions[baseRel],
+               let url = storedFileURL(key: PersistentImageCache
+                   .coverCacheKey(base: baseRel, version: known)) {
+                return url
+            }
+            return storedFileURL(key: PersistentImageCache
+                .coverCacheKey(base: baseRel, version: nil))
+        }
+        var version = givenVersion ?? coverVersions[baseRel]
+        if version == nil {
+            _ = await fetchCoverManifest(base: base)
+            version = coverVersions[baseRel]
+        }
+        // Two attempts: a sha mismatch (cover replaced mid-
+        // flight) re-resolves the version from a fresh
+        // manifest and retries under the new key.
+        for attempt in 0..<2 {
+            let key = PersistentImageCache.coverCacheKey(
+                base: baseRel, version: version)
+            let item = PICItem(type: "cover", key: key,
+                               rel: baseRel, version: version)
+            let result = await fetch(item, token: currentToken,
+                                     logStored: true)
+            saveIndex(force: true)
+            if let url = storedFileURL(key: key) { return url }
+            guard result == .failed, attempt == 0,
+                  version != nil else { return nil }
+            _ = await fetchCoverManifest(base: base)
+            let fresh = coverVersions[baseRel]
+            guard fresh != version else { return nil }
+            version = fresh
+        }
+        return nil
+    }
+
+    /// On-demand single photo fetch (see facade), unchanged.
+    func ensureCached(type: String, key: String, rel: String) async -> URL? {
+        guard await ensurePolicy() else {
+            return storedFileURL(key: key)
+        }
+        let item = PICItem(type: type, key: key, rel: rel, version: nil)
         _ = await fetch(item, token: currentToken)
         saveIndex(force: true)
-        return FileManager.default.fileExists(atPath: fileURL.path)
-            ? fileURL : nil
+        return storedFileURL(key: key)
     }
 
     /// Throttled lastAccess update from real UI use.
@@ -1148,7 +1549,9 @@ private actor PersistentImageCacheEngine {
             let files = (try? fm.contentsOfDirectory(
                 at: server, includingPropertiesForKeys: [.fileSizeKey])) ?? []
             var present = Set<String>()
-            for file in files where file.pathExtension == "jpg" {
+            for file in files
+            where Self.imageExtensions.contains(
+                file.pathExtension.lowercased()) {
                 present.insert(file.lastPathComponent)
                 let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?
                     .fileSize ?? 0
@@ -1173,6 +1576,7 @@ private actor PersistentImageCacheEngine {
         currentToken = token
         try? FileManager.default.removeItem(at: Self.rootDirectory())
         index = PICIndex()
+        coverVersions = [:]
         policy = nil
         base = nil
         serverHash = nil
@@ -1205,6 +1609,23 @@ private actor PersistentImageCacheEngine {
                 fm.fileExists(atPath: directory
                     .appendingPathComponent($0.value.fileName).path)
             }
+            // Build 104 migration: legacy `cover|<rel>` entries
+            // are w=480 thumbnails. Purge them (file + entry)
+            // so they are never served, counted, or mistaken
+            // for originals; the versioned original refetches
+            // via prefetch / on-demand ensure.
+            let legacy = index.entries.values.filter {
+                $0.type == "cover" && $0.key.hasPrefix("cover|")
+            }
+            for entry in legacy {
+                try? fm.removeItem(at: directory
+                    .appendingPathComponent(entry.fileName))
+                index.entries.removeValue(forKey: entry.key)
+            }
+            if !legacy.isEmpty {
+                AppLog.write("imagecache",
+                    "purged legacy cover thumbs count=\(legacy.count)")
+            }
         } else {
             index = PICIndex()
         }
@@ -1215,7 +1636,8 @@ private actor PersistentImageCacheEngine {
             at: directory, includingPropertiesForKeys: nil)) ?? []
         for file in files
         where file.lastPathComponent.hasPrefix(".tmp-")
-            || (file.pathExtension == "jpg"
+            || (Self.imageExtensions.contains(
+                    file.pathExtension.lowercased())
                 && !referenced.contains(file.lastPathComponent)) {
             try? FileManager.default.removeItem(at: file)
         }

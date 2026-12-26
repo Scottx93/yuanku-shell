@@ -535,8 +535,12 @@ final class DownloadManager: NSObject, ObservableObject {
         PregenManager.shared.reconcileAutoPiP(reason: "download-failed")
     }
 
-    /// Cover sidecar: reuse the persistent image cache when it
-    /// already has the thumb, else fetch /api/thumb once.
+    /// Cover sidecar (build 104: server ORIGINAL, never the
+    /// w=480 thumb): reuse the persistent image cache, else
+    /// ensure the original into it, else fetch /api/cover
+    /// directly once. Bytes are stored verbatim; the sidecar
+    /// keeps its .cover.jpg name whatever the real format
+    /// (UIImage sniffs content, not extension).
     private func fetchCover(for id: UUID) async {
         guard let record = records.first(where: { $0.id == id }) else { return }
         let coverName = (record.fileName as NSString)
@@ -548,11 +552,17 @@ final class DownloadManager: NSObject, ObservableObject {
             update(id) { $0.coverFileName = coverName }
             return
         }
+        if let ensured = await PersistentImageCache.shared
+            .ensureCoverCached(rel: record.rel),
+           (try? FileManager.default.copyItem(at: ensured, to: dest)) != nil {
+            update(id) { $0.coverFileName = coverName }
+            return
+        }
         guard let videoURL = URL(string: record.urlString),
               var comps = URLComponents(
                 url: videoURL, resolvingAgainstBaseURL: false)
         else { return }
-        comps.path = "/api/thumb"
+        comps.path = "/api/cover"
         // Strict rel encoding: queryItems leaves '&' raw and
         // truncates filenames containing it (see LiveTranslate
         // encodedRelQuery, build 75 transcode 404).
@@ -560,23 +570,35 @@ final class DownloadManager: NSObject, ObservableObject {
         relAllowed.insert(charactersIn: "-._~/")
         let encodedRel = record.rel.addingPercentEncoding(
             withAllowedCharacters: relAllowed) ?? record.rel
-        comps.percentEncodedQuery =
-            "type=cover&rel=\(encodedRel)"
-            + "&w=\(RemoteAdaptive.shared.params.coverThumbWidth)"
-        guard let thumbURL = comps.url else { return }
-        var request = URLRequest(url: thumbURL)
+        comps.percentEncodedQuery = "rel=\(encodedRel)"
+        guard let coverURL = comps.url else { return }
+        var request = URLRequest(url: coverURL)
         request.setValue("low", forHTTPHeaderField: "X-Yuanku-Priority")
-        if let cookie = await Self.cookieHeader(for: thumbURL) {
+        if let cookie = await Self.cookieHeader(for: coverURL) {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await URLSession.shared
                 .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              data.count > 2, data[0] == 0xFF, data[1] == 0xD8,
+              data.count > 12, data.count <= 16 * 1024 * 1024,
+              Self.isCoverImageData(data),
               (try? data.write(to: dest, options: .atomic)) != nil
         else { return }
         update(id) { $0.coverFileName = coverName }
         AppLog.write("download", "cover saved title=\(record.title)")
+    }
+
+    /// JPG/PNG/WebP/GIF magic (cover original formats).
+    private static func isCoverImageData(_ data: Data) -> Bool {
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0xFF, b[1] == 0xD8 { return true }
+        if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 {
+            return true
+        }
+        if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46 { return true }
+        return b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46
+            && b[3] == 0x46 && b[8] == 0x57 && b[9] == 0x45
+            && b[10] == 0x42 && b[11] == 0x50
     }
 
     /// Login cookie from the web view store (same merge as the

@@ -454,6 +454,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var userWantsPlaying: Bool { userPlaying }
     private var lastClockValue: Double = -1
     private var lastClockAdvanceAt = Date()
+    /// Build 104: sliding picture-clock samples for slow-
+    /// creep detection. frozenSec only sees a fully frozen
+    /// clock; on a weak link with a manual tier above
+    /// supported the clock creeps (advance >0.05 resets
+    /// frozenSec every tick) while the picture effectively
+    /// stalls, so picture-held never engaged and PCM /
+    /// recognition raced ahead of the picture into the
+    /// display queue. Rate over a ~1.6s window catches it.
+    private var clockRateSamples: [(at: Date, value: Double)] = []
+    private var pictureSlowCreep = false
     private var lastStallNudgeAt = Date.distantPast
     // Build 50 remote-playback guard (log 2026-12-24:
     // VPN-to-NAS opening froze 24.7s, nudges forever,
@@ -1201,6 +1211,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// since the AVPlayer time observer may not tick while held.
     func setUserPlaying(_ playing: Bool) {
         if fallbackStopped && playing { return }
+        clockRateSamples = []; pictureSlowCreep = false
         userPlaying = playing
         pendingPlaying = playing
         isHoldingAV = false
@@ -1300,6 +1311,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         lastClockValue = -1
         lastClockAdvanceAt = Date()
+        clockRateSamples = []; pictureSlowCreep = false
         player.time = VLCTime(int: Int32(max(seconds, 0) * 1000))
         // Re-assert AFTER issuing the seek: play() sent before
         // it can be dropped by the seek landing paused.
@@ -1862,13 +1874,55 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             && !inSeekGrace && !playingWithAudio
             && (player.state == .playing || player.state == .opening)
             && tickNow.timeIntervalSince(loadedAt) > 2.5
+        // Build 104 slow-creep sampling: reset on pause /
+        // scrub / seek-travelling / clock jump; otherwise
+        // keep ~1.6s of samples and flag creep when the
+        // clock advanced <50% of expected (rate-scaled)
+        // over a >=1.2s window. Stall RECOVERY judgement
+        // (stalledNow) is unchanged -- this only feeds the
+        // subtitle picture-held sync below, so no reload /
+        // downgrade behaviour changes on a creeping clock.
+        if alignmentSuspended || !userPlaying || nearEnd
+            || seekTarget != nil {
+            clockRateSamples = []
+            pictureSlowCreep = false
+        } else {
+            if let last = clockRateSamples.last,
+               abs(vlcNow - last.value) > 3 {
+                clockRateSamples = []
+                pictureSlowCreep = false
+            }
+            clockRateSamples.append((at: tickNow, value: vlcNow))
+            clockRateSamples.removeAll {
+                tickNow.timeIntervalSince($0.at) > 1.6
+            }
+            if let first = clockRateSamples.first {
+                let window = tickNow.timeIntervalSince(first.at)
+                if window >= 1.2 {
+                    let expected = window
+                        * Double(min(max(pendingRate, 0.5), 2))
+                    let creep = vlcNow - first.value
+                        < expected * 0.5
+                    if creep != pictureSlowCreep {
+                        pictureSlowCreep = creep
+                        AppLog.write("player",
+                            "vlc picture slow-creep=\(creep) vlc=\(String(format: "%.1f", vlcNow)) advance=\(String(format: "%.2f", vlcNow - first.value)) windowSec=\(String(format: "%.1f", window))")
+                    }
+                }
+            }
+        }
         // Build94: subtitle sync hold is independent of stall
         // recovery suppression. If picture clock frozen >1.5s,
         // hold PCM even while audio advances / seek grace, so
         // subtitles cannot run ahead (original lag -8.8s).
+        // Build 104: slow creep holds too -- PCM release and
+        // display then stay synced to the stalled picture
+        // instead of queueing finals ahead of it.
+        let subtitlePictureHeld = frozenSec > 1.5
+            || pictureSlowCreep
         if userPlaying, !alignmentSuspended, !nearEnd,
            player.state == .playing || player.state == .opening {
-            subtitleAudioBox.setPictureHeld(frozenSec > 1.5)
+            subtitleAudioBox.setPictureHeld(subtitlePictureHeld)
         }
         if stalledNow != pictureStalled {
             pictureStalled = stalledNow
@@ -1877,8 +1931,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // holding pacing only delays subtitle
             // recovery past 3s. Hold only for a plain
             // stall with no recovery in flight.
+            // Build 104: keep the frozen/creep hold across
+            // the stall transition instead of flapping it
+            // off for one tick (burst PCM release).
             subtitleAudioBox.setPictureHeld(
-                stalledNow && !pictureCoverNeeded)
+                subtitlePictureHeld
+                    || (stalledNow && !pictureCoverNeeded))
             if stalledNow {
                 stallCount += 1
                 AppLog.write("player", "vlc picture stall start count=\(stallCount) vlc=\(String(format: "%.1f", vlcNow)) frozenSec=\(String(format: "%.1f", frozenSec)) state=\(Self.stateName(player.state)) seekTarget=\(seekTarget.map { String(format: "%.1f", $0) } ?? "none")")

@@ -2432,7 +2432,23 @@ final class TapBox {
             // instead of a static floor, so post-seek audio is
             // released/displayed immediately even while VLC's
             // reported clock is still travelling/buffering.
-            clock = max(clock, pacingBase + Date().timeIntervalSince(pacingBaseAt))
+            // Build 104: once the real clock has landed near
+            // the base, the wall estimate must not outrun a
+            // frozen/creeping picture (weak-net manual tier
+            // above supported: estimate kept releasing PCM at
+            // wall pace while the picture stalled, finals
+            // piled into the display queue to depth 6 and the
+            // overflow/backlog paths dropped finals). Cap the
+            // estimate at real clock + 0.5 in that state; the
+            // travelling state (clock still >2s before base)
+            // keeps the full estimate for the first cue.
+            let estimate = pacingBase
+                + Date().timeIntervalSince(pacingBaseAt)
+            if clock >= pacingBase - 2 {
+                clock = max(clock, min(estimate, clock + 0.5))
+            } else {
+                clock = max(clock, estimate)
+            }
         }
         // Boost lead 3s (was 8s): 8s-ahead audio produced
         // translations held so long the next seek superseded
@@ -8796,6 +8812,11 @@ struct LivePlayerView: View {
                             || isRelatedSource(controller.original,
                                                text)
                     else {
+                        // Build 104: log it -- a final lost
+                        // here was previously invisible in
+                        // both log and dropped-final count.
+                        AppLog.write("translate",
+                            "translation dropped stale-gen-or-unrelated chars=\(text.count) final=\(isFinal)")
                         drainDeferredTranslations()
                         return
                     }
@@ -8806,7 +8827,11 @@ struct LivePlayerView: View {
                     drainDeferredTranslations()
                 }
             } else {
-                await MainActor.run { drainDeferredTranslations() }
+                await MainActor.run {
+                    AppLog.write("translate",
+                        "translation failed chars=\(text.count) final=\(isFinal)")
+                    drainDeferredTranslations()
+                }
             }
         }
         #endif
@@ -8987,7 +9012,11 @@ struct LivePlayerView: View {
         displayedCue = cue
         if !inPlace { displayShownAt = Date() }
         let behind = cue.start >= 0 && now > cue.start + 0.5
-        displayMinSec = behind
+        // Build 104: a cue shown while >=2 more cues are
+        // already queued gets no minimum either -- holding
+        // it only serializes the backlog into late display
+        // (queueDepth stayed at the cap under weak net).
+        displayMinSec = behind || displayQueueDepth >= 2
             ? 0 : min(2.0, max(0.8, Double(cue.text.count) / 12.0))
         let firstCueWindow = seekFirstCueStartedAt.map {
             Date().timeIntervalSince($0) < 20
@@ -9193,9 +9222,34 @@ struct LivePlayerView: View {
         }
         displayQueue.append(cue)
         displayQueue.sort { $0.start < $1.start }
+        // Build 104: overflow never drops a final. The old
+        // cap-6 removeFirst was a dropped-final path exactly
+        // when weak-net stalls saturated the queue
+        // (queueDepth=6, dropped final=3 in the build-104
+        // report). Expired provisionals queued in a final's
+        // slot go first; finals are kept and drained in
+        // order by runDisplayQueue (backlog drain, min-
+        // duration exempt), so depth falls instead of the
+        // oldest sentence silently vanishing. PCM picture-
+        // held sync bounds how far recognition can race
+        // ahead, so keeping finals cannot grow unboundedly
+        // outside a seek/scrub (which clears the queue).
         if displayQueue.count > 6 {
-            let dropped = displayQueue.removeFirst()
-            logDropped(dropped, reason: "queue-overflow", now: now)
+            var kept: [DisplayCue] = []
+            for queued in displayQueue {
+                if !queued.final, kept.count >= 6 {
+                    logDropped(queued,
+                               reason: "queue-overflow-provisional",
+                               now: now)
+                } else {
+                    kept.append(queued)
+                }
+            }
+            displayQueue = kept
+            if displayQueue.count > 6 {
+                AppLog.write("subtitle",
+                    "display queue backlog kept finals depth=\(displayQueueDepth)")
+            }
         }
         runDisplayQueue()
     }
@@ -9215,15 +9269,56 @@ struct LivePlayerView: View {
                     // position must survive and flush when
                     // picture held releases. Only stale cues
                     // (>6s behind clock) are dropped.
-                    displayQueue.removeAll {
-                        $0.gen != controller.generation
-                            && $0.start >= 0
-                            && now > $0.start + 6
+                    // Build 104: only stale PROVISIONALS are
+                    // purged here. The old purge also removed
+                    // finals >6s behind after a generation
+                    // bump, silently (no dropped log/event) --
+                    // a hidden dropped-final path. Finals are
+                    // kept and drained in order below.
+                    var keptQueue: [DisplayCue] = []
+                    for queued in displayQueue {
+                        if !queued.final,
+                           queued.gen != controller.generation,
+                           queued.start >= 0,
+                           now > queued.start + 6 {
+                            logDropped(
+                                queued,
+                                reason: "stale-provisional-gen",
+                                now: now)
+                        } else {
+                            keptQueue.append(queued)
+                        }
                     }
+                    displayQueue = keptQueue
                     if let pending = pendingProvisional,
                        pending.gen != controller.generation,
                        pending.start >= 0,
                        now > pending.start + 6 {
+                        logDropped(
+                            pending,
+                            reason: "stale-provisional-gen",
+                            now: now)
+                        pendingProvisional = nil
+                    }
+                    // Build 104: expired provisional skip. A
+                    // pending provisional whose sentence has
+                    // already ended on the picture clock and
+                    // which a later final has overtaken is
+                    // stale evidence, not a first display;
+                    // showing it ahead of queued finals only
+                    // delays them. Finals are never skipped.
+                    if let pending = pendingProvisional,
+                       pending.start >= 0,
+                       now > pending.start + 0.5,
+                       pending.end > 0,
+                       now > pending.end + 0.5,
+                       displayQueue.contains(where: {
+                           $0.final && $0.start > pending.start
+                       }) {
+                        logDropped(
+                            pending,
+                            reason: "provisional-expired-backlog",
+                            now: now)
                         pendingProvisional = nil
                     }
                     // Candidate = earliest final, unless the
@@ -9244,29 +9339,43 @@ struct LivePlayerView: View {
                             || seekSubtitleTarget <= cue.end + 1)
                     let behind = cue.start >= 0
                         && now > cue.start + 0.5
-                    // Backlog: >=2 behind cues waiting -- drop
-                    // expired intermediates, show only the
-                    // latest behind cue (a sole behind cue is
-                    // shown, not dropped, however late).
+                    // Backlog: >=2 behind cues waiting.
+                    // Build 104: drain EARLIEST first, never
+                    // drop intermediate finals. The old
+                    // latest-only branch (backlog-intermediate)
+                    // was a dropped-final path under weak-net
+                    // stalls, and build 102's earliest-first
+                    // exemption covered only the first
+                    // post-seek cue. Each drained cue gets a
+                    // 0.25s floor (poll is 80ms) so finals
+                    // flash readably in order and queueDepth
+                    // falls one per floor instead of staying
+                    // pinned at the cap; min-duration and the
+                    // future gate do not apply to behind cues.
                     let behindFinals = displayQueue.filter {
                         $0.start >= 0 && now > $0.start + 0.5
                     }
                     let provisionalBehind = pendingProvisional.map {
                         $0.start >= 0 && now > $0.start + 0.5
                     } ?? false
-                    // Build 102 backlog first-cue exemption:
-                    // before the first post-seek cue has shown,
-                    // show the EARLIEST behind cue instead of
-                    // dropping intermediates for the latest --
-                    // cold audio restart bursts otherwise skip
-                    // the dialogue the user dragged to.
+                    let backlogDepth = displayQueueDepth
+                    let pictureHeldNow =
+                        vlcEngine.subtitleAudioBox.isPictureHeld
                     let firstCueExempt = !seekFirstCueShown
                         && (seekFirstCueStartedAt.map {
                             Date().timeIntervalSince($0) < 20
                         } ?? false)
-                    if firstCueExempt,
-                       behindFinals.count
+                    if behindFinals.count
                         + (provisionalBehind ? 1 : 0) >= 2 {
+                        let shownElapsed = Date()
+                            .timeIntervalSince(displayShownAt)
+                        if let shown = displayedCue,
+                           shown.start >= 0,
+                           now > shown.start + 0.5,
+                           shownElapsed < 0.25,
+                           !controller.translated.isEmpty {
+                            return false // drain floor
+                        }
                         var earliest: DisplayCue?
                         var earliestIsProvisional = false
                         if let head = behindFinals.first {
@@ -9291,52 +9400,12 @@ struct LivePlayerView: View {
                                 displayQueue.remove(at: idx)
                             }
                             AppLog.write("subtitle",
-                                "display gate reason=backlog-first-cue-exempt provisional=\(!earliest.final) queueDepth=\(displayQueueDepth)")
+                                "display gate reason=backlog-drain firstCueExempt=\(firstCueExempt) provisional=\(!earliest.final) pictureHeld=\(pictureHeldNow) queueDepth=\(displayQueueDepth)")
                             showCue(earliest, now: now,
                                     inPlace: false)
                             return displayQueue.isEmpty
                                 && pendingProvisional == nil
                         }
-                    }
-                    if behindFinals.count
-                        + (provisionalBehind ? 1 : 0) >= 2 {
-                        if provisionalBehind,
-                           let pending = pendingProvisional,
-                           pending.start
-                               >= (behindFinals.last?.start ?? -1) {
-                            for old in behindFinals {
-                                logDropped(
-                                    old,
-                                    reason: "backlog-intermediate",
-                                    now: now)
-                            }
-                            displayQueue.removeAll {
-                                $0.start >= 0 && now > $0.start + 0.5
-                            }
-                            pendingProvisional = nil
-                            showCue(pending, now: now, inPlace: false)
-                        } else if let latest = behindFinals.last {
-                            for old in behindFinals.dropLast() {
-                                logDropped(
-                                    old,
-                                    reason: "backlog-intermediate",
-                                    now: now)
-                            }
-                            if provisionalBehind,
-                               let pending = pendingProvisional {
-                                logDropped(
-                                    pending,
-                                    reason: "backlog-intermediate",
-                                    now: now)
-                                pendingProvisional = nil
-                            }
-                            displayQueue.removeAll {
-                                $0.start >= 0 && now > $0.start + 0.5
-                            }
-                            showCue(latest, now: now, inPlace: false)
-                        }
-                        return displayQueue.isEmpty
-                            && pendingProvisional == nil
                     }
                     // Minimum reading time protects the cue on
                     // screen only when the next cue is NOT
@@ -9352,10 +9421,19 @@ struct LivePlayerView: View {
                     // depth behind catch-up bursts.
                     let shownElapsed = Date()
                         .timeIntervalSince(displayShownAt)
+                    // Build 104 min-duration exemption: any
+                    // backlog (>=2 queued) or a due cue while
+                    // the picture is held (its speech is at
+                    // the frozen frame already) waives the
+                    // minimum outright. Non-backlog steady
+                    // display keeps build 101's 0.8s rule.
                     let dueWaivesMin = cue.start >= 0
-                        && now >= cue.start && shownElapsed >= 0.8
+                        && now >= cue.start
+                        && (shownElapsed >= 0.8
+                            || backlogDepth >= 2
+                            || pictureHeldNow)
                     if shownElapsed < displayMinSec,
-                       !dueWaivesMin,
+                       !dueWaivesMin, backlogDepth < 2,
                        !seekInside, !behind, !shownIsProvisional,
                        !controller.translated.isEmpty {
                         if seekFirstCueStartedAt.map({
@@ -9373,8 +9451,21 @@ struct LivePlayerView: View {
                     // captured at creation; with the +0.65
                     // estimate offset this targets steady
                     // median ~0 instead of -0.23.
+                    // Build 104: a DUE cue (clock reached its
+                    // start) with a backlog behind it waives
+                    // only the remaining gateHold (<=0.25s,
+                    // backlog-only, not a global advance);
+                    // a not-yet-due cue still waits for its
+                    // start. While the picture is held the
+                    // gate never goes negative, so no cue
+                    // shows ahead of the frozen frame.
+                    let gateWaivedBacklog = backlogDepth >= 2
+                        && cue.start >= 0 && now >= cue.start
+                    let effectiveGateHold = pictureHeldNow
+                        ? max(cue.gateHold, 0) : cue.gateHold
                     if cue.start >= 0, !seekInside,
-                       now < cue.start + cue.gateHold {
+                       !gateWaivedBacklog,
+                       now < cue.start + effectiveGateHold {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
                         }) ?? false,
@@ -9484,11 +9575,42 @@ struct LivePlayerView: View {
             || pendingTranslationFirstCue {
             if final {
                 deferredTranslations.append(item)
+                // Build 104: queue-full never drops a final.
+                // The old cap-4 removeFirst discarded the
+                // oldest deferred final exactly in the
+                // weak-net burst that created the backlog.
+                // Deferred provisionals go first; finals are
+                // kept (final-priority drain below empties
+                // the queue one session round-trip at a
+                // time, and scrub/seek clears it).
                 if deferredTranslations.count > 4 {
-                    let dropped = deferredTranslations.removeFirst()
-                    AppLog.write("translate",
-                        "deferred final dropped queue-full chars=\(dropped.text.count) seq=\(dropped.seq)")
+                    var kept: [DeferredTranslation] = []
+                    for queued in deferredTranslations {
+                        if !queued.final, !queued.firstCue,
+                           kept.count >= 4 {
+                            AppLog.write("translate",
+                                "deferred provisional dropped queue-full chars=\(queued.text.count) seq=\(queued.seq)")
+                        } else {
+                            kept.append(queued)
+                        }
+                    }
+                    deferredTranslations = kept
+                    if deferredTranslations.count > 4 {
+                        AppLog.write("translate",
+                            "deferred backlog kept finals depth=\(deferredTranslations.count)")
+                    }
                 }
+            } else if !item.firstCue,
+                      deferredTranslations.contains(
+                        where: { $0.final }) {
+                // Build 104: a provisional arriving while
+                // finals are already deferred is expired
+                // evidence -- its own final will follow, and
+                // spending a serial session slot on it only
+                // delays every queued final. Skip it.
+                AppLog.write("translate",
+                    "deferred provisional skipped final-backlog chars=\(text.count) depth=\(deferredTranslations.count) seq=\(item.seq)")
+                return
             } else {
                 deferredTranslations.removeAll { !$0.final && !$0.firstCue }
                 deferredTranslations.append(item)
@@ -9553,8 +9675,16 @@ struct LivePlayerView: View {
     /// deferred provisional whose sentence has completed or
     /// moved on is dropped here (logged), never sent.
     private func drainDeferredTranslations() {
-        while let next = deferredTranslations.first {
-            deferredTranslations.removeFirst()
+        while !deferredTranslations.isEmpty {
+            // Build 104 final priority: dispatch the
+            // earliest deferred FINAL before any deferred
+            // provisional. FIFO let a stale provisional
+            // consume the serial session slot ahead of
+            // finals that were already complete, building
+            // the very backlog that dropped finals.
+            let pick = deferredTranslations.firstIndex(
+                where: { $0.final }) ?? 0
+            let next = deferredTranslations.remove(at: pick)
             if next.displayGen != subtitleDisplayGeneration {
                 AppLog.write("translate",
                     "deferred dropped stale-display-gen chars=\(next.text.count) seq=\(next.seq) gen=\(next.displayGen) current=\(subtitleDisplayGeneration)")
@@ -9563,7 +9693,12 @@ struct LivePlayerView: View {
             if !next.final, !next.firstCue,
                controller.originalIsFinal
                 || !isRelatedSource(controller.original,
-                                    next.text) {
+                                    next.text)
+                || (next.start >= 0
+                    && playbackClock() > next.start + 6) {
+                // Superseded, or expired on the picture
+                // clock (>6s behind): never spend a session
+                // slot on it ahead of finals.
                 AppLog.write("translate",
                     "deferred provisional dropped superseded chars=\(next.text.count) seq=\(next.seq)")
                 continue
@@ -14109,10 +14244,37 @@ struct LivePlayerView: View {
             && seekFeedbackForward == (delta > 0)
             && (seekFeedbackLastAt.map {
                 now.timeIntervalSince($0) < 0.9 } ?? false)
-        var target = (accumulating ? seekFeedbackTarget
-                      : current) + delta
+        // Build 104: the jump base is the VLC raw clock,
+        // the authoritative picture position -- not the
+        // UI `current`, which is anchor-frozen during a
+        // seek and otherwise only as fresh as the last
+        // clock tick (build-103 self-test: from UI 48
+        // the +10 jump landed raw 60.9). Precedence:
+        // rapid-repeat accumulation target, then a
+        // pending seek anchor (raw has not landed there
+        // yet, so raw would jump from the OLD position),
+        // then raw when it is sane (finite, in range,
+        // not reset/diverged far from the UI clock
+        // during a reload), else the UI clock.
+        let uiCurrent = current
+        let rawClock = useVLC
+            ? Double(vlcEngine.player.time.intValue) / 1000
+            : -1
+        let rawValid = rawClock.isFinite && rawClock >= 0
+            && (duration <= 0 || rawClock <= duration + 2)
+            && (uiCurrent <= 0.5
+                || abs(rawClock - uiCurrent) <= 15)
+        let base = accumulating ? seekFeedbackTarget
+            : (seekAnchorTarget
+               ?? (rawValid ? rawClock : uiCurrent))
+        var target = base + delta
         if duration > 0 { target = min(target, duration) }
         target = max(target, 0)
+        // Sync the UI clock to the authoritative base so
+        // endScrub records seekAnchorFrom = base (its
+        // landed test compares against that from-value),
+        // not the stale UI position.
+        current = base
         wasPlayingBeforeScrub = useVLC
             ? vlcEngine.userWantsPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
@@ -14143,7 +14305,7 @@ struct LivePlayerView: View {
         }
         vlcEngine.suppressCoverUntil =
             Date().addingTimeInterval(3)
-        AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", current)) target=\(String(format: "%.1f", target))")
+        AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", base)) target=\(String(format: "%.1f", target)) uiCurrent=\(String(format: "%.1f", uiCurrent)) raw=\(String(format: "%.1f", rawClock)) rawValid=\(rawValid) accumulating=\(accumulating)")
         endScrub()
     }
     /// 画面适配 picture scale, view-layer only (no VLC
