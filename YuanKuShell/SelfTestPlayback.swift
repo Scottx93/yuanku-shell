@@ -320,10 +320,29 @@ struct SelfTestManifest {
     /// cue estimated at 0.2s vs expected 2.0s in the
     /// build-98 log), the speech cue it overlaps most.
     /// Silence cues never take identity.
-    func cueIdentity(start: Double, end: Double)
+    func cueIdentity(start: Double, end: Double,
+                     final: Bool = false)
         -> SelfTestExpectedCue? {
         let speech = expectedCues.filter { $0.kind != "silence" }
         guard start >= 0, !speech.isEmpty else { return nil }
+        // Build 101: a final's end is evidence too. Start-only
+        // nearest identity shifted build-100 steady finals
+        // to the neighbouring cue whenever the start estimate
+        // erred by ~half the cue spacing, colliding identities
+        // and undercounting final coverage. Score finals by
+        // start+end proximity; provisionals (partial end)
+        // keep the start/overlap rule below.
+        if final, end > start,
+           let best = speech.min(by: {
+               abs($0.start - start) + 0.7 * abs($0.end - end)
+                   < abs($1.start - start)
+                       + 0.7 * abs($1.end - end)
+           }),
+           abs(best.start - start) <= 2.2,
+           abs(best.start - start)
+               + 0.7 * abs(best.end - end) <= 3.2 {
+            return best
+        }
         if let nearest = speech.min(by: {
             abs($0.start - start) < abs($1.start - start)
         }), abs(nearest.start - start) <= 1.6 {
@@ -539,6 +558,9 @@ struct SelfTestPlaybackEvent {
     var current: Double = 0
     var start: Double = -1
     var end: Double = -1
+    /// Raw recognizer range start (build 101 diagnosis:
+    /// first/long detail reports raw/est/end/display).
+    var rawStart: Double = -1
     var lagSec: Double = -1
     var provisional: Bool = false
     var final: Bool = false

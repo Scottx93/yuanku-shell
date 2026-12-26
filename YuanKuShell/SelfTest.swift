@@ -85,6 +85,13 @@ final class SelfTestRunner: ObservableObject {
     private var evidenceSession: SelfTestPlaybackSession?
     private var phaseMarks: [(name: String, at: Date)] = []
     private var autoJudgement: (ok: Bool, detail: String)?
+    /// Build 101: badge + seek-recovery judgements are
+    /// captured in their source phases; the AppLog ring
+    /// (500 lines) evicts playback-open/badge lines long
+    /// before the evidence items run (build-100 badge
+    /// evidence warned no-sample despite first-phase pass).
+    private var badgeJudgement: (ok: Bool, detail: String)?
+    private var seekRecoverySamplesMs: [Int] = []
 
     func notePresentationDismissed() { presentation = nil }
 
@@ -154,6 +161,8 @@ final class SelfTestRunner: ObservableObject {
         evidenceSession = nil
         phaseMarks = []
         autoJudgement = nil
+        badgeJudgement = nil
+        seekRecoverySamplesMs = []
         // Crash recovery: a previous run that died
         // mid-playback left its settings backup behind.
         if SelfTestSettingsBackup.restoreIfNeeded() {
@@ -600,10 +609,15 @@ final class SelfTestRunner: ObservableObject {
         var cueStart: Double
         var kind: String
         var event: SelfTestPlaybackEvent
-        /// Pacing lag from the later of estimated/expected
-        /// onset, so head silence swallowed into the first
-        /// estimate is not counted as subtitle lag.
+        /// Build 101: TRUE first-display lag vs expected
+        /// speech onset (negative = displayed before onset).
+        /// The old max(estimated, expected) formula masked
+        /// early estimates/displays: build-100 steady read
+        /// median -0.26 while provisionals actually showed
+        /// ~1.5s before onset under a shifted identity.
         var lag: Double
+        /// estimatedStart - expected onset for this sample.
+        var estError: Double
         var phase: String
     }
 
@@ -635,13 +649,14 @@ final class SelfTestRunner: ObservableObject {
                 continue
             }
             let lag = cue.map {
-                event.current - max(event.start, $0.start)
+                event.current - $0.start
             } ?? event.lagSec
             samples.append(FirstDisplaySample(
                 cueId: identity,
                 cueStart: cue?.start ?? event.start,
                 kind: cue?.kind ?? "unmatched",
                 event: event, lag: lag,
+                estError: cue.map { event.start - $0.start } ?? 0,
                 phase: phaseName(at: event.at)))
         }
         return samples
@@ -659,9 +674,63 @@ final class SelfTestRunner: ObservableObject {
             $0.kind == .aligned && $0.final && $0.at >= since
                 && $0.start >= 0
         }.map {
-            manifest.cueIdentity(start: $0.start, end: $0.end)?.id
+            manifest.cueIdentity(start: $0.start, end: $0.end,
+                                 final: true)?.id
                 ?? "start-\(Int(($0.start / 2).rounded()))"
         })
+    }
+
+    /// Build 101 final COVERAGE: expected cues a displayed
+    /// final actually covers, including merged finals whose
+    /// [start,end] spans two expected cues and split finals
+    /// covering part of one. Reported alongside (never
+    /// instead of) identity final n, so merge/split is
+    /// visible rather than silently under/over-counted.
+    func finalCoverageIds(
+        events: [SelfTestPlaybackEvent],
+        manifest: SelfTestManifest,
+        since: Date = .distantPast
+    ) -> Set<String> {
+        var ids = finalCueIds(events: events,
+                              manifest: manifest, since: since)
+        for event in events where event.kind == .aligned
+            && event.final && event.at >= since
+            && event.end > event.start {
+            for cue in manifest.expectedCues
+            where cue.kind != "silence" {
+                let overlap = min(event.end, cue.end)
+                    - max(event.start, cue.start)
+                if overlap >= min(1.0, cue.duration * 0.4) {
+                    ids.insert(cue.id)
+                }
+            }
+        }
+        return ids
+    }
+
+    /// Complete-sentence update lag: in-place final display
+    /// time vs expected sentence END (negative = complete
+    /// text shown before the sentence finished speaking,
+    /// the pacing-lead effect). Distinct from first-display
+    /// lag; build-100 final inPlace lagSec up to 2.6 was
+    /// measured from sentence START, i.e. mostly sentence
+    /// duration, not lateness.
+    func finalUpdateLags(
+        events: [SelfTestPlaybackEvent],
+        manifest: SelfTestManifest,
+        since: Date = .distantPast
+    ) -> [Double] {
+        var seen = Set<String>()
+        var lags: [Double] = []
+        for event in events.sorted(by: { $0.at < $1.at })
+        where event.kind == .aligned && event.final
+            && event.inPlace && event.at >= since {
+            guard let cue = manifest.cueIdentity(
+                start: event.start, end: event.end, final: true),
+                seen.insert(cue.id).inserted else { continue }
+            lags.append(event.current - cue.end)
+        }
+        return lags
     }
 
     private static func tierIndex(_ tier: String) -> Int {
@@ -786,20 +855,51 @@ final class SelfTestRunner: ObservableObject {
                 await sendCmd(.setPlaying(true))
                 await sendCmd(.seek(target))
             }
-            let landed = await waitUntil(timeout: 30) {
+            // Build 101: total budget 6s (was 30+10).
+            // Landed = raw clock near target; advancing =
+            // raw clock actually moves. One play-nudge /
+            // reopen retry at ~3s if landed but frozen.
+            func landedNow() -> Bool {
                 let snap = session.snapshot
+                let raw = snap.rawCurrent >= 0
+                    ? snap.rawCurrent : snap.current
                 return snap.playbackOpen && snap.isPlaying
                     && !snap.ended
-                    && snap.current >= target - 1.5
-                    && snap.current <= target + 8
+                    && raw >= target - 2
+                    && raw <= target + 8
                     && snap.publishedAt >= startedAt
+            }
+            var landed = await waitUntil(timeout: 3) {
+                landedNow()
             }
             var advancing = false
             if landed {
-                let base = session.snapshot.current
-                advancing = await waitUntil(timeout: 10) {
-                    session.snapshot.isPlaying
-                        && session.snapshot.current >= base + 0.5
+                let base = max(session.snapshot.rawCurrent,
+                               session.snapshot.current)
+                advancing = await waitUntil(timeout: 2) {
+                    let snap = session.snapshot
+                    return snap.isPlaying && !snap.ended
+                        && max(snap.rawCurrent, snap.current)
+                            >= base + 0.4
+                }
+            }
+            if !landed || !advancing, !Task.isCancelled {
+                AppLog.write("selftest",
+                    "phase \(phase) ensure retry landed=\(landed) advancing=\(advancing) current=\(String(format: "%.1f", session.snapshot.current)) raw=\(String(format: "%.1f", session.snapshot.rawCurrent))")
+                await sendCmd(.setPlaying(true))
+                await sendCmd(.reopen(target))
+                landed = await waitUntil(timeout: 3) {
+                    landedNow()
+                }
+                if landed {
+                    let base = max(session.snapshot.rawCurrent,
+                                   session.snapshot.current)
+                    advancing = await waitUntil(timeout: 2) {
+                        let snap = session.snapshot
+                        return snap.isPlaying && !snap.ended
+                            && max(snap.rawCurrent, snap.current)
+                                >= base + 0.4
+                    }
                 }
             }
             let snap = session.snapshot
@@ -857,12 +957,16 @@ final class SelfTestRunner: ObservableObject {
                 let first = sample.event
                 let latency = first.current - expected.start
                 latencyOK = latency <= 3
+                seekRecoverySamplesMs.append(
+                    max(0, Int(latency * 1000)))
                 latencyText = String(
-                    format: "首字幕 cue=%@ provisional=%@，距 expected speech onset %.1fs（目标≤3s），first-display lag=%.2fs，start 对齐差 %.1fs",
+                    format: "首字幕 cue=%@ provisional=%@，距 expected speech onset %.2fs（目标-0.5..3s，负=onset前上屏），first-display lag=%.2fs，start 对齐差 %.2fs，raw=%.1f est=%.1f end=%.1f display=%.1f",
                     expected.id,
                     first.provisional ? "true" : "false",
                     latency, sample.lag,
-                    first.start - expected.start)
+                    first.start - expected.start,
+                    first.rawStart, first.start, first.end,
+                    first.current)
             }
             let detail = "playbackOpen=\(snap.playbackOpen) "
                 + "kind=\(snap.mediaKind) quality=\(snap.playerQuality) "
@@ -870,6 +974,10 @@ final class SelfTestRunner: ObservableObject {
                 + "badge=\(badge?.detail ?? "none") "
                 + "videoSize=\(snap.videoWidth)x\(snap.videoHeight)；"
                 + latencyText
+            badgeJudgement = (
+                badge?.detail.contains("720") == true
+                    && snap.mediaKind == "hlsproxy",
+                "首句阶段 badge=\(badge?.detail ?? "none") kind=\(snap.mediaKind) videoSize=\(snap.videoWidth)x\(snap.videoHeight)")
             AppLog.write("selftest",
                 "phase first end opened=\(opened) \(latencyText)")
             if opened, latencyOK, manualViolations.isEmpty {
@@ -914,15 +1022,39 @@ final class SelfTestRunner: ObservableObject {
             if let sample, let expected {
                 let first = sample.event
                 let latency = first.current - expected.start
-                ok = arrived && latency <= 3
+                ok = arrived && latency <= 3 && latency >= -0.5
+                // Provisional-before-final evidence, or the
+                // explicit reason it did not happen: a
+                // clause-final (end well before expected end)
+                // vs the whole-sentence final landing first
+                // under seek catch-up pacing.
+                let laterProvisionals = session.events.filter {
+                    $0.kind == .provisionalDisplayed
+                        && $0.at >= seekAt
+                        && manifest.cueIdentity(
+                            start: $0.start, end: $0.end)?.id
+                            == expected.id
+                }.count
+                let longReason: String
+                if first.provisional {
+                    longReason = "provisional先于final已验证"
+                } else if first.end < expected.end - 1.0 {
+                    longReason = "final先到=分句clause-final(end早于expected end，后续provisional样本=\(laterProvisionals))"
+                } else {
+                    longReason = "final先到=整句final在provisional上屏前落地(seek catch-up pacing，后续provisional样本=\(laterProvisionals))"
+                }
+                seekRecoverySamplesMs.append(
+                    max(0, Int(latency * 1000)))
                 detail = String(
-                    format: "长句 cue=%@ expected 时长 %.1fs；首字幕 provisional=%@%@，距 speech onset %.1fs（目标≤3s），first-display lag=%.2fs，seek 后墙钟 %.1fs，start 对齐差 %.1fs",
+                    format: "长句 cue=%@ expected 时长 %.1fs；首字幕 provisional=%@（%@），距 speech onset %.2fs（目标-0.5..3s），first-display lag=%.2fs，seek 后墙钟 %.1fs，start 对齐差 %.2fs，raw=%.1f est=%.1f end=%.1f display=%.1f",
                     expected.id, expected.duration,
                     first.provisional ? "true" : "false",
-                    first.provisional ? "" : "（final 先到，provisional 未验证）",
+                    longReason,
                     latency, sample.lag,
                     first.at.timeIntervalSince(seekAt),
-                    first.start - expected.start)
+                    first.start - expected.start,
+                    first.rawStart, first.start, first.end,
+                    first.current)
             }
             AppLog.write("selftest",
                 "phase long end arrived=\(arrived) \(detail)")
@@ -968,7 +1100,15 @@ final class SelfTestRunner: ObservableObject {
                 let finalCount = steadyFinals().count
                 session.phaseText = "自动化自测 3/8：steady 首显 \(firstCount)/20 · final \(finalCount)/20…"
                 let snap = session.snapshot
-                if finalCount >= 20 { break }
+                if finalCount >= 20 || firstCount >= 20 {
+                    break
+                }
+                // Build 101: do not play the whole tail
+                // waiting for finals that identity merging
+                // already lost; cue-steady-20 ends ~76s.
+                if snap.current > seek.steadyStart + 62 {
+                    break
+                }
                 if snap.ended || (snap.duration > 0
                     && snap.current >= snap.duration - 0.75) {
                     break
@@ -981,6 +1121,7 @@ final class SelfTestRunner: ObservableObject {
             let lags = samples.map(\.lag)
             let droppedFinal = Set(session.events.filter {
                 $0.kind == .dropped && $0.final && $0.at >= seekAt
+                    && !$0.detail.contains("superseded-by-newer")
             }.map {
                 manifest.cueIdentity(
                     start: $0.start, end: $0.end)?.id
@@ -990,14 +1131,49 @@ final class SelfTestRunner: ObservableObject {
                 $0.kind == .dropped && !$0.final && $0.at >= seekAt
                     && $0.detail.contains("stale-provisional")
             }.count
+            // Build 101 distinguished metrics: true onset
+            // lag min (early display), start-estimate error,
+            // final coverage incl. merged/split, complete-
+            // sentence update lag vs expected end, and
+            // superseded counts separate from stale/dropped.
+            let steadyTotalAll = manifest.expectedCues
+                .filter { $0.kind == "steady" }.count
+            let finalCoverage = finalCoverageIds(
+                events: session.events, manifest: manifest,
+                since: seekAt).filter {
+                    manifest.cue(id: $0)?.kind == "steady"
+                }.count
+            let updateLags = finalUpdateLags(
+                events: session.events, manifest: manifest,
+                since: seekAt)
+            let supersededProvisional = session.events.filter {
+                $0.kind == .dropped && !$0.final && $0.at >= seekAt
+                    && $0.detail.contains(
+                        "provisional-superseded-by-final")
+            }.count
+            let supersededFinal = session.events.filter {
+                $0.kind == .dropped && $0.final && $0.at >= seekAt
+                    && $0.detail.contains("superseded-by-newer")
+            }.count
+            let minLag = lags.min() ?? 0
+            let estErrMed = Self.median(samples.map(\.estError))
             let med = Self.median(lags)
             let worst = samples.max { $0.lag < $1.lag }
             let maxLag = worst?.lag ?? 0
             let ended = session.snapshot.ended
                 || session.snapshot.current >= manifest.durationSec - 0.75
+            let steadyTotal = manifest.expectedCues
+                .filter { $0.kind == "steady" }.count
             var detail = String(
-                format: "first-display n=%d median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；final n=%d（目标≥20）；dropped final=%d（目标0）；stale provisional=%d（单独统计，不计失败）；ended=%@",
-                samples.count, med, maxLag, finals.count,
+                format: "first-display n=%d/%d coverage=%.0f%% median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；final n=%d/%d coverage=%.0f%%（目标≥20）；dropped final=%d（目标0）；stale provisional=%d（单独统计，不计失败）；ended=%@",
+                samples.count, steadyTotal,
+                steadyTotal > 0
+                    ? Double(samples.count)
+                        / Double(steadyTotal) * 100 : 0,
+                med, maxLag, finals.count, steadyTotal,
+                steadyTotal > 0
+                    ? Double(finals.count)
+                        / Double(steadyTotal) * 100 : 0,
                 droppedFinal, staleProvisional,
                 ended ? "true" : "false")
             if let worst {
@@ -1006,14 +1182,24 @@ final class SelfTestRunner: ObservableObject {
                     worst.cueId, worst.cueStart, worst.lag,
                     worst.phase)
             }
+            detail += String(
+                format: "；first-display lag min=%.2fs（负=onset前）estErr median=%.2fs；final coverage=%d/%d（含merged/split覆盖，identity final n见前）；complete-sentence update lag(vs expected end) n=%d median=%.2fs max=%.2fs；superseded provisional=%d superseded final=%d（与stale/dropped分开统计）",
+                minLag, estErrMed, finalCoverage, steadyTotalAll,
+                updateLags.count, Self.median(updateLags),
+                updateLags.max() ?? 0,
+                supersededProvisional, supersededFinal)
             AppLog.write("selftest", "phase steady end \(detail)")
-            if finals.count >= 20, med <= 0.5, maxLag <= 1.5,
+            if finals.count >= 20, med <= 0.5, med >= -0.5,
+               maxLag <= 1.5, minLag >= -1.2,
                droppedFinal == 0 {
                 setItem("playback-steady", .pass, detail, startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-steady", t0)
-            } else if med > 0.5 || maxLag > 1.5 || droppedFinal > 0 {
-                setItem("playback-steady", .fail, detail, startedAt: t0)
+            } else if med > 0.5 || med < -0.5 || maxLag > 1.5
+                || minLag < -1.2 || droppedFinal > 0 {
+                setItem("playback-steady", .fail,
+                        detail + "；first-display lag目标 median -0.5..0.5 max≤1.5 min≥-1.2",
+                        startedAt: t0)
             } else {
                 setItem("playback-steady", .warn,
                         detail + "；视频已结束/超时，final 样本不足，后续阶段 reopen 继续",
@@ -1123,8 +1309,7 @@ final class SelfTestRunner: ObservableObject {
                 var blackSec = 0.0
                 var coverOnAt: Date?
                 var firstFrameAt: Date?
-                var minRaw = Double.greatestFiniteMagnitude
-                var maxRaw = -Double.greatestFiniteMagnitude
+                var landedRaw = -1.0
                 var lastPoll = Date()
                 let deadline = releaseAt.addingTimeInterval(10)
                 while Date() < deadline, !Task.isCancelled {
@@ -1157,9 +1342,8 @@ final class SelfTestRunner: ObservableObject {
                                 }
                             }
                         }
-                        if landedAt != nil {
-                            minRaw = min(minRaw, raw)
-                            maxRaw = max(maxRaw, raw)
+                        if landedAt != nil, landedRaw < 0 {
+                            landedRaw = raw
                         }
                     }
                     if let landedAt,
@@ -1169,14 +1353,20 @@ final class SelfTestRunner: ObservableObject {
                     try? await Task.sleep(
                         nanoseconds: 50_000_000)
                 }
+                // Build 101: rebound is the landing offset
+                // at the landed instant, not the raw clock
+                // advancing normally during the 1.2s window
+                // (build 100 rapid drag landed 55.5 then
+                // played to 56.5 and was judged rebound
+                // 1.04). Segment-boundary tolerance 0.25s.
                 let rebound: Double
-                if landedAt == nil {
+                if landedAt == nil || landedRaw < 0 {
                     rebound = -1
-                } else if forward {
-                    rebound = max(0, target - minRaw)
                 } else {
-                    rebound = max(0, maxRaw - target)
+                    rebound = max(
+                        0, abs(landedRaw - target) - 0.25)
                 }
+                _ = forward
                 return (
                     landedAt.map {
                         $0.timeIntervalSince(releaseAt)
@@ -1197,9 +1387,11 @@ final class SelfTestRunner: ObservableObject {
                 midAction: (() async -> Void)? = nil
             ) async -> DragResult {
                 let from = session.snapshot.current
+                await sendCmd(.scrubBegin)
+                // beginScrub resets the counter; capturing
+                // before it produced negative counts.
                 let previewBefore =
                     session.snapshot.previewSeekCount
-                await sendCmd(.scrubBegin)
                 var thumbMaxMs = 0.0
                 for i in 1...max(steps, 1) {
                     let pos = from + (target - from)
@@ -1222,8 +1414,8 @@ final class SelfTestRunner: ObservableObject {
                     try? await Task.sleep(
                         nanoseconds: stepMs * 1_000_000)
                 }
-                let previewCount = session.snapshot
-                    .previewSeekCount - previewBefore
+                let previewCount = max(0, session.snapshot
+                    .previewSeekCount - previewBefore)
                 let releaseAt = await sendCmd(.scrubEnd)
                 let obs = await observeRelease(
                     target: target, from: from,
@@ -1342,7 +1534,7 @@ final class SelfTestRunner: ObservableObject {
                 // from expected onset.
                 let dialogueCue = manifest.expectedCues
                     .filter { $0.kind == "steady" }
-                    .dropFirst(14).first
+                    .dropFirst(20).first
                     ?? manifest.expectedCues.last {
                         $0.kind != "silence"
                     }
@@ -1367,7 +1559,7 @@ final class SelfTestRunner: ObservableObject {
                         }
                     }
                     let cueArrived = await waitUntil(
-                        timeout: 12) {
+                        timeout: 8) {
                         dialogueEvent() != nil
                     }
                     var cueOK = false
@@ -1622,8 +1814,15 @@ final class SelfTestRunner: ObservableObject {
                 && checks.count >= 7
                 && checks.allSatisfy { $0.ok }
             let detail = "定位 " + ensuredBase.detail + "；"
-                + checks.map { "\($0.name): \($0.detail)" }
-                    .joined(separator: "；")
+                + (checks.isEmpty
+                    ? "checks=0（定位失败，未执行子项；"
+                        + "raw=\(String(format: "%.1f", session.snapshot.rawCurrent)) "
+                        + "current=\(String(format: "%.1f", session.snapshot.current)) "
+                        + "playing=\(session.snapshot.isPlaying) "
+                        + "ended=\(session.snapshot.ended)）"
+                    : checks.map {
+                        "\($0.name): \($0.detail)"
+                      }.joined(separator: "；"))
             AppLog.write("selftest",
                 "phase scenarios end ok=\(allOK) checks=\(checks.count)")
             if allOK {
@@ -1767,7 +1966,7 @@ final class SelfTestRunner: ObservableObject {
                 if !Task.isCancelled {
                     let at = await sendCmd(
                         .switchQuality("original"))
-                    originalOK = await waitUntil(timeout: 30) {
+                    originalOK = await waitUntil(timeout: 12) {
                         let s2 = session.snapshot
                         return s2.publishedAt >= at
                             && s2.effectiveQuality == "original"
@@ -1777,7 +1976,7 @@ final class SelfTestRunner: ObservableObject {
                     if originalOK {
                         let base = session.snapshot.current
                         originalAdvancing = await waitUntil(
-                            timeout: 15) {
+                            timeout: 6) {
                             session.snapshot.current > base + 0.5
                         }
                     }
@@ -1794,7 +1993,7 @@ final class SelfTestRunner: ObservableObject {
                 // -- back to manual 720: fresh snapshot --
                 if !Task.isCancelled {
                     let at = await sendCmd(.switchQuality("720"))
-                    backOK = await waitUntil(timeout: 30) {
+                    backOK = await waitUntil(timeout: 12) {
                         let s2 = session.snapshot
                         return s2.publishedAt >= at
                             && s2.playerQuality == "720"
@@ -1807,7 +2006,7 @@ final class SelfTestRunner: ObservableObject {
                     if backOK {
                         let base = session.snapshot.current
                         backAdvancing = await waitUntil(
-                            timeout: 10) {
+                            timeout: 6) {
                             session.snapshot.current > base + 0.5
                         }
                     }
@@ -1844,7 +2043,7 @@ final class SelfTestRunner: ObservableObject {
                 setItem("playback-quality",
                         originalAdvancing ? .pass : .warn,
                         detail + (originalAdvancing
-                            ? "" : "；原画已走 origproxy 但 15s 内未见位置推进"),
+                            ? "" : "；原画已走 origproxy 但 6s 内未见位置推进"),
                         startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-quality", t0)
@@ -1989,27 +2188,37 @@ final class SelfTestRunner: ObservableObject {
         if cueSurvives(gen: 1, currentGen: 2, start: 100, now: 107) {
             failures.append("stale cue must drop")
         }
-        // First-after-seek raw start: bounded first segment
-        // trusts rawStart+0.5; continuous segment does not.
+        // First-after-seek raw start: bounded LONG first
+        // segment trusts rawStart+0.5; continuous segment
+        // and short first sentence after head silence do
+        // not (build 101: raw is then the feed anchor).
         func firstStart(prevFinalEnd: Double, rawStart: Double,
-                        end: Double, estimated: Double) -> Double {
+                        end: Double, estimated: Double,
+                        estDur: Double) -> Double {
             if prevFinalEnd < 0, rawStart >= 0,
-               end - rawStart <= 12 {
+               end - rawStart <= 12, estDur >= 2.0 {
                 return min(estimated, rawStart + 0.5)
             }
             return estimated
         }
         if firstStart(prevFinalEnd: -1, rawStart: 25.8,
-                      end: 31.0, estimated: 29.3) != 26.3 {
+                      end: 31.0, estimated: 29.3,
+                      estDur: 3.0) != 26.3 {
             failures.append("first-after-seek raw start")
         }
         if firstStart(prevFinalEnd: 20, rawStart: 25.8,
-                      end: 31.0, estimated: 29.3) != 29.3 {
+                      end: 31.0, estimated: 29.3,
+                      estDur: 3.0) != 29.3 {
             failures.append("continuous segment must not trust raw")
+        }
+        if firstStart(prevFinalEnd: -1, rawStart: 0,
+                      end: 5.4, estimated: 2.0,
+                      estDur: 1.6) != 2.0 {
+            failures.append("short first sentence must not trust feed anchor")
         }
         if failures.isEmpty {
             return (.pass,
-                    "8/8 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界")
+                    "9/9 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界（长句信任/短句不信任feed anchor）")
         }
         return (.fail, failures.joined(separator: "；"))
     }
@@ -2176,6 +2385,7 @@ final class SelfTestRunner: ObservableObject {
                 events: session.events, manifest: manifest)
             let droppedFinal = Set(session.events.filter {
                 $0.kind == .dropped && $0.final
+                    && !$0.detail.contains("superseded-by-newer")
             }.map {
                 manifest.cueIdentity(
                     start: $0.start, end: $0.end)?.id
@@ -2185,16 +2395,34 @@ final class SelfTestRunner: ObservableObject {
                 $0.kind == .dropped && !$0.final
                     && $0.detail.contains("stale-provisional")
             }.count
+            let supersededProvisional = session.events.filter {
+                $0.kind == .dropped && !$0.final
+                    && $0.detail.contains(
+                        "provisional-superseded-by-final")
+            }.count
+            let supersededFinal = session.events.filter {
+                $0.kind == .dropped && $0.final
+                    && $0.detail.contains("superseded-by-newer")
+            }.count
+            let finalCoverage = finalCoverageIds(
+                events: session.events, manifest: manifest).count
+            let updateLags = finalUpdateLags(
+                events: session.events, manifest: manifest)
+            let minLag = lags.min() ?? 0
+            let estErrMed = Self.median(samples.map(\.estError))
             let queues = session.events.filter {
                 $0.kind == .aligned
             }.compactMap {
                 Self.number(in: $0.detail, key: "queueDepth")
             }
-            let recoveries = session.events.filter {
-                $0.kind == .seekRecovery
-            }.map(\.recoveryMs)
+            // Build 101: seek recovery = speech onset to
+            // first display (first/long samples), never
+            // seek wall clock incl. head silence (build
+            // 100 long seek 8.09s wall, onset latency
+            // 0.9s, was failed as recovery).
+            let recoveries = seekRecoverySamplesMs
             var detail = String(
-                format: "first-display n=%d（按 expected cue 身份去重，跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）；final n=%d；lag median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；queueDepth max=%d；dropped final=%d；stale provisional=%d（单独统计）；seek 首字幕恢复 max=%dms n=%d",
+                format: "first-display n=%d（按 expected cue 身份去重，跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）；final n=%d；lag median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；queueDepth max=%d；dropped final=%d；stale provisional=%d（单独统计）；seek 首字幕恢复(onset→首显) max=%dms n=%d",
                 samples.count, finals.count, med,
                 worst?.lag ?? 0, Int(queues.max() ?? 0),
                 droppedFinal, staleProvisional,
@@ -2206,10 +2434,17 @@ final class SelfTestRunner: ObservableObject {
                     worst.phase,
                     worst.event.provisional ? "true" : "false")
             }
+            detail += String(
+                format: "；first-display lag min=%.2fs（负=onset前）estErr median=%.2fs；final coverage=%d（含merged/split，identity final n见前）；complete-sentence update lag(vs expected end) n=%d median=%.2fs max=%.2fs；superseded provisional=%d superseded final=%d（与stale/dropped分开统计）",
+                minLag, estErrMed, finalCoverage,
+                updateLags.count, Self.median(updateLags),
+                updateLags.max() ?? 0,
+                supersededProvisional, supersededFinal)
             if samples.isEmpty {
                 return (.fail, detail + "；实际播放但无 first-display 样本")
             }
-            if med > 0.5 || (worst?.lag ?? 0) > 1.5
+            if med > 0.5 || med < -0.5 || minLag < -1.2
+                || (worst?.lag ?? 0) > 1.5
                 || (recoveries.max() ?? 0) > 3000 {
                 return (.fail,
                         detail + "；字幕指标超目标：lag median≤0.5 max≤1.5 seek recovery≤3000ms")
@@ -2348,7 +2583,9 @@ final class SelfTestRunner: ObservableObject {
             lines.filter { $0.contains(needle) }.count
         }
         let open = lines.last { $0.contains("playback open version=") }
-        var openText = "playback open 无样本"
+        var openText = playbackAttempted
+            ? "playback open 日志已滚动出环（本轮实际播放）"
+            : "playback open 无样本"
         var status: SelfTestStatus = .warn
         if let open {
             let quality = Self.token(in: open, key: "quality") ?? "?"
@@ -2433,6 +2670,11 @@ final class SelfTestRunner: ObservableObject {
     }
 
     private func infoBadgeCheck() -> (SelfTestStatus, String) {
+        if playbackAttempted, let badge = badgeJudgement {
+            return (badge.ok ? .pass : .fail,
+                    badge.detail
+                        + "（复用首句阶段样本，日志环已滚动）")
+        }
         let lines = recentPlaybackLines
         let pending = lines.filter {
             $0.contains("info badge pending")
