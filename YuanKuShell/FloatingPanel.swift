@@ -60,8 +60,6 @@ private struct FloatingPanelStyle: ViewModifier {
                         ? AppTheme.line(.dark)
                         : .white.opacity(0.18)))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
-            .foregroundStyle(.primary)
-            .tint(AppTheme.accent)
     }
 }
 
@@ -82,71 +80,6 @@ extension View {
         expandedProgress: CGFloat = 0) -> some View {
         modifier(FloatingPanelStyle(
             expandedProgress: expandedProgress))
-    }
-    /// Global option surfaces (player, album long-press,
-    /// move/category, rename/delete): one frosted panel,
-    /// accent selection (#FF9F0A dark / #f5b301 light),
-    /// primary/white text and linear icons.
-    func optionPanelStyle() -> some View {
-        floatingPanelStyle()
-            .foregroundStyle(.primary)
-            .tint(AppTheme.accent)
-    }
-}
-
-/// Shared 44pt option row. Selected = deep-grey pill,
-/// white title, accent linear icon/check; destructive red.
-struct OptionPanelRow: View {
-    var icon: String? = nil
-    var title: String
-    var subtitle: String? = nil
-    var trailing: String? = nil
-    var selected = false
-    var destructive = false
-    var action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(destructive ? .red
-                            : selected ? AppTheme.accent : .primary)
-                        .frame(width: 26)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body)
-                        .foregroundStyle(destructive ? .red
-                            : selected ? .white : .primary)
-                        .lineLimit(1)
-                    if let subtitle {
-                        Text(subtitle).font(.caption)
-                            .foregroundStyle(selected
-                                ? .white.opacity(0.75) : .secondary)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: 8)
-                if let trailing {
-                    Text(trailing).font(.footnote)
-                        .foregroundStyle(selected
-                            ? .white.opacity(0.75) : .secondary)
-                        .monospacedDigit()
-                }
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(AppTheme.accent)
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(selected ? Color.panelSelection : .clear,
-                        in: RoundedRectangle(cornerRadius: 14))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -194,12 +127,6 @@ struct FloatingPanel<Content: View>: View {
     /// 超出滚动），展开全屏时插值到全屏高。nil =
     /// 内容本身长（详情/字幕设定），保持封顶高度。
     var preferredContentHeight: CGFloat? = nil
-    /// Long-press anchor (album cell / finger): panel
-    /// floats beside the pressed cell, flipping above/
-    /// below at screen edges and clamping horizontally
-    /// so it never leaves the screen or covers the
-    /// finger. Zero = legacy bottom/top anchoring.
-    var pointAnchor: CGRect = .zero
     var contentAtTop: Bool = true
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
@@ -299,44 +226,7 @@ struct FloatingPanel<Content: View>: View {
                               - geo.frame(in: .global).minY + 6,
                           56),
                       geo.size.height * 0.35)
-            let pointAnchored = pointAnchor != .zero
-                && !fullScreen && !expandable
-            let panelWidth = pointAnchored
-                ? min(maxWidth, geo.size.width * 0.82)
-                : lerp(min(maxWidth,
-                           geo.size.width * widthFraction),
-                       geo.size.width)
-            let rawContentH = contentHeight(
-                geo: geo,
-                anchoredBottom: topAnchored || pointAnchored
-                    ? 0 : anchoredBottom,
-                anchoredTop: pointAnchored ? 0 : anchoredTop)
-            let panelHeight = min(rawContentH + 56,
-                                  geo.size.height - 96)
-            let contentH = pointAnchored
-                ? max(80, panelHeight - 56) : rawContentH
-            let globalOriginY = geo.frame(in: .global).minY
-            let anchorMinY = pointAnchor.minY - globalOriginY
-            let anchorMaxY = pointAnchor.maxY - globalOriginY
-            let panelX = min(
-                max(pointAnchor.midX
-                    - geo.frame(in: .global).minX
-                    - panelWidth / 2, 12),
-                max(12, geo.size.width - panelWidth - 12))
-            let aboveY = anchorMinY - panelHeight - 8
-            let belowY = anchorMaxY + 8
-            let panelY = aboveY >= geo.safeAreaInsets.top + 8
-                ? aboveY
-                : min(belowY,
-                      max(geo.safeAreaInsets.top + 8,
-                          geo.size.height - panelHeight - 12))
-            let pointTransitionAnchor = UnitPoint(
-                x: min(1, max(0, (pointAnchor.midX
-                    - geo.frame(in: .global).minX
-                    - panelX) / max(panelWidth, 1))),
-                y: panelY < anchorMinY ? 1 : 0)
-            ZStack(alignment: pointAnchored ? .topLeading
-                    : topAnchored
+            ZStack(alignment: topAnchored
                     ? (trailingAnchored ? .topTrailing : .top)
                     : (trailingAnchored
                        ? .bottomTrailing : .bottom)) {
@@ -369,7 +259,7 @@ struct FloatingPanel<Content: View>: View {
                                 }
                         }
                         HStack {
-                            Text(title).font(.headline).foregroundStyle(.primary)
+                            Text(title).font(.headline)
                             Spacer()
                             // Full-screen detail returns by
                             // pull-down (grabber tap is the
@@ -379,7 +269,6 @@ struct FloatingPanel<Content: View>: View {
                             Button { close() } label: {
                                 Image(systemName: "chevron.down")
                                     .font(.body.weight(.semibold))
-                                    .foregroundStyle(AppTheme.accent)
                                     .frame(width: 44, height: 44)
                                     .contentShape(Rectangle())
                             }
@@ -405,40 +294,37 @@ struct FloatingPanel<Content: View>: View {
                         // content reflows with the panel
                         // instead of keeping an intrinsic
                         // wider width (overflow/jump).
-                        .frame(width: panelWidth)
-                        .frame(height: contentH)
+                        .frame(width: lerp(min(maxWidth,
+                                               geo.size.width
+                                                   * widthFraction),
+                                           geo.size.width))
+                        .frame(height: contentHeight(
+                            geo: geo,
+                            anchoredBottom: topAnchored
+                                ? 0 : anchoredBottom,
+                            anchoredTop: anchoredTop))
                 }
-                .frame(width: panelWidth)
+                .frame(width: lerp(min(maxWidth,
+                                       geo.size.width * widthFraction),
+                                   geo.size.width))
                 // Safe-area top padding inside the style
                 // so the full-screen solid background
                 // reaches the top edge, not just below it.
                 .padding(.top, fullScreen
                          ? geo.safeAreaInsets.top : 0)
                 .floatingPanelStyle(expandedProgress: progress)
-                .foregroundStyle(.primary)
-                .tint(AppTheme.accent)
-                .padding(.trailing, pointAnchored ? 0
-                         : trailingAnchored
+                .padding(.trailing, trailingAnchored
                          ? lerp(trailingPadding, 0) : 0)
-                .padding(.top, pointAnchored ? 0
-                         : topAnchored ? anchoredTop : 0)
-                .padding(.bottom, pointAnchored ? 0
-                         : fullScreen ? 0
+                .padding(.top, topAnchored ? anchoredTop : 0)
+                .padding(.bottom, fullScreen ? 0
                          : topAnchored ? 0
                          : keyboardHeight > 0
                          ? max(lerp(anchoredBottom, 0),
                                keyboardHeight
                                    - geo.safeAreaInsets.bottom + 12)
                          : lerp(anchoredBottom, 0))
-                .offset(x: pointAnchored ? panelX : 0,
-                        y: pointAnchored ? panelY
-                            : pullDownExcess)
-                .transition(pointAnchored
-                    ? AnyTransition.scale(
-                        scale: 0.92,
-                        anchor: pointTransitionAnchor)
-                        .combined(with: .opacity)
-                    : trailingAnchored || topAnchored
+                .offset(y: pullDownExcess)
+                .transition(trailingAnchored || topAnchored
                     ? AnyTransition.scale(
                         scale: 0.92,
                         anchor: topAnchored

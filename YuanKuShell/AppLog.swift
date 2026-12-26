@@ -20,19 +20,10 @@ final class AppLog: ObservableObject {
     }
     var text: String { entries.joined(separator: "\n") }
     private static let ioQueue = DispatchQueue(label: "yuanku.applog.io", qos: .utility)
-    private static let fmt: DateFormatter = {
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
-    }()
-    private var lastBody = ""
     func log(_ category: String, _ message: String) {
-        // Perf (build89 audit): DateFormatter alloc per line +
-        // repeated identical lines (invalid-clock/thumb spam)
-        // churned MainActor and evicted subtitle evidence
-        // from the 500-line cap. Dedupe consecutive repeats.
-        let body = "[\(category)] \(message)"
-        if body == lastBody { return }
-        lastBody = body
-        let line = "\(Self.fmt.string(from: Date())) \(body)"
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        let line = "\(fmt.string(from: Date())) [\(category)] \(message)"
         entries.append(line)
         if entries.count > maxEntries { entries.removeFirst(entries.count - maxEntries) }
         // v8.1: append on a background queue. Rewriting the whole

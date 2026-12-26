@@ -134,8 +134,19 @@ private struct BottomConfirmationSheet<Actions: View, Message: View>: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
             }
-            // Same frosted option panel as player/album.
-            .optionPanelStyle()
+            // Build 57 底色统一：regularMaterial 之上染
+            // 资源库页面底色（--bg），与各页一致。
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28,
+                                     style: .continuous)
+                        .fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 28,
+                                     style: .continuous)
+                        .fill(AppTheme.pageBackground(colorScheme)
+                            .opacity(0.88))
+                }
+            }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
             .offset(y: shown ? 0 : 420)
@@ -159,21 +170,15 @@ private struct BottomConfirmationSheet<Actions: View, Message: View>: View {
 }
 
 private struct BottomConfirmationButtonStyle: ButtonStyle {
-    @Environment(\.colorScheme) private var colorScheme
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(configuration.role == .cancel ? .semibold : .regular))
-            .foregroundStyle(configuration.role == .destructive ? Color.red
-                : configuration.role == .cancel ? AppTheme.accent : Color.primary)
-            .frame(maxWidth: .infinity, minHeight: 44,
-                   alignment: .leading)
-            .padding(.horizontal, 16)
+            .foregroundStyle(configuration.role == .destructive ? Color.red : Color.primary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(configuration.isPressed
-                        ? Color.panelSelection
-                        : AppTheme.cardSecondaryBackground(colorScheme)
-                            .opacity(0.72)))
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.secondary.opacity(configuration.isPressed ? 0.28 : 0.16)))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
