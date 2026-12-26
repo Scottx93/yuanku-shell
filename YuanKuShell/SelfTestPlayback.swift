@@ -447,6 +447,25 @@ enum SelfTestSettingsBackup {
 
 enum SelfTestPlaybackCommand: Equatable {
     case seek(Double)
+    /// Build 100: user-drag scrub, split into the exact
+    /// gesture phases the scrub bar drives -- beginScrub
+    /// on first touch, scrubValue+previewSeek per drag
+    /// update, endScrub on release. The plain .seek above
+    /// is begin+end with no drag in between, so it never
+    /// exercised preview seeks, thumb response or the
+    /// drag-time pause intent (Scott 2026-12-26: 拖动
+    /// 时间线性能测了吗 -- it had not been).
+    case scrubBegin
+    case scrubUpdate(Double)
+    case scrubEnd
+    /// Build 100 scenario matrix: double-tap jump (same
+    /// jump(by:) path), speed panel selection, AI
+    /// subtitle on/off menu action, episode step
+    /// (switchTo, the swipe/下一集 path).
+    case jump(Double)
+    case setSpeed(Double)
+    case setTranslation(Bool)
+    case stepEpisode(Int)
     /// Build 99: reload the picture stream at a valid
     /// position and play. A plain seek on an ended/stopped
     /// VLC player is a no-op (build-98 pause phase sat at
@@ -482,6 +501,24 @@ struct SelfTestPlaybackSnapshot: Equatable {
     var recommendedQuality: String = ""
     var publishedAt: Date = .distantPast
     var publishSeq: Int = 0
+    /// Build 100 scrub metrics. rawCurrent is the VLC
+    /// picture clock itself: the UI `current` is frozen
+    /// at the seek anchor until landing, so landed /
+    /// rebound judged from it would be fabricated.
+    /// -1 when the raw clock is unreadable/out of range.
+    var rawCurrent: Double = -1
+    var scrubbing: Bool = false
+    var scrubValue: Double = 0
+    var displayCurrent: Double = 0
+    var previewSeekCount: Int = 0
+    var pictureCoverShown: Bool = false
+    var pictureCoverFailed: Bool = false
+    var pictureStalled: Bool = false
+    var speed: Double = 1
+    var episodeIndex: Int = 0
+    var episodeCount: Int = 0
+    var translationEnabled: Bool = false
+    var effectiveLang: String = ""
 }
 
 struct SelfTestPlaybackEvent {
@@ -617,6 +654,12 @@ final class SelfTestPlaybackSession: ObservableObject {
             || old.isPlaying != next.isPlaying
             || old.locked != next.locked
             || old.supportedQuality != next.supportedQuality
+            || old.scrubbing != next.scrubbing
+            || old.pictureCoverShown != next.pictureCoverShown
+            || old.pictureCoverFailed != next.pictureCoverFailed
+            || old.pictureStalled != next.pictureStalled
+            || (next.scrubbing
+                && abs(old.scrubValue - next.scrubValue) > 0.05)
         let now = Date()
         guard material
                 || now.timeIntervalSince(lastSnapshotAt) >= 0.25

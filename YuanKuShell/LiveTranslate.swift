@@ -12577,6 +12577,10 @@ struct LivePlayerView: View {
                 }
             }
             AppLog.write("player", "picture cover shown=\(shown) at=\(String(format: "%.1f", at))")
+            // Build 100: cover on/off timestamps are the
+            // scrub black-screen metric; publish now, not
+            // on the next 250ms snapshot tick.
+            if isSelfTest { publishSelfTestSnapshot() }
         }
         vlcEngine.onPictureCoverFailed = { failed, at in
             pictureCoverFailed = failed
@@ -12591,6 +12595,7 @@ struct LivePlayerView: View {
                 stallHintAt = Date()
                 AppLog.write("player", "picture stall hint at=\(String(format: "%.1f", at))")
             }
+            if isSelfTest { publishSelfTestSnapshot() }
         }
         // Engine stall recovery: a seek-position mismatch
         // still forces 480p first (position truth before
@@ -13608,7 +13613,26 @@ struct LivePlayerView: View {
             ended: duration > 0 && current >= duration - 0.75
                 && !isPlaying,
             mbps: RemoteAdaptive.shared.abrSnapshot.mbps,
-            recommendedQuality: recommendedQuality))
+            recommendedQuality: recommendedQuality,
+            rawCurrent: {
+                let raw = Double(
+                    vlcEngine.player.time.intValue) / 1000
+                let bound = max(duration, current) + 30
+                return raw.isFinite && raw >= 0 && raw <= bound
+                    ? raw : -1
+            }(),
+            scrubbing: scrubbing,
+            scrubValue: scrubValue,
+            displayCurrent: displayCurrent,
+            previewSeekCount: previewSeekCount,
+            pictureCoverShown: pictureCoverShown,
+            pictureCoverFailed: pictureCoverFailed,
+            pictureStalled: pictureStalled,
+            speed: Double(speed),
+            episodeIndex: index,
+            episodeCount: items.count,
+            translationEnabled: controller.enabled,
+            effectiveLang: effectiveLang))
     }
     /// Build 99: reopen the fixture at a valid position
     /// after steady ran to the end. A seek on a stopped
@@ -13678,6 +13702,60 @@ struct LivePlayerView: View {
                 : max(target, 0)
             scrubValue = clamped
             endScrub()
+        case .scrubBegin:
+            // Build 100: identical to the scrub bar's
+            // first DragGesture.onChanged.
+            if !scrubbing { beginScrub() }
+        case .scrubUpdate(let target):
+            // Identical to a drag update: thumb value
+            // first, then the throttled preview seek.
+            if !scrubbing { beginScrub() }
+            let total = max(
+                scrubDuration > 0 ? scrubDuration : duration, 1)
+            scrubValue = min(max(target, 0), total)
+            previewSeek(to: scrubValue)
+        case .scrubEnd:
+            // Identical to DragGesture.onEnded.
+            if scrubbing { endScrub() }
+        case .jump(let delta):
+            jump(by: delta)
+        case .setSpeed(let rate):
+            // Same two lines as the speed panel rows.
+            speed = Float(rate)
+            if useVLC { vlcEngine.setRate(Float(rate)) }
+            else { player?.rate = isPlaying ? Float(rate) : 0 }
+            AppLog.write("player",
+                "selftest speed set rate=\(rate)")
+        case .setTranslation(let on):
+            // Same actions as the AI字幕 menu button.
+            if on {
+                manualOff = false
+                if pregenCues.isEmpty {
+                    applyTranslation(force: true)
+                }
+            } else {
+                manualOff = true
+                translateGeneration += 1
+                controller.stop()
+                if waitingForSubtitles {
+                    finishSubtitleWait(hint: nil)
+                }
+            }
+            AppLog.write("subtitle",
+                "selftest translation set on=\(on)")
+        case .stepEpisode(let delta):
+            // step() itself is inert under self-test
+            // (single-fixture guard); call the shared
+            // switchTo path directly. The fixture
+            // playlist carries the same item twice, so
+            // this exercises switch/reload, not distinct
+            // episode content -- the report says so.
+            let next = index + delta
+            if items.indices.contains(next) {
+                AppLog.write("player",
+                    "selftest episode step \(index)->\(next)/\(items.count)")
+                switchTo(next)
+            }
         case .reopen(let target):
             reopenSelfTestPlayback(at: target)
         case .setPlaying(let playing):
