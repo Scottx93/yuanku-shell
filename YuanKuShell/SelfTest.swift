@@ -1317,7 +1317,7 @@ final class SelfTestRunner: ObservableObject {
                             manifest.durationSec - 12),
                     midAction: {
                         await sendCmd(.setPlaying(false))
-                        _ = await waitUntil(timeout: 2) { false }
+                        _ = await self.waitUntil(timeout: 2) { false }
                         await sendCmd(.setPlaying(true))
                     }))
                 await sendCmd(.setPlaying(false))
