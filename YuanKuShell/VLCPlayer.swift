@@ -2334,6 +2334,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 .joined(separator: "; ")
             var headers: [String: String] = [:]
             if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
+            let audioSession = self.subtitleAudioSession
             guard audioSession == self.subtitleAudioSession, !self.fallbackStopped else { return }
             self.ffmpegAudio.clockProvider = { [weak self] in
                 self?.currentTrustedClock()
@@ -2353,7 +2354,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 }
             }
             let startAt = startTime
-            let audioSession = self.subtitleAudioSession
             // Build 83: server-audio stream failure falls back
             // to original-file FFmpeg (never sout picture
             // reload for server items).
