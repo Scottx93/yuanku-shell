@@ -924,13 +924,12 @@ private actor PersistentImageCacheEngine {
         // a declared original total, estimate 400KB per cover.
         // The cap is a ceiling, not an allocation; the
         // low-space guard still halves it and pauses prefetch.
-        let forecastDict = forecast
+        let coversForecast = forecast?["covers"] as? [String: Any]
+        let photosForecast = forecast?["actorPhotos"] as? [String: Any]
         policy.coverOriginalBytes = Self.number(
-            (forecastDict?["covers"] as? [String: Any])?["originalBytes"])?
-            .int64Value
+            coversForecast?["originalBytes"])?.int64Value
         policy.photoThumbBytes = Self.number(
-            (forecastDict?["actorPhotos"] as? [String: Any])?
-                ["estimatedThumbBytes"])?.int64Value
+            photosForecast?["estimatedThumbBytes"])?.int64Value
         let coverBytes = policy.coverOriginalBytes
             ?? Int64(policy.forecastCovers ?? 0) * 400_000
         let originalCap = Int64(Double(coverBytes) * 1.15)
