@@ -186,8 +186,9 @@ final class SelfTestRunner: ObservableObject {
         let build = info?["CFBundleVersion"] as? String ?? "?"
         var sys = utsname()
         uname(&sys)
+        let machineSize = MemoryLayout.size(ofValue: sys.machine)
         let machine = withUnsafePointer(to: &sys.machine) {
-            $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: sys.machine)) {
+            $0.withMemoryRebound(to: CChar.self, capacity: machineSize) {
                 String(cString: $0)
             }
         }
