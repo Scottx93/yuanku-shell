@@ -5807,6 +5807,15 @@ struct LivePlayerView: View {
     @State private var infoToastHighSubtitle = false
     @State private var infoToastVisible = false
     @State private var infoToastSeq = 0
+    /// Build 96: exact picture URL handed to VLC for the
+    /// current item/tier. Server playback uses origproxy/HLS
+    /// loopback URLs, so comparing currentMediaURL with the
+    /// original item URL never matched and the resolution
+    /// badge never fired. This expected URL + generation is
+    /// the stale guard against previous-episode videoSize.
+    @State private var expectedPictureURL: URL?
+    @State private var infoBadgeGeneration = 0
+    @State private var infoBadgeBlockedLogKey = ""
     /// Scott 2026-12-24: after ~3s the info card does not
     /// just fade -- it shrinks into the abbreviation
     /// badges in the top bar itself, right-aligned in the
@@ -6645,6 +6654,32 @@ struct LivePlayerView: View {
             "hls proxy unavailable -> direct playlist quality=\(quality) (logged fallback)")
         return remote
     }
+    private func mediaKind(for url: URL?) -> String {
+        guard let url else { return "none" }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        if host == "127.0.0.1", path.hasSuffix(".m3u8") {
+            return "hlsproxy"
+        }
+        if host == "127.0.0.1", path.contains("/original.") {
+            return "origproxy"
+        }
+        if path.contains("/api/hls/") { return "direct-hls" }
+        if url.scheme == "smb" { return "smb" }
+        if url.isFileURL { return "file" }
+        if url.scheme == "http" || url.scheme == "https" {
+            return "server-original"
+        }
+        return url.scheme ?? "other"
+    }
+    private func noteExpectedPictureURL(_ url: URL,
+                                        reason: String) {
+        expectedPictureURL = url
+        infoBadgeGeneration += 1
+        infoBadgeBlockedLogKey = ""
+        AppLog.write("player",
+            "info badge pending generation=\(infoBadgeGeneration) kind=\(mediaKind(for: url)) label=\(infoToastLabel.isEmpty ? "none" : infoToastLabel) videoSize=\(Int(videoPixelSize.width))x\(Int(videoPixelSize.height)) reason=\(reason)")
+    }
     /// Reload the picture stream for a resolved tier at the
     /// current position (transcode restart / back to file);
     /// subtitle pipeline keeps reading the original file.
@@ -6652,22 +6687,16 @@ struct LivePlayerView: View {
                                       playing playingOverride: Bool? = nil) {
         guard useVLC, isServerItem(item) else { return }
         let playing = playingOverride ?? vlcEngine.userWantsPlaying
-        if quality == "original" {
-            // Build 83: original tier keeps server audio
-            // stream too (see audioStreamTemplate).
-            vlcEngine.reloadPicture(
-                url: pictureURL(for: item, quality: quality,
-                                startSec: current),
-                startTime: current, playing: playing,
-                audioStreamTemplate: audioStreamTemplate(
-                    for: item, quality: quality))
-        } else {
-            vlcEngine.reloadPicture(
-                url: pictureURL(for: item, quality: quality,
-                                startSec: current),
-                startTime: current, playing: playing,
-                audioStreamTemplate: audioStreamTemplate(
-                    for: item, quality: quality))
+        let picURL = pictureURL(for: item, quality: quality,
+                                startSec: current)
+        noteExpectedPictureURL(picURL,
+                               reason: "quality-\(quality)")
+        vlcEngine.reloadPicture(
+            url: picURL,
+            startTime: current, playing: playing,
+            audioStreamTemplate: audioStreamTemplate(
+                for: item, quality: quality))
+        if quality != "original" {
             fetchTranscodeDuration()
         }
     }
@@ -12204,21 +12233,40 @@ struct LivePlayerView: View {
             // Build 54 info toast: VLC knows the real picture
             // size for every source (SMB / VLC-only formats
             // included, where AVAsset cannot read tracks).
-            if infoToastPending || infoToastVisible {
-                collectVLCInfoToast(engine?.player.media)
-            }
-            // Build 74: videoSize can still hold the PREVIOUS
-            // video's size while the new one is opening (log
-            // 2026-12-25 toast showed previous title/codec).
-            // Only trust it once VLC has loaded THIS item and
-            // reports its duration.
-            if engine?.currentMediaURL == vlcURL(for: item),
-               vlcDuration > 0,
-               let size = engine?.player.videoSize,
-               size.width > 0, size.height > 0 {
-                // Build 55 画面适配 needs the real picture size.
-                if videoPixelSize != size { videoPixelSize = size }
-                if infoToastPending { showInfoToast(pixelSize: size) }
+            // Build 74/96: videoSize can still hold the
+            // PREVIOUS video's size while the new one opens.
+            // Trust it only when VLC's current media is the
+            // exact expected picture URL for this item/tier.
+            // That URL may be origproxy/HLS loopback, never
+            // the original server item URL.
+            let currentPicURL = engine?.currentMediaURL
+            let picSize = engine?.player.videoSize ?? .zero
+            if currentPicURL != nil,
+               currentPicURL == expectedPictureURL {
+                if infoToastPending || infoToastVisible {
+                    collectVLCInfoToast(engine?.player.media)
+                }
+                if vlcDuration > 0,
+                   picSize.width > 0, picSize.height > 0 {
+                    if videoPixelSize != picSize {
+                        videoPixelSize = picSize
+                    }
+                    if infoToastPending {
+                        showInfoToast(pixelSize: picSize)
+                    }
+                } else if infoToastPending {
+                    logInfoBadgeBlocked(
+                        current: currentPicURL, size: picSize,
+                        reason: vlcDuration > 0
+                            ? "videoSize-zero" : "duration-zero")
+                }
+            } else if infoToastPending {
+                logInfoBadgeBlocked(
+                    current: currentPicURL, size: picSize,
+                    reason: expectedPictureURL == nil
+                        ? "no-expected-url"
+                        : (currentPicURL == nil
+                           ? "no-current-url" : "stale-current-url"))
             }
             guard engine?.avUnsupported == true, !scrubbing,
                   !vlcFallbackToAV else { return }
@@ -12401,7 +12449,9 @@ struct LivePlayerView: View {
         // recognizer work; FFmpeg + recognition follow in the
         // background and subtitles catch up.
         if useVLC {
-            vlcEngine.sync(url: pictureURL(for: item, quality: effectiveQuality, startSec: 0), time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item), audioStreamTemplate: audioStreamTemplate(for: item, quality: effectiveQuality))
+            let picURL = pictureURL(for: item, quality: effectiveQuality, startSec: 0)
+            noteExpectedPictureURL(picURL, reason: "start")
+            vlcEngine.sync(url: picURL, time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item), audioStreamTemplate: audioStreamTemplate(for: item, quality: effectiveQuality))
             if transcodeActive { fetchTranscodeDuration() }
             maybeStartAutoNetTest()
         }
@@ -12465,7 +12515,9 @@ struct LivePlayerView: View {
             player?.pause() // single engine: AVPlayer never streams
             player?.isMuted = true
             player?.volume = 0
-            vlcEngine.sync(url: pictureURL(for: it, quality: effectiveQuality, startSec: resume), time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it), audioStreamTemplate: audioStreamTemplate(for: it, quality: effectiveQuality))
+            let picURL = pictureURL(for: it, quality: effectiveQuality, startSec: resume)
+            noteExpectedPictureURL(picURL, reason: "load")
+            vlcEngine.sync(url: picURL, time: resume, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: it), audioURL: vlcURL(for: it), audioStreamTemplate: audioStreamTemplate(for: it, quality: effectiveQuality))
             if transcodeActive { fetchTranscodeDuration() }
             maybeStartAutoNetTest()
         }
@@ -13474,6 +13526,17 @@ struct LivePlayerView: View {
         infoToastHighSubtitle = false
         infoToastShrinking = false
         infoToastSeq += 1
+        AppLog.write("player",
+            "info badge pending generation=\(infoBadgeGeneration) kind=\(mediaKind(for: expectedPictureURL)) label=none videoSize=\(Int(videoPixelSize.width))x\(Int(videoPixelSize.height)) reason=arm")
+    }
+    private func logInfoBadgeBlocked(current: URL?,
+                                     size: CGSize,
+                                     reason: String) {
+        let key = "\(infoBadgeGeneration)|\(reason)|\(mediaKind(for: current))|\(Int(size.width))x\(Int(size.height))"
+        guard key != infoBadgeBlockedLogKey else { return }
+        infoBadgeBlockedLogKey = key
+        AppLog.write("player",
+            "info badge blocked generation=\(infoBadgeGeneration) kind=\(mediaKind(for: current)) expectedKind=\(mediaKind(for: expectedPictureURL)) label=\(infoToastLabel.isEmpty ? "none" : infoToastLabel) videoSize=\(Int(size.width))x\(Int(size.height)) reason=\(reason)")
     }
     private func showInfoToast(pixelSize size: CGSize) {
         guard infoToastPending, size.width > 0, size.height > 0 else { return }
@@ -13495,7 +13558,7 @@ struct LivePlayerView: View {
         let seq = infoToastSeq
         infoToastShrinking = false
         withAnimation(chromeAnimation) { infoToastVisible = true }
-        AppLog.write("player", "info toast \(infoToastLabel) \(infoToastDynamicRange) \(infoToastVideoDetail) audio=\(infoToastAudioCodec) \(infoToastChannelLabel) highSubtitle=\(infoToastHighSubtitle) name=\(item.title)")
+        AppLog.write("player", "info badge show generation=\(infoBadgeGeneration) kind=\(mediaKind(for: expectedPictureURL)) label=\(infoToastLabel.isEmpty ? "none" : infoToastLabel) videoSize=\(w)x\(h) range=\(infoToastDynamicRange) detail=\(infoToastVideoDetail) audio=\(infoToastAudioCodec) \(infoToastChannelLabel) highSubtitle=\(infoToastHighSubtitle)")
         Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             await MainActor.run {

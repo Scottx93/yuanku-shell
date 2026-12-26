@@ -1217,6 +1217,7 @@ struct SettingsTabView: View {
     @State private var showAISubtitles = false
     @State private var showPregenManage = false
     @State private var showAppLog = false
+    @State private var showSelfTest = false
     @ObservedObject private var smbStore = SMBStore.shared
     @ObservedObject private var pregenManager = PregenManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1430,6 +1431,7 @@ struct SettingsTabView: View {
         .sheet(isPresented: $showAISubtitles) { AISubtitleSettingsView(bridge: bridge) }
         .sheet(isPresented: $showPregenManage) { PregenSubtitleManageView(bridge: bridge) }
         .sheet(isPresented: $showAppLog) { AppLogView() }
+        .sheet(isPresented: $showSelfTest) { SelfTestView(serverURL: serverURL) }
         .sheet(isPresented: $showLicenses) { LicensesView() }
         .overlay {
             if showDavidAnthony {
@@ -2066,6 +2068,18 @@ VStack(alignment: .leading, spacing: 0) {
     }
 
     @ViewBuilder private var logFeedbackContent: some View {
+        Button { showSelfTest = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "stethoscope")
+                    .font(.system(size: 16, weight: .semibold))
+                Text("自动化自测").font(.body).foregroundColor(.primary)
+                Spacer()
+                SettingsChevron()
+            }
+            .settingsRow()
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("一键检查播放、字幕、代理、码率逻辑和最近日志证据")
         Button { showAppLog = true } label: {
             HStack(spacing: 12) {
                 Text("导出日志").font(.body).foregroundColor(.primary)
