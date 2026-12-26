@@ -1819,58 +1819,7 @@ final class TapBox {
     /// at the picture clock instead of recognising ~35s
     /// old speech (log 2026-12-25 lag 10.2/8.8s).
     var onPacingCatchup: ((Double) -> Void)?
-    /// Media duration bound for clock/catch-up trust;
-    /// 0 = unknown (anchor-displacement check still runs).
-    private var clockDuration: Double = 0
-    func setClockDuration(_ value: Double) {
-        guard value.isFinite, value >= 0 else { return }
-        pacingLock.lock(); clockDuration = value; pacingLock.unlock()
-    }
-    private func boundedClockLocked(_ value: Double) -> Bool {
-        value.isFinite && value >= 0
-            && (clockDuration <= 0
-                || value <= clockDuration
-                    + max(2, clockDuration * 0.005))
-    }
     private var catchupDropped = 0
-    /// Picture frozen (stall) or user-paused: hold PCM
-    /// release so subtitles cannot walk ahead of a
-    /// stuck picture (build 83). Seek-boost wall-clock
-    /// estimate is also gated by this.
-    private var pictureHeld = false
-    /// Last wall-clock moment audio actually advanced:
-    /// PCM accepted into pacing, or released to the
-    /// recognizer. VLCEngine reads this so a .playing
-    /// picture whose audio/subtitles are flowing is
-    /// never judged stalled just because VLC's raw
-    /// clock sits on the seek anchor (build 86 log:
-    /// raw pinned at 233.8/398.3 while pacing content
-    /// ran 10s ahead, yet stall recovery reloaded
-    /// repeatedly and made playback worse).
-    private let audioAdvanceLock = NSLock()
-    private var lastAudioAdvanceAt = Date.distantPast
-    func noteAudioAdvance() {
-        audioAdvanceLock.lock()
-        lastAudioAdvanceAt = Date()
-        audioAdvanceLock.unlock()
-    }
-    func audioAdvancingRecently(within seconds: Double) -> Bool {
-        audioAdvanceLock.lock()
-        defer { audioAdvanceLock.unlock() }
-        return Date().timeIntervalSince(lastAudioAdvanceAt) <= seconds
-    }
-    func setPictureHeld(_ held: Bool) {
-        pacingLock.lock()
-        let changed = pictureHeld != held
-        pictureHeld = held
-        let releasable = held ? [] : collectReleasableLocked()
-        if !held { ensurePacingTimerLocked() }
-        pacingLock.unlock()
-        if changed {
-            AppLog.write("subtitle", "pcm pacing picture held=\(held)")
-        }
-        for item in releasable { deliver(item.buffer, stamp: item.start) }
-    }
     private var lastCatchupAt = Date.distantPast
     private var lastEnergyReport = Date.distantPast
     private var sawBuffer = false
@@ -1964,12 +1913,6 @@ final class TapBox {
         pacingReceived = 0
         pacingDropped = 0
         catchupDropped = 0
-        pictureHeld = false
-        // Old-position audio must not count as advancing
-        // at the new anchor.
-        audioAdvanceLock.lock()
-        lastAudioAdvanceAt = .distantPast
-        audioAdvanceLock.unlock()
         sawBuffer = false
         pacingTimer?.cancel(); pacingTimer = nil
         pacingLock.unlock()
@@ -2075,7 +2018,6 @@ final class TapBox {
     /// Deliver one released buffer to the handler, or into the
     /// opening-audio pending buffer while no handler is attached.
     private func deliver(_ buffer: AVAudioPCMBuffer, stamp: Double) {
-        noteAudioAdvance()
         deliveryLock.lock()
         pendingLock.lock()
         let handler = onBuffer
@@ -2099,13 +2041,7 @@ final class TapBox {
     /// Caller holds pacingLock.
     private func collectReleasableLocked()
         -> [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] {
-        if pictureHeld { return [] }
         var clock = clockProvider?() ?? .infinity
-        if clock.isFinite, !boundedClockLocked(clock) {
-            // Invalid clock: release against the anchor /
-            // seek base only, never the raw reading.
-            clock = clockAnchor ?? pacingBase ?? 0
-        }
         // Discontinuity clamp (build 42): see clockAnchor.
         // Rate is at most 2x, so natural advance between
         // readings is bounded; +5s absorbs clock jitter
@@ -2124,19 +2060,11 @@ final class TapBox {
                         clockAnchorPending = false
                         clockAnchor = clock
                         clockAnchorAt = now
-                    } else if elapsed > 15,
-                              boundedClockLocked(clock),
-                              abs(clock - anchor) <= 30 {
+                    } else if elapsed > 15 {
                         AppLog.write("subtitle", "pcm pacing clock anchor pending expired anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock)); following real clock")
                         clockAnchorPending = false
                         clockAnchor = clock
                         clockAnchorAt = now
-                    } else if elapsed > 15 {
-                        // Giant/invalid displacement is never
-                        // accepted, however long it persists;
-                        // only an authorized resetPacing
-                        // (load/seek) moves the anchor.
-                        clock = anchor + elapsed
                     }
                     // Travelling: raw clock stands (boost
                     // estimate below may raise it on seek).
@@ -2146,9 +2074,7 @@ final class TapBox {
                         AppLog.write("subtitle", "pcm pacing clock discontinuity anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock)); clamping release clock")
                     }
                     if let since = clockDisplacedSince,
-                       now.timeIntervalSince(since) > 10,
-                       boundedClockLocked(clock),
-                       abs(clock - anchor) <= 30 {
+                       now.timeIntervalSince(since) > 10 {
                         AppLog.write("subtitle", "pcm pacing clock discontinuity accepted after 10s anchor=\(String(format: "%.1f", anchor)) clock=\(String(format: "%.1f", clock))")
                         clockAnchor = clock
                         clockAnchorAt = now
@@ -2178,7 +2104,7 @@ final class TapBox {
         // Boost lead 3s (was 8s): 8s-ahead audio produced
         // translations held so long the next seek superseded
         // them and no subtitle ever showed (log 2026-12-22).
-        let lead = boosting ? 4.0 : pacingLeadSec // seek recovery <=3s target (build 89: 9.736s at 2.5s lead)
+        let lead = boosting ? 2.5 : pacingLeadSec
         var out: [(buffer: AVAudioPCMBuffer, start: Double, end: Double)] = []
         while let head = pacingQueue.first, head.end <= clock + lead {
             out.append(head)
@@ -2193,7 +2119,7 @@ final class TapBox {
         guard pacingTimer == nil, !pacingQueue.isEmpty else { return }
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now() + 0.05, repeating: 0.05) // tighter release: lag/recovery target (83 benchmark)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
         timer.setEventHandler { [weak self] in self?.releasePaced() }
         pacingTimer = timer
         timer.resume()
@@ -2338,19 +2264,7 @@ final class TapBox {
         }
         if let pts, let clock = clockProvider?(),
            clock.isFinite, clock - (pts + duration) > 5,
-           !clockAnchorPending,
-           // Catch-up only on a TRUSTED clock: bounded by
-           // duration, content inside duration, and not
-           // displaced from the pacing anchor. An invalid
-           // clock (6186.7s on 1567s) must neither drop
-           // PCM nor restart server-audio at that startSec;
-           // the buffer falls through to normal pacing.
-           boundedClockLocked(clock),
-           boundedClockLocked(pts),
-           clockAnchor.map({ anchor in
-               clock <= anchor
-                   + Date().timeIntervalSince(clockAnchorAt) * 2.5 + 5
-           }) ?? true {
+           !clockAnchorPending {
             // Build 83 catch-up: content >5s behind picture
             // is stale; never feed it to the recognizer.
             // Ask engine (throttled) to restart audio at
@@ -2419,7 +2333,6 @@ final class TapBox {
         pacingNextContent = end
         pacingQueue.append((buffer, start, end))
         pacingReceived += 1
-        noteAudioAdvance()
         if pacingReceived % 25 == 0 {
             let queueSec = (pacingQueue.last?.end ?? end)
                 - (pacingQueue.first?.start ?? end)
@@ -5400,45 +5313,24 @@ final class CorrectedPlaybackClock {
     private var correctedAt = Date.distantPast
     private var playing = false
     private var rate: Double = 1
-    private var duration: Double = 0
-    func setDuration(_ value: Double) {
-        guard value.isFinite, value >= 0 else { return }
-        lock.lock(); duration = value; lock.unlock()
-    }
-    private func bounded(_ value: Double) -> Bool {
-        value.isFinite && value >= 0
-            && (duration <= 0
-                || value <= duration + max(2, duration * 0.005))
-    }
     func update(corrected: Double, playing: Bool, rate: Double) {
+        guard corrected.isFinite, corrected >= 0 else { return }
         lock.lock()
-        defer { lock.unlock() }
-        // Beyond-duration readings never become the anchor
-        // (build 84: raw 6186.7s on a 1567s video).
-        guard bounded(corrected) else { return }
         self.corrected = corrected
         correctedAt = Date()
         self.playing = playing
         self.rate = rate > 0 ? rate : 1
+        lock.unlock()
     }
-    /// Corrected now. Raw is only a fallback when it is
-    /// bounded AND not a giant jump from the anchor; an
-    /// invalid raw can never reach pacing/catch-up.
+    /// Corrected now, or `raw` when no fresh corrected
+    /// reading exists.
     func now(raw: Double?) -> Double? {
         lock.lock()
         defer { lock.unlock() }
-        guard let corrected else {
-            return raw.flatMap { bounded($0) ? $0 : nil }
-        }
+        guard let corrected else { return raw }
         let age = Date().timeIntervalSince(correctedAt)
-        var extrapolated = corrected + (playing ? age * rate : 0)
-        if duration > 0 { extrapolated = min(extrapolated, duration) }
-        guard age >= 2 else { return extrapolated }
-        guard let raw, bounded(raw),
-              abs(raw - extrapolated) <= 30 else {
-            return extrapolated
-        }
-        return raw
+        guard age < 2 else { return raw }
+        return corrected + (playing ? age * rate : 0)
     }
 }
 
@@ -5535,7 +5427,6 @@ private struct DetailEditPayload: Decodable {
     let studioName: String
     let studioRegion: String
     let actors: [String]
-    let remark: String?
     let actorCandidates: [DetailEditActorCandidate]
     let studioCandidates: [DetailEditStudioCandidate]
     let tagPool: [String]
@@ -5662,35 +5553,6 @@ struct LivePlayerView: View {
     @State private var duration: Double = 0
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
-    /// One endScrub per drag/jump session; duration
-    /// frozen at drag start so preview/end targets
-    /// cannot drift when VLC reports length late.
-    @State private var scrubSessionActive = false
-    @State private var scrubDuration: Double = 0
-    @State private var pictureStalled = false
-    /// Drag/reload black-screen cover: last cover image
-    /// stays over the drawable until the engine
-    /// confirms the first frame (incl. after 480p
-    /// downgrade reload). Never a bare black screen.
-    @State private var pictureCoverShown = false
-    @State private var pictureCoverFailed = false
-    @State private var pictureCoverAnchor: Double = 0
-    @State private var pictureCoverImage: UIImage? = nil
-    /// Seek anchor (Scott 2026-12-25 拖动回弹/时间不对):
-    /// after release the target is the clock until VLC
-    /// actually lands there. Old-position ticks must
-    /// not overwrite progress/time; a stalled picture
-    /// stops at the target and resumes from it.
-    @State private var seekAnchorTarget: Double?
-    @State private var seekAnchorFrom: Double = 0
-    private var displayCurrent: Double {
-        let raw = scrubbing ? scrubValue
-            : (seekAnchorTarget ?? current)
-        let clamped = max(raw, 0)
-        return duration > 0 ? min(clamped, duration)
-            : clamped
-    }
-    @State private var stallHintAt = Date.distantPast
     @State private var wasPlayingBeforeScrub = false
     @State private var wasSubtitleEnabledBeforeScrub = false
     @State private var seekGeneration = 0
@@ -5842,21 +5704,7 @@ struct LivePlayerView: View {
     @AppStorage("netTestLockRecommendedQuality")
     private var lockRecommendedQuality = false
     @AppStorage("netTestRecommendedQuality")
-    private var storedRecommendedQuality = ""
-    @AppStorage("netTestDownloadMbps")
-    private var storedNetTestDownloadMbps = 0.0
-    @AppStorage("netTestLatencyMs")
-    private var storedNetTestLatencyMs = 0.0
-    /// Stored recommendations are re-derived under the
-    /// current thresholds (原画 >=25Mbps), so an old
-    /// 9.7Mbps -> 原画 result immediately becomes 1080p
-    /// for both 自动 and 锁定推荐码率.
-    private var recommendedQuality: String {
-        NetQualityPolicy.normalizedKey(
-            storedKey: storedRecommendedQuality,
-            storedMbps: storedNetTestDownloadMbps,
-            storedLatencyMs: storedNetTestLatencyMs)
-    }
+    private var recommendedQuality = ""
     private static let qualityTiers =
         ["original", "1080", "720", "480", "360"]
     private var qualityLocked: Bool {
@@ -5879,58 +5727,15 @@ struct LivePlayerView: View {
             ?? "original"
     }
     private var effectiveQuality: String {
-        // Seek-recovery 480p preview overrides even a
-        // locked original tier until picture lands and
-        // bandwidth supports upgrading again.
-        if let seekPreviewQuality { return seekPreviewQuality }
         if qualityLocked { return recommendedQuality }
         return playerQuality == "auto" ? autoQuality
             : playerQuality
-    }
-    /// Stall auto-downgrade target by measured bandwidth:
-    /// >=3.9Mbps -> 1080p (so the 9.7Mbps link leaves
-    /// 原画 for 1080p, not straight to 480p), >=2.4Mbps
-    /// -> 720p, below that 480p. With no live throughput
-    /// sample use the normalized speed-test Mbps/tier.
-    /// Always at least one tier below the current tier,
-    /// so a repeated stall walks 原画 -> 1080 -> 720 ->
-    /// 480 instead of rebuilding the stalled tier.
-    private var stallDowngradeQuality: String {
-        let liveMbps = RemoteAdaptive.shared.abrSnapshot.mbps
-        let mbps = liveMbps > 0 ? liveMbps
-            : storedNetTestDownloadMbps
-        let supported: String
-        if mbps >= 3.9 { supported = "1080" }
-        else if mbps >= 2.4 { supported = "720" }
-        else if mbps > 0 { supported = "480" }
-        else if ["original", "1080"].contains(recommendedQuality) {
-            supported = "1080"
-        } else if recommendedQuality == "720" {
-            supported = "720"
-        } else {
-            supported = "480"
-        }
-        let tiers = Self.qualityTiers
-        guard let curIdx = tiers.firstIndex(of: effectiveQuality),
-              let supIdx = tiers.firstIndex(of: supported)
-        else { return supported }
-        return tiers[min(max(supIdx, curIdx + 1),
-                         tiers.count - 1)]
     }
     /// Background speed test for 自动 with no recommendation
     /// yet; cooldown stops a failing test looping per episode.
     @StateObject private var autoNetTestRunner = NetTestRunner()
     // Build 78 ABR: live auto tier during playback.
     @State private var abrQuality: String? = nil
-    /// Original-tier remote drag / seek mismatch / true
-    /// freeze: 480p first to get a picture, then upgrade
-    /// back toward the prior tier once landed + stable
-    /// and bandwidth supports it (build 87 log: original
-    /// seek 164.5 raw pinned, subtitle recovery 15.06s;
-    /// seek 16.7 raw stuck 255.5 to cover cap8 fail).
-    @State private var seekPreviewQuality: String? = nil
-    @State private var seekPreviewRestoreQuality: String? = nil
-    @State private var seekPreviewUpgradeWork: DispatchWorkItem? = nil
     @State private var abrCandidate: String? = nil
     @State private var abrCandidateCount = 0
     @State private var abrLastSwitch = Date.distantPast
@@ -5957,7 +5762,6 @@ struct LivePlayerView: View {
     @State private var detailStudio = ""
     @State private var detailRegion = "asia"
     @State private var detailEditActors: [String] = []
-    @State private var detailRemark = ""
     @State private var detailActorInput = ""
     @State private var detailActorRegionFilter = "all"
     @AppStorage("veActorSort") private var detailActorSort = "count"
@@ -6496,33 +6300,6 @@ struct LivePlayerView: View {
     private func pictureURL(for it: PlaylistItem,
                             quality: String,
                             startSec: Double) -> URL {
-        // Scott 2026-12-26: server 原画 goes through the
-        // loopback Range proxy (4 parallel prefetch lanes)
-        // -- one VLC connection at 455ms RTT stalls far
-        // below the 11.5Mbps parallel-aggregate nettest.
-        // Subtitle server-audio template is unchanged;
-        // SMB/local/album originals stay direct.
-        if quality == "original", isServerItem(it),
-           let rel = it.rel {
-            var fnv: UInt64 = 1469598103934665603
-            for b in "\(rel)|original".utf8 {
-                fnv = (fnv ^ UInt64(b)) &* 1099511628211
-            }
-            if let local = OriginalRangeProxy.shared.prepare(
-                remote: it.url,
-                cacheKey: String(format: "%016x", fnv)) {
-                AppLog.write("player",
-                    "original via origproxy \(local.lastPathComponent)")
-                return local
-            }
-            // Force-proxy: never silent direct original
-            // (build 89 stall source). Proxy down -> 480p
-            // HLS picture at same anchor, subtitles unchanged.
-            AppLog.write("player",
-                "original proxy unavailable -> 480p HLS (no direct)")
-            return pictureURL(for: it, quality: "480",
-                              startSec: startSec)
-        }
         guard quality != "original", isServerItem(it),
               let rel = it.rel,
               var comp = URLComponents(
@@ -6558,19 +6335,17 @@ struct LivePlayerView: View {
     /// Reload the picture stream for a resolved tier at the
     /// current position (transcode restart / back to file);
     /// subtitle pipeline keeps reading the original file.
-    private func reloadPictureQuality(_ quality: String,
-                                      playing playingOverride: Bool? = nil) {
+    private func reloadPictureQuality(_ quality: String) {
         guard useVLC, isServerItem(item) else { return }
-        let playing = playingOverride ?? vlcEngine.userWantsPlaying
+        let playing = vlcEngine.userWantsPlaying
         if quality == "original" {
             // Build 83: original tier keeps server audio
             // stream too (see audioStreamTemplate).
-            vlcEngine.reloadPicture(
-                url: pictureURL(for: item, quality: quality,
-                                startSec: current),
-                startTime: current, playing: playing,
-                audioStreamTemplate: audioStreamTemplate(
-                    for: item, quality: quality))
+            vlcEngine.reloadPicture(url: vlcURL(for: item),
+                                    startTime: current,
+                                    playing: playing,
+                                    audioStreamTemplate: audioStreamTemplate(
+                                        for: item, quality: quality))
         } else {
             vlcEngine.reloadPicture(
                 url: pictureURL(for: item, quality: quality,
@@ -6580,120 +6355,6 @@ struct LivePlayerView: View {
                     for: item, quality: quality))
             fetchTranscodeDuration()
         }
-    }
-    /// Bandwidth-supported tier (same thresholds as
-    /// RemoteAdaptive.suggestedQualityKey); 480p floor
-    /// for seek preview when nothing measured.
-    private var bandwidthSupportedQuality: String {
-        if let suggested = RemoteAdaptive.shared
-            .suggestedQualityKey { return suggested }
-        return Self.qualityTiers.contains(recommendedQuality)
-            ? recommendedQuality : "480"
-    }
-    /// For 原画, anything measured below the 25Mbps
-    /// original threshold is a remote/constrained link,
-    /// including a 9.7Mbps chain that is fine for 1080p.
-    private var isRemoteLink: Bool {
-        let liveMbps = RemoteAdaptive.shared.abrSnapshot.mbps
-        return RemoteAdaptive.shared.currentTier == .firstFrame
-            || (liveMbps > 0 && liveMbps < 25)
-            || (storedNetTestDownloadMbps > 0
-                && storedNetTestDownloadMbps < 25)
-    }
-    /// Enter 480p seek preview, remembering the tier to
-    /// upgrade back toward. Auto mode uses abrQuality so
-    /// the ABR tick owns the upgrade; manual/locked uses
-    /// the preview override + scheduled upgrade.
-    private func enterSeek480Preview(prior: String) {
-        if seekPreviewQuality == nil,
-           seekPreviewRestoreQuality == nil {
-            seekPreviewRestoreQuality = prior
-        }
-        if playerQuality == "auto", !qualityLocked {
-            abrQuality = "480"
-            abrLastSwitch = Date()
-        } else {
-            seekPreviewQuality = "480"
-        }
-    }
-    /// Apply a stall downgrade without fighting the
-    /// selection mode: 自动 moves abrQuality, manual
-    /// moves the manual tier, and 锁定 uses the preview
-    /// override (then upgrades only if bandwidth later
-    /// supports the prior tier, e.g. >=25Mbps for 原画).
-    private func enterQualityPreview(target: String,
-                                     prior: String) {
-        if seekPreviewQuality == nil,
-           seekPreviewRestoreQuality == nil {
-            seekPreviewRestoreQuality = prior
-        }
-        if playerQuality == "auto", !qualityLocked {
-            abrQuality = target
-            abrLastSwitch = Date()
-        } else if qualityLocked {
-            seekPreviewQuality = target
-        } else {
-            playerQuality = target
-        }
-    }
-    private func scheduleSeekPreviewUpgrade(delay: Double = 10) {
-        guard seekPreviewQuality != nil else { return }
-        seekPreviewUpgradeWork?.cancel()
-        let work = DispatchWorkItem { [self] in
-            guard seekPreviewQuality != nil,
-                  useVLC, isServerItem(item) else { return }
-            guard isPlaying, !pictureStalled else {
-                scheduleSeekPreviewUpgrade(delay: 10)
-                return
-            }
-            let tiers = Self.qualityTiers
-            let preview = seekPreviewQuality ?? "480"
-            let prior = seekPreviewRestoreQuality ?? "original"
-            let supported = bandwidthSupportedQuality
-            guard let priorIdx = tiers.firstIndex(of: prior),
-                  let supIdx = tiers.firstIndex(of: supported),
-                  let curIdx = tiers.firstIndex(of: preview)
-            else { return }
-            // Upgrade only as far as bandwidth supports,
-            // never past the prior tier; below 25Mbps that
-            // means stay at 1080p/480p and re-check, not
-            // bounce back to frozen original.
-            let targetIdx = max(priorIdx, supIdx)
-            if targetIdx >= curIdx {
-                AppLog.write("player", "seek preview stay\(preview) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(supported) prior=\(prior)")
-                scheduleSeekPreviewUpgrade(delay: 30)
-                return
-            }
-            let target = tiers[targetIdx]
-            seekPreviewQuality = nil
-            seekPreviewRestoreQuality = nil
-            seekPreviewUpgradeWork = nil
-            AppLog.write("player", "seek preview upgrade \(preview) -> \(target) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) t=\(String(format: "%.1f", current))")
-            announce("画面已恢复，码率：\(label(forQuality: target))")
-            reloadPictureQuality(target)
-        }
-        seekPreviewUpgradeWork = work
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + delay, execute: work)
-    }
-    /// Original-tier remote drag: reload 480p HLS at the
-    /// anchor first (picture + server audio restart at
-    /// anchor, subtitle recovery not held by original
-    /// buffering), upgrade after landing. Returns true
-    /// when the seek was handled by the reload.
-    private func beginOriginalRemoteSeek480(
-        target: Double, playing: Bool) -> Bool {
-        guard useVLC, isServerItem(item),
-              effectiveQuality == "original",
-              isRemoteLink else { return false }
-        let prior = effectiveQuality
-        current = target
-        enterSeek480Preview(prior: prior)
-        vlcEngine.noteSeekRecovery480(anchor: target)
-        AppLog.write("player", "original remote seek480 first anchor=\(String(format: "%.1f", target)) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) tier=\(RemoteAdaptive.shared.currentTier.key) playing=\(playing)")
-        announce("正在恢复画面 · 480p")
-        reloadPictureQuality("480", playing: playing)
-        return true
     }
     /// Switch selection mid-playback: "auto" or a manual
     /// tier. Picture reloads only when the RESOLVED tier
@@ -6711,10 +6372,6 @@ struct LivePlayerView: View {
             closeOptionPanel(); return
         }
         let before = effectiveQuality
-        seekPreviewUpgradeWork?.cancel()
-        seekPreviewUpgradeWork = nil
-        seekPreviewQuality = nil
-        seekPreviewRestoreQuality = nil
         playerQuality = quality
         if quality == "auto" { maybeStartAutoNetTest() }
         closeOptionPanel()
@@ -6765,13 +6422,8 @@ struct LivePlayerView: View {
         if abrCandidate == target { abrCandidateCount += 1 }
         else { abrCandidate = target; abrCandidateCount = 1 }
         if tgtIdx > curIdx {
-            // Leaving 原画 below 25Mbps is immediate:
-            // waiting two ABR ticks is exactly the stall
-            // Scott saw at 9.7Mbps. Other downgrades keep
-            // the 2-tick confirmation.
-            if effectiveQuality == "original" {
-                apply(target, "original-below-25mbps")
-            } else if abrCandidateCount >= 2, since > 20 {
+            // Downgrade: 2 consecutive ticks (20s).
+            if abrCandidateCount >= 2, since > 20 {
                 apply(target, "throughput-downgrade")
             }
         } else {
@@ -6807,7 +6459,7 @@ struct LivePlayerView: View {
             if let rec = UserDefaults.standard.string(
                 forKey: "netTestRecommendedQuality"),
                Self.qualityTiers.contains(rec) {
-                storedRecommendedQuality = rec
+                recommendedQuality = rec
             }
             guard playerQuality == "auto", !qualityLocked,
                   item.rel == relKey,
@@ -7005,105 +6657,6 @@ struct LivePlayerView: View {
                                  y: aspectScale.height * pinchZoom)
                     .offset(pinchOffset)
                     .allowsHitTesting(false)
-                if pictureCoverShown {
-                    // Recovery cover: same cover blurred +
-                    // dark frosted backdrop, foreground
-                    // cover aspectFit at original ratio,
-                    // centred and small -- never stretched,
-                    // never cropped, never full-screen
-                    // poster (build 86 ratio feedback).
-                    // Card follows picture orientation:
-                    // landscape video -> wide card,
-                    // portrait -> tall card.
-                    let coverImg = pictureCoverImage
-                        ?? detailCoverImage
-                    let landscape = proxy.size.width
-                        > proxy.size.height
-                    let cardW = min(proxy.size.width * 0.62,
-                                    landscape ? 340 : 240)
-                    let cardH = min(proxy.size.height * 0.52,
-                                    landscape ? 220 : 340)
-                    ZStack {
-                        Color.black.opacity(0.45)
-                        if let img = coverImg {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: proxy.size.width,
-                                       height: proxy.size.height)
-                                .clipped()
-                                .blur(radius: 36)
-                                .opacity(0.55)
-                        }
-                        VStack(spacing: 12) {
-                            if let img = coverImg {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(maxWidth: cardW - 32,
-                                           maxHeight: cardH)
-                                    .clipShape(RoundedRectangle(
-                                        cornerRadius: 14,
-                                        style: .continuous))
-                            }
-                            if pictureCoverFailed {
-                                Text("画面恢复失败")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.white)
-                                HStack(spacing: 10) {
-                                    Button("重试") {
-                                        pictureCoverFailed = false
-                                        vlcEngine.retryPictureCoverRecovery()
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(Color(red: 1, green: 0.62, blue: 0.04))
-                                    Button("切 480p") {
-                                        pictureCoverFailed = false
-                                        current = max(pictureCoverAnchor, 0.5)
-                                        seekAnchorFrom = current
-                                        seekAnchorTarget = current
-                                        if isServerItem(item) {
-                                            playerQuality = "480"
-                                            announce("已切 480p 恢复画面")
-                                            reloadPictureQuality("480")
-                                        } else {
-                                            vlcEngine.retryPictureCoverRecovery()
-                                        }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .tint(.white)
-                                }
-                                .font(.footnote.weight(.semibold))
-                            } else {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .progressViewStyle(.circular)
-                                        .tint(.white)
-                                        .scaleEffect(0.85)
-                                    Text("正在恢复画面…")
-                                        .font(.footnote)
-                                        .foregroundColor(.white)
-                                }
-                            }
-                        }
-                        .padding(16)
-                        .frame(maxWidth: cardW)
-                        .background(.ultraThinMaterial.opacity(0.92),
-                                    in: RoundedRectangle(
-                                        cornerRadius: 24,
-                                        style: .continuous))
-                        .overlay(RoundedRectangle(
-                            cornerRadius: 24, style: .continuous)
-                            .stroke(.white.opacity(0.14),
-                                    lineWidth: 1))
-                        .shadow(color: .black.opacity(0.35),
-                                radius: 18, y: 8)
-                    }
-                    .frame(width: proxy.size.width,
-                           height: proxy.size.height)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                }
             } else if let player {
                 PlayerLayerView(player: player).ignoresSafeArea()
                     .scaleEffect(x: aspectScale.width * pinchZoom,
@@ -7279,31 +6832,6 @@ struct LivePlayerView: View {
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
             }
-            if pictureStalled, effectiveQuality == "original",
-               isServerItem(item) {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 10) {
-                        Text("原画卡顿，字幕已暂停推进")
-                            .font(.footnote).foregroundColor(.white)
-                        Button("切 \(stallDowngradeQuality)p") {
-                            tapHaptic()
-                            pictureStalled = false
-                            switchQuality(stallDowngradeQuality)
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Color(red: 0.96, green: 0.71, blue: 0.01),
-                                    in: Capsule())
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(.black.opacity(PlayerChrome.overlayOpacity),
-                                in: Capsule())
-                    .padding(.bottom, bottomInset + PlayerChrome.errorBottom + 44)
-                }
-                .ignoresSafeArea(.container, edges: .bottom)
-            }
             if photoResolvingIndex != nil {
                 VStack {
                     Spacer()
@@ -7423,20 +6951,25 @@ struct LivePlayerView: View {
                 HStack(spacing: 0) {
                     if seekFeedbackForward { Spacer(minLength: 0) }
                     ZStack {
-                        VStack(spacing: 2) {
+                        Ellipse()
+                            .fill(.white.opacity(0.16))
+                            .frame(width: proxy.size.width * 0.66,
+                                   height: UIScreen.main.bounds.height * 0.92)
+                            .offset(x: seekFeedbackForward
+                                    ? proxy.size.width * 0.16
+                                    : -proxy.size.width * 0.16)
+                        VStack(spacing: 4) {
                             Text(seekFeedbackForward
                                  ? "+\(seekFeedbackTotal)秒"
                                  : "-\(seekFeedbackTotal)秒")
-                                .font(.system(size: 22, weight: .bold))
+                                .font(.system(size: 34, weight: .bold))
                             Text(fmt(seekFeedbackTarget))
                                 .font(.subheadline.weight(.medium))
                                 .opacity(0.85)
                         }
                         .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.black.opacity(0.45),
-                                    in: Capsule())
+                        .shadow(color: .black.opacity(0.45),
+                                radius: 6, y: 1)
                     }
                     .frame(width: proxy.size.width / 2)
                     .clipped()
@@ -7677,9 +7210,9 @@ struct LivePlayerView: View {
                     // subtitle stays low, unoccluded.
                     VStack(spacing: isLandscape ? 4 : 8) {
                         HStack {
-                            Text(fmt(displayCurrent)).font(.subheadline.monospacedDigit())
+                            Text(fmt(current)).font(.subheadline.monospacedDigit())
                             Spacer()
-                            Text("-" + fmt(max(duration - displayCurrent, 0))).font(.subheadline.monospacedDigit())
+                            Text("-" + fmt(max(duration - current, 0))).font(.subheadline.monospacedDigit())
                         }
                         .foregroundColor(.white.opacity(0.85))
                         scrubBar
@@ -8605,8 +8138,7 @@ struct LivePlayerView: View {
             HStack(spacing: 12) {
                 if let icon {
                     Image(systemName: icon).font(.title3)
-                        .foregroundColor(destructive ? .red
-                                         : checked ? AppTheme.accent
+                        .foregroundColor(checked ? .white
                                          : .primary)
                         .frame(width: 26)
                 }
@@ -8626,7 +8158,7 @@ struct LivePlayerView: View {
                 if checked {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundColor(AppTheme.accent)
+                        .foregroundColor(.white)
                 }
                 if chevron {
                     Image(systemName: "chevron.right")
@@ -9803,15 +9335,6 @@ struct LivePlayerView: View {
                 .font(.footnote).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            // 备注 (Scott 2026-12-26: 写进视频文件
-            // comment/description 元数据, 服务端写 MP4 tags)
-            detailEditLabel("备注（写入视频文件）")
-            TextField("备注（可清空）", text: $detailRemark)
-                .textInputAutocapitalization(.never)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(Color.secondary.opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 10))
             // 封面
             detailEditLabel("封面")
             HStack(alignment: .top, spacing: 12) {
@@ -10444,7 +9967,6 @@ struct LivePlayerView: View {
               studioName: cur.name || '',
               studioRegion: cur.region,
               actors: (v.actors || []).slice(),
-              remark: v.remark || '',
               actorCandidates: actors,
               studioCandidates: studios,
               tagPool: (typeof allVideoTags === 'function'
@@ -10474,7 +9996,6 @@ struct LivePlayerView: View {
                 detailTagPool = payload.tagPool
                 detailHasCover = payload.hasCover
                 detailEditActors = payload.actors
-                detailRemark = payload.remark ?? ""
                 detailActorInput = ""
                 if !["count", "name", "rating"]
                     .contains(detailActorSort) {
@@ -12031,10 +11552,6 @@ struct LivePlayerView: View {
         // below illegal in this escaping closure.
         let engine = vlcEngine
         vlcEngine.onClock = { [weak engine] vlcTime, vlcDuration, vlcPlaying in
-            // Duration bound for every clock consumer:
-            // invalid readings are rejected downstream.
-            correctedClock.setDuration(vlcDuration)
-            engine?.subtitleAudioBox.setClockDuration(vlcDuration)
             // Build 43: vlcTime is VLCEngine tick's
             // guard-corrected position; republish it for
             // the display gate / pacing / FFmpeg
@@ -12043,34 +11560,9 @@ struct LivePlayerView: View {
             // staleness fallback covers a stopped tick).
             // Re-assert the FFmpeg provider too: load()
             // rewires it to the raw clock on every load.
-            if let anchor = seekAnchorTarget {
-                let landed = vlcTime.isFinite && (
-                    seekAnchorFrom <= anchor
-                        ? vlcTime >= anchor - 2
-                        : vlcTime <= anchor + 2)
-                if landed {
-                    seekAnchorTarget = nil
-                    AppLog.write("player",
-                        "seek anchor landed target=\(String(format: "%.1f", anchor)) vlc=\(String(format: "%.1f", vlcTime))")
-                    scheduleSeekPreviewUpgrade()
-                    correctedClock.update(
-                        corrected: vlcTime,
-                        playing: vlcPlaying,
-                        rate: Double(
-                            engine?.player.rate ?? 1))
-                } else {
-                    // Frozen at the stopped target:
-                    // progress, labels and subtitle
-                    // pacing all resume from here.
-                    correctedClock.update(
-                        corrected: anchor, playing: false,
-                        rate: 1)
-                }
-            } else {
-                correctedClock.update(
-                    corrected: vlcTime, playing: vlcPlaying,
-                    rate: Double(engine?.player.rate ?? 1))
-            }
+            correctedClock.update(
+                corrected: vlcTime, playing: vlcPlaying,
+                rate: Double(engine?.player.rate ?? 1))
             if let engine {
                 engine.ffmpegAudio.clockProvider =
                     controller.clockProvider
@@ -12100,108 +11592,8 @@ struct LivePlayerView: View {
             }
             guard engine?.avUnsupported == true, !scrubbing,
                   !vlcFallbackToAV else { return }
-            if let anchor = seekAnchorTarget {
-                current = anchor
-            } else if vlcTime.isFinite, vlcTime >= 0,
-                      vlcDuration <= 0
-                        || vlcTime <= vlcDuration
-                            + max(2, vlcDuration * 0.005) {
-                current = max(vlcTime, 0)
-            }
-            // UI play/pause mirrors USER intent, never
-            // VLC's transient .playing-while-buffering:
-            // the tick used to flip isPlaying back true
-            // after a pause tap, so pause looked dead
-            // and every tap re-paused (build 83).
-            isPlaying = engine?.userWantsPlaying ?? vlcPlaying
-        }
-        vlcEngine.onPictureCover = { shown, at in
-            pictureCoverShown = shown
-            pictureCoverAnchor = at
-            if !shown { pictureCoverFailed = false }
-            if shown, let rel = item.rel {
-                pictureCoverImage = nil
-                if let url = PersistentImageCache.shared
-                    .cachedCoverURL(rel: rel),
-                   let img = UIImage(
-                    contentsOfFile: url.path) {
-                    pictureCoverImage = img
-                } else {
-                    Task {
-                        if let url = await PersistentImageCache
-                            .shared.ensureCoverCached(rel: rel),
-                           let img = UIImage(
-                            contentsOfFile: url.path) {
-                            pictureCoverImage = img
-                        }
-                    }
-                }
-            }
-            AppLog.write("player", "picture cover shown=\(shown) at=\(String(format: "%.1f", at))")
-        }
-        vlcEngine.onPictureCoverFailed = { failed, at in
-            pictureCoverFailed = failed
-            pictureCoverAnchor = at
-            if failed {
-                AppLog.write("player", "picture cover failed UI at=\(String(format: "%.1f", at))")
-            }
-        }
-        vlcEngine.onPictureStall = { stalled, at in
-            pictureStalled = stalled
-            if stalled {
-                stallHintAt = Date()
-                AppLog.write("player", "picture stall hint at=\(String(format: "%.1f", at))")
-            }
-        }
-        // Engine stall recovery: a seek-position mismatch
-        // still forces 480p first (position truth before
-        // quality), but a plain/true freeze during 原画
-        // playback downgrades by bandwidth -- 9.7Mbps ->
-        // 1080p, >=2.4Mbps -> 720p, below -> 480p -- and
-        // repeated stalls keep walking down one tier.
-        // Playback resumes from the stall anchor;
-        // subtitles share it via reloadPicture's
-        // pacing/audio restart.
-        vlcEngine.onStallAutoDowngrade = { at, reason in
-            guard useVLC, isServerItem(item) else { return false }
-            current = max(at, 0.5)
-            seekAnchorFrom = current
-            seekAnchorTarget = current
-            let prior = effectiveQuality
-            let target = reason == "seek-mismatch"
-                ? "480" : stallDowngradeQuality
-            let curIdx = Self.qualityTiers
-                .firstIndex(of: prior) ?? 0
-            let targetIdx = Self.qualityTiers
-                .firstIndex(of: target) ?? 3
-            if curIdx < targetIdx {
-                let mbps = RemoteAdaptive.shared
-                    .abrSnapshot.mbps
-                AppLog.write("player", "stall auto-downgrade \(prior) -> \(target) reason=\(reason) mbps=\(String(format: "%.2f", mbps)) netTestMbps=\(String(format: "%.2f", storedNetTestDownloadMbps)) at=\(String(format: "%.1f", at)) locked=\(qualityLocked)")
-                if reason == "seek-mismatch" {
-                    enterSeek480Preview(prior: prior)
-                } else {
-                    enterQualityPreview(target: target,
-                                        prior: prior)
-                }
-                announce("画面卡顿，已自动切 \(target)p")
-                reloadPictureQuality(target)
-                if qualityLocked {
-                    scheduleSeekPreviewUpgrade()
-                }
-                // Finite downgrade ladder: if 1080p/720p
-                // freezes again, allow the next tier down
-                // instead of the once-per-anchor record
-                // trapping playback on a stalled tier.
-                if target != "480" {
-                    vlcEngine.allowNextStallDowngrade()
-                }
-            } else {
-                AppLog.write("player", "stall auto-rebuild tier=\(prior) at=\(String(format: "%.1f", at)) reason=\(reason)")
-                announce("画面卡顿，正在恢复播放")
-                reloadPictureQuality(prior)
-            }
-            return true
+            if vlcTime.isFinite { current = vlcTime }
+            isPlaying = vlcPlaying
         }
         vlcEngine.onFailed = {
             // AVPlayer cannot open this format at all: falling
@@ -12242,19 +11634,7 @@ struct LivePlayerView: View {
             if useVLC && !vlcFallbackToAV { return }
             // Never fight the slider while scrubbing.
             if !scrubbing {
-                if let anchor = seekAnchorTarget {
-                    let landed = seekAnchorFrom <= anchor
-                        ? t.seconds >= anchor - 2
-                        : t.seconds <= anchor + 2
-                    if landed {
-                        seekAnchorTarget = nil
-                        current = max(t.seconds, 0)
-                    } else {
-                        current = anchor
-                    }
-                } else {
-                    current = max(t.seconds, 0)
-                }
+                current = t.seconds
                 isPlaying = p.rate > 0
                 if t.seconds > 0.1 {
                     RemoteAdaptive.shared.markFirstFrame()
@@ -12306,11 +11686,6 @@ struct LivePlayerView: View {
             resolvePhotoItem(at: index)
             return
         }
-        pictureStalled = false
-        seekPreviewUpgradeWork?.cancel()
-        seekPreviewUpgradeWork = nil
-        seekPreviewQuality = nil
-        seekPreviewRestoreQuality = nil
         // Build 83 (Scott): manual language pick survives
         // swipe/episode change for the whole player session
         // (log 2026-12-25: manual ja lost on swipe, probe
@@ -12324,7 +11699,6 @@ struct LivePlayerView: View {
         lastSent = ""
         let cache = PlayerPrecacheManager.shared
         let resume = cache.stopPosition(for: it.url)
-        seekAnchorTarget = nil
         current = resume; scrubValue = resume; duration = 0; resolution = ""
         videoPixelSize = .zero
         vlcFallbackToAV = false; playbackError = ""; lastItemStatusLog = ""
@@ -12614,8 +11988,8 @@ struct LivePlayerView: View {
     /// dragging, endScrub on release.
     private var scrubBar: some View {
         GeometryReader { geo in
-            let total = max(scrubbing && scrubDuration > 0 ? scrubDuration : duration, 1)
-            let value = min(max(displayCurrent, 0), total)
+            let total = max(duration, 1)
+            let value = min(max(scrubbing ? scrubValue : current, 0), total)
             let fraction = CGFloat(value / total)
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.3))
@@ -12645,7 +12019,7 @@ struct LivePlayerView: View {
         .frame(height: PlayerChrome.minTouchTarget)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
-        .accessibilityValue("\(fmt(displayCurrent))，共 \(fmt(duration))")
+        .accessibilityValue("\(fmt(scrubbing ? scrubValue : current))，共 \(fmt(duration))")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: jump(by: Double(seekForwardSeconds))
@@ -12668,10 +12042,6 @@ struct LivePlayerView: View {
             AppLog.write("subtitle", "scrub begin deduped (same target <600ms, recognizer kept)")
         }
         scrubbing = true
-        seekAnchorTarget = nil
-        seekAnchorFrom = current
-        scrubSessionActive = true
-        scrubDuration = max(duration, current, 1)
         previewSeekWork?.cancel(); previewSeekWork = nil
         lastPreviewSeek = .distantPast
         lastPreviewSeekTarget = current
@@ -12776,26 +12146,8 @@ struct LivePlayerView: View {
         }
     }
     private func endScrub() {
-        // Release fires once per drag/jump session:
-        // duplicate onEnded / jump re-entry must not
-        // issue a second full seek at the same target.
-        guard scrubSessionActive else {
-            AppLog.write("player", "seek end ignored reason=no-active-scrub-session target=\(String(format: "%.1f", scrubValue))")
-            return
-        }
-        scrubSessionActive = false
         previewSeekWork?.cancel(); previewSeekWork = nil
         scrubbing = false
-        // Jump path: current is still the pre-jump
-        // position. Scrub path: preview already moved
-        // current to the thumb, keep beginScrub's from.
-        if abs(current - scrubValue) > 0.05 {
-            seekAnchorFrom = current
-        }
-        seekAnchorTarget = max(scrubValue, 0.5)
-        current = seekAnchorTarget ?? scrubValue
-        AppLog.write("player",
-            "seek anchor set target=\(String(format: "%.1f", seekAnchorTarget ?? 0)) from=\(String(format: "%.1f", seekAnchorFrom))")
         vlcEngine.alignmentSuspended = false
         // Dragging to exactly 0 stalls VLC at time 0 (user log
         // 2026-12-22); land at 0.5s.
@@ -12821,16 +12173,16 @@ struct LivePlayerView: View {
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the
             // picture clock actually advances from the target.
-            if beginOriginalRemoteSeek480(
-                target: scrubValue,
-                playing: wasPlayingBeforeScrub) {
-                // 480p reload handled picture + audio
-                // anchor; upgrade after landing/stable.
-            } else {
-                // HLS transcode seek stays in-playlist;
-                // original LAN seek stays in-file.
+            if transcodeActive {
+                // HLS transcode (protocol 0.5): seek inside
+                // the playlist; the server generates the
+                // target segment on demand. No stream
+                // restart, clock stays on the original
+                // timeline (fixes 拖动卡壳 jump loop).
                 vlcEngine.seek(to: scrubValue,
                                resumePlaying: wasPlayingBeforeScrub)
+            } else {
+                vlcEngine.seek(to: scrubValue, resumePlaying: wasPlayingBeforeScrub)
             }
             // Restart recognition at the new position: pre-seek PCM
             // in the box is cleared by applyTranslation's stop().
@@ -12933,8 +12285,6 @@ struct LivePlayerView: View {
         wasPlayingBeforeScrub = useVLC
             ? vlcEngine.userWantsPlaying : (player?.rate ?? 0) > 0
         wasSubtitleEnabledBeforeScrub = controller.enabled
-        scrubSessionActive = true
-        scrubDuration = max(duration, target, 1)
         scrubValue = target
         seekFeedbackSeq += 1
         let seq = seekFeedbackSeq
@@ -12958,8 +12308,6 @@ struct LivePlayerView: View {
                 }
             }
         }
-        vlcEngine.suppressCoverUntil =
-            Date().addingTimeInterval(3)
         AppLog.write("player", "jump delta=\(Int(delta)) from=\(String(format: "%.1f", current)) target=\(String(format: "%.1f", target))")
         endScrub()
     }
@@ -13053,7 +12401,6 @@ struct LivePlayerView: View {
         player?.pause()
         vlcEngine.stop()
         isPlaying = false
-        seekAnchorTarget = nil
         current = 0; scrubValue = 0; duration = 0
         showControls = true
         AppLog.write("player",
@@ -13137,22 +12484,10 @@ struct LivePlayerView: View {
         if useVLC {
             // Single engine: only VLC plays/pauses; AV stays
             // paused+muted so the two never sound together.
-            // Toggle from user INTENT (engine), not the
-            // isPlaying mirror: during a stall VLC still
-            // reports playing and the mirror lagged, so
-            // pause taps re-paused instead of toggling.
             player.pause(); player.isMuted = true; player.volume = 0
-            let target = scrubbing ? !wasPlayingBeforeScrub
-                : !vlcEngine.userWantsPlaying
-            if scrubbing { wasPlayingBeforeScrub = target }
+            let target = !isPlaying
             _isPlaying.wrappedValue = target
-            // Mid-drag: only record intent for release;
-            // playing now would fight preview seeks.
-            // Pause still applies immediately.
-            if !scrubbing || !target {
-                vlcEngine.setUserPlaying(target)
-            }
-            AppLog.write("player", "toggle play target=\(target) scrubbing=\(scrubbing) stalled=\(pictureStalled)")
+            vlcEngine.setUserPlaying(target)
             return
         }
         if player.rate > 0 {
@@ -13510,8 +12845,6 @@ struct LivePlayerView: View {
         detailSaving = true
         detailEditMsg = "保存中…"
         let actors = detailEditActors
-        let remark = detailRemark.trimmingCharacters(
-            in: .whitespacesAndNewlines)
         let manual = detailStudio
             .trimmingCharacters(in: .whitespaces)
         let studio = manual.isEmpty
@@ -13524,7 +12857,7 @@ struct LivePlayerView: View {
                headers: {'Content-Type': 'application/json'},
                body: JSON.stringify({rel: rel,
                  studio: {name: studio, region: region},
-                 actors: actors, remark: remark})});
+                 actors: actors})});
             const d = await r.json().catch(() => null);
             if (!r.ok || !d || !d.ok) {
               return JSON.stringify({ok: false,
@@ -13542,8 +12875,7 @@ struct LivePlayerView: View {
             do {
                 let out = try await bridge.eval(js, arguments: [
                     "rel": rel, "studio": studio,
-                    "region": region, "actors": actors,
-                    "remark": remark])
+                    "region": region, "actors": actors])
                 let result = out.data(using: .utf8).flatMap {
                     try? JSONDecoder().decode(
                         DetailEditSaveResult.self, from: $0)

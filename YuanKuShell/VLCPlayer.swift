@@ -17,7 +17,7 @@ import Darwin
 /// of the picture after seeks). Recognizer prewarm retained.
 /// AVPlayer remains only as a fallback if VLC fails to open.
 final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
-    private(set) var player = VLCMediaPlayer()
+    let player = VLCMediaPlayer()
     /// VLCKit 4 owns the AVPictureInPictureController; it hands us
     /// this window controller through the drawable's
     /// pictureInPictureReady block once the video output exists.
@@ -136,201 +136,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// the UI clock is fed from VLC via onClock.
     var avUnsupported = false
     var onClock: ((Double, Double, Bool) -> Void)?
-    /// Picture clock frozen while user wants playback
-    /// (buffering stall): UI hint + subtitle hold.
-    var onPictureStall: ((Bool, Double) -> Void)?
-    /// Picture frozen: view auto-downgrades by bandwidth
-    /// at this anchor (原画 at 9.7Mbps -> 1080p,
-    /// >=2.4Mbps -> 720p, below -> 480p), or rebuilds
-    /// media at the same tier when already at the floor.
-    /// (anchor, reason) -> handled by view (server item).
-    /// Only "seek-mismatch" forces 480p, because position
-    /// truth comes before quality there; "true-freeze"
-    /// and "black-downgrade" use the bandwidth ladder.
-    var onStallAutoDowngrade: ((Double, String) -> Bool)?
-    /// Drag/reload black-screen cover (build 85: seek
-    /// landed, stall reload, raw clock 0, picture black
-    /// until downgrade). View keeps last frame/cover
-    /// over the drawable until first frame confirms.
-    var onPictureCover: ((Bool, Double) -> Void)?
-    /// Cover exceeded its 8s hard cap: view stops the
-    /// spinner and shows retry / switch-480 actions.
-    var onPictureCoverFailed: ((Bool, Double) -> Void)?
-    private(set) var pictureCoverNeeded = false
-    private(set) var pictureCoverFailed = false
-    private var pictureCoverSince = Date.distantPast
-    private var pictureCoverAnchor: Double = 0
-    private var blackRecoveryStage = 0
-    private var blackRecoveryAt = Date.distantPast
-    /// Build 87 rollback of the build 85/86 aggressive
-    /// recovery (log 2026-12-25 22:09-22:10: seek landed
-    /// at 233.8/398.3, raw clock pinned on the anchor
-    /// while state=.playing and subtitle audio ran
-    /// ahead; stall watchdog still reloaded, downgraded,
-    /// rebuilt and re-covered the same anchor in a loop,
-    /// so recovery itself became the stutter).
-    /// Rules now: 8s grace after seek/landing with no
-    /// stall judgement or recovery; .playing with audio
-    /// advancing is never a stall; raw pinned on the
-    /// anchor while .playing never reloads; one recovery
-    /// reload per anchor episode, ladder never cycles.
-    private var seekGraceUntil = Date.distantPast
-    private var recoveryReloadAnchor: Double?
-    private var recoveryReloadAt = Date.distantPast
-    private var firstFrameConfirmTicks = 0
-    private var lastRawClock: Double = -1
-    private var lastRawAdvanceAt = Date.distantPast
-    var suppressCoverUntil = Date.distantPast
-    func beginPictureCover(anchor: Double, reason: String) {
-        // Double-tap jump: no cover (Scott 2026-12-25).
-        if reason != "retry", Date() < suppressCoverUntil {
-            AppLog.write("player", "picture cover suppressed reason=jump anchor=\(String(format: "%.1f", anchor))")
-            return
-        }
-        // Cover only for a genuinely black / buffering
-        // picture. If VLC already has a sized picture at
-        // the anchor (playing, or paused on the preview
-        // frame), covering it only flickers and arms the
-        // recovery ladder against a healthy picture.
-        let rawNow = Double(player.time.intValue) / 1000
-        let sizeOK = player.videoSize.width > 0
-            && player.videoSize.height > 0
-        let picturePresent = sizeOK && isBoundedClock(rawNow)
-            && abs(rawNow - anchor) <= 8
-            && player.state != .opening
-            && player.state != .error
-            && player.state != .stopped
-            && player.state != .stopping
-        if picturePresent, reason != "retry" {
-            AppLog.write("player", "picture cover suppressed reason=\(reason) anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state))")
-            return
-        }
-        // Same anchor keeps the original deadline and
-        // ladder stage even across cover off/on, so
-        // reload -> cover -> reload cannot cycle the
-        // ladder (build 86 loop). Only a different
-        // anchor, a stale episode, or manual retry
-        // starts fresh.
-        let newEpisode = reason == "retry"
-            || abs(anchor - pictureCoverAnchor) > 2
-            || Date().timeIntervalSince(pictureCoverSince) > 30
-        if newEpisode {
-            pictureCoverSince = Date()
-            blackRecoveryStage = 0
-            blackRecoveryAt = Date()
-            pictureCoverFailed = false
-            onPictureCoverFailed?(false, anchor)
-        }
-        pictureCoverNeeded = true
-        pictureCoverAnchor = anchor
-        firstFrameConfirmTicks = 0
-        // Backward seeks: raw clock is below the old
-        // high-water mark, so advance detection must
-        // restart or rawFresh never becomes true. The
-        // advance timestamp starts now, not distantPast:
-        // frozenSec took max() against it and reported
-        // absurd freezes (75s) that armed recovery.
-        lastRawClock = -1
-        lastRawAdvanceAt = Date()
-        onPictureCover?(true, anchor)
-        AppLog.write("player", "picture cover on reason=\(reason) anchor=\(String(format: "%.1f", anchor))")
-    }
-    /// One recovery reload per anchor episode (60s):
-    /// stall reload, black rebuild and downgrade all
-    /// count, so they cannot take turns reloading the
-    /// same anchor. Manual retry clears the record.
-    private func recoveryReloadAllowed(anchor: Double) -> Bool {
-        guard let used = recoveryReloadAnchor,
-              abs(used - anchor) <= 2,
-              Date().timeIntervalSince(recoveryReloadAt) < 60
-        else { return true }
-        return false
-    }
-    private func recordRecoveryReload(anchor: Double) {
-        recoveryReloadAnchor = anchor
-        recoveryReloadAt = Date()
-    }
-    /// View already reloaded 480p for this seek anchor
-    /// (original remote drag preview): mismatch watchdog
-    /// must not reload the same anchor a second time.
-    func noteSeekRecovery480(anchor: Double) {
-        recordRecoveryReload(anchor: anchor)
-    }
-    /// A bandwidth downgrade landed on 1080p/720p: if
-    /// that tier freezes again, the finite ladder must be
-    /// allowed one more step down (720p/480p) rather than
-    /// being trapped by the once-per-anchor record. The
-    /// view only calls this when a lower tier remains,
-    /// and the next trigger still needs a fresh >8s
-    /// freeze after the seek grace, so it cannot cycle.
-    func allowNextStallDowngrade() {
-        recoveryReloadAnchor = nil
-    }
-    private func endPictureCover(reason: String) {
-        guard pictureCoverNeeded else { return }
-        pictureCoverNeeded = false
-        pictureCoverFailed = false
-        // Ladder stage deliberately NOT reset here:
-        // same-anchor cover off/on must not re-arm the
-        // recovery ladder (build 86 loop).
-        onPictureCoverFailed?(false, pictureCoverAnchor)
-        onPictureCover?(false, pictureCoverAnchor)
-        AppLog.write("player", "picture cover off reason=\(reason) anchor=\(String(format: "%.1f", pictureCoverAnchor))")
-    }
-    /// Manual retry from the failed-cover card:
-    /// fresh 8s episode, rebuild player + reload at
-    /// the same anchor, subtitles re-anchor via
-    /// reloadPicture.
-    func retryPictureCoverRecovery() {
-        let anchor = pictureCoverAnchor
-        recoveryReloadAnchor = nil
-        recordRecoveryReload(anchor: anchor)
-        seekGraceUntil = Date().addingTimeInterval(8)
-        pictureCoverNeeded = false
-        beginPictureCover(anchor: anchor, reason: "retry")
-        userPlaying = true
-        pendingPlaying = true
-        rebuildMediaPlayer(reason: "cover-retry")
-        if let url = currentURL {
-            reloadPicture(url: url, startTime: anchor,
-                          playing: true,
-                          audioStreamTemplate: audioStreamTemplate,
-                          seekRecovery: true)
-        } else {
-            player.play()
-        }
-        AppLog.write("player", "picture cover manual retry anchor=\(String(format: "%.1f", anchor))")
-    }
-    /// Rebind drawable host + video view without
-    /// touching media (black vout after reload).
-    func rebindDrawable(reason: String) {
-        applyDrawableSelection()
-        let active = (player.drawable as? VLCBaseDrawable) ?? pipDrawable
-        if let host = active.hostView ?? pipDrawable.hostView ?? plainDrawable.hostView {
-            active.hostView = nil
-            active.hostView = host
-        }
-        active.attachPendingVideoView()
-        AppLog.write("player", "vlc drawable rebind reason=\(reason)")
-    }
-    /// Rebuild VLCMediaPlayer itself (first-frame
-    /// timeout): old vout can stay black across media
-    /// reloads; a fresh player + drawable rebind is
-    /// the last local recovery before downgrade.
-    private func rebuildMediaPlayer(reason: String) {
-        let old = player
-        old.stop()
-        let fresh = VLCMediaPlayer()
-        fresh.delegate = self
-        player = fresh
-        applyDrawableSelection()
-        rebindDrawable(reason: reason)
-        AppLog.write("player", "vlc mediaPlayer rebuilt reason=\(reason)")
-    }
-    private(set) var pictureStalled = false
-    private var pauseCount = 0
-    private var seekCount = 0
-    private var stallCount = 0
     /// VLC never started after watchdog reloads: view falls back
     /// to the AVPlayer picture instead of a black screen (4K).
     var onFailed: (() -> Void)?
@@ -381,17 +186,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var seekTarget: Double?
     private var seekArmedAt = Date.distantPast
     private var seekStage = 0
-    private var seekStartClock: Double?
-    private var seekFirstClock: Double?
-    private var seekRecoveryDone = false
-    private var lastSeekLandedAt = Date.distantPast
-    private var lastSeekLandedTarget: Double?
-    private var stallRecoveryAnchor: Double?
-    private var stallRecoveryStage = 0
-    private var stallRecoveryAt = Date.distantPast
-    /// Seek target preserved across a user pause: watchdog
-    /// is cancelled while paused, re-armed on resume.
-    private var pausedSeekTarget: Double?
     /// Build 46: logged once per seek when the tick has to
     /// re-assert play because VLC landed paused after a scrub
     /// release that should have resumed playback.
@@ -463,95 +257,21 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// the stream at the new startSec (debounced).
     private var audioStreamTemplate: String?
     private var restartSubtitleAudio: ((Double) -> Void)?
-    /// Monotonic subtitle-audio start generation: every
-    /// seek/switch/catch-up restart supersedes all older
-    /// starts, retries and ready callbacks (same URL or
-    /// not), so a stale stream can never revive.
-    private var subtitleAudioGeneration = 0
-    private var audioRestartScheduleGeneration = 0
-    /// Last media duration VLC reported sanely; the bound
-    /// every clock/startSec must respect (build 84 log:
-    /// raw clock 6186.7s on a 1567s video poisoned
-    /// pacing catch-up and server-audio startSec).
-    private var trustedDuration: Double = 0
-    private var lastInvalidClockLogAt = Date.distantPast
-    private var lastInvalidCorrectionAt = Date.distantPast
-    private func durationBound() -> Double {
-        let media = Double(player.media?.length.intValue ?? 0) / 1000
-        if media.isFinite, media > 0 { trustedDuration = media }
-        return trustedDuration
-    }
-    private func clockTolerance() -> Double {
-        max(2, durationBound() * 0.005)
-    }
-    private func isBoundedClock(_ value: Double) -> Bool {
-        guard value.isFinite, value >= 0 else { return false }
-        let duration = durationBound()
-        return duration <= 0 || value <= duration + clockTolerance()
-    }
-    private func clampedTrusted(_ value: Double) -> Double {
-        guard value.isFinite else { return 0 }
-        let duration = durationBound()
-        return min(max(value, 0), duration > 0 ? duration : value)
-    }
-    private func invalidClockFallback() -> Double {
-        clampedTrusted(expectedSeekTarget ?? seekTarget
-            ?? pausedSeekTarget ?? lastSeekLandedTarget
-            ?? lastGoodPosition ?? pendingTime)
-    }
-    /// The only clock subtitle pacing / FFmpeg may read:
-    /// raw VLC time when bounded, else the seek anchor.
-    func currentTrustedClock() -> Double {
-        let raw = Double(player.time.intValue) / 1000
-        return isBoundedClock(raw) ? raw : invalidClockFallback()
-    }
-    private func validatedAudioTarget(_ seconds: Double,
-                                      why: String,
-                                      allowJump: Bool = false) -> Double {
-        if isBoundedClock(seconds) {
-            // Giant jump from every trusted anchor (and not
-            // an authorized seek/reload) is invalid even
-            // when duration is not known yet.
-            if !allowJump {
-                let fallback = invalidClockFallback()
-                let authorized = [expectedSeekTarget, seekTarget,
-                                  pausedSeekTarget,
-                                  lastSeekLandedTarget]
-                    .compactMap { $0 }
-                    .contains { abs($0 - seconds) <= 30 }
-                if abs(seconds - fallback) > 30, !authorized {
-                    AppLog.write("player", "subtitle audio target rejected why=\(why) requested=\(String(format: "%.1f", seconds)) fallback=\(String(format: "%.1f", fallback)) reason=giant-jump")
-                    return fallback
-                }
-            }
-            let duration = durationBound()
-            return duration > 0 ? min(seconds, duration) : seconds
-        }
-        let fallback = invalidClockFallback()
-        AppLog.write("player", "subtitle audio target rejected why=\(why) requested=\(String(format: "%.1f", seconds)) duration=\(String(format: "%.1f", durationBound())) using=\(String(format: "%.1f", fallback))")
-        return fallback
-    }
     /// Build 83: external restart request (language-switch
     /// watchdog / pacing catch-up) at the picture clock.
     func restartSubtitleAudioNow(at seconds: Double) {
         guard !fallbackStopped else { return }
-        scheduleAudioStreamRestart(
-            to: validatedAudioTarget(seconds, why: "restart-now"))
+        scheduleAudioStreamRestart(to: max(seconds, 0))
     }
     private var audioStreamRestartWork: DispatchWorkItem?
     private func scheduleAudioStreamRestart(to seconds: Double) {
-        let target = validatedAudioTarget(seconds, why: "schedule")
-        audioRestartScheduleGeneration += 1
-        let scheduleGen = audioRestartScheduleGeneration
         audioStreamRestartWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.fallbackStopped,
-                  scheduleGen == self.audioRestartScheduleGeneration
-            else { return }
-            self.restartSubtitleAudio?(target)
+            guard let self, !self.fallbackStopped else { return }
+            self.restartSubtitleAudio?(seconds)
         }
         audioStreamRestartWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05,
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4,
                                       execute: work)
     }
     /// First raw clock seen inside the current expected
@@ -594,52 +314,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// unauthorized jump was just corrected.
     private func checkPositionDiscontinuity(rawNow: Double,
                                             now: Date) -> Double {
-        // Invalid-clock gate FIRST (build 84 log): negative,
-        // beyond-duration (+tolerance) or single-tick giant
-        // jumps never enter UI / pacing / catch-up /
-        // server-audio startSec, whatever window (loading,
-        // expected seek, transcode, stopped) is active.
-        // The seek anchor is reported instead and the
-        // picture is seeked back to it (throttled).
-        if !fallbackStopped, !isBoundedClock(rawNow) {
-            let fallback = invalidClockFallback()
-            if now.timeIntervalSince(lastInvalidClockLogAt) > 2 {
-                lastInvalidClockLogAt = now
-                AppLog.write("player", "vlc invalid clock rejected raw=\(String(format: "%.1f", rawNow)) duration=\(String(format: "%.1f", durationBound())) using=\(String(format: "%.1f", fallback)) state=\(Self.stateName(player.state))")
-            }
-            if userPlaying, currentURL != nil,
-               now.timeIntervalSince(lastInvalidCorrectionAt) > 2 {
-                lastInvalidCorrectionAt = now
-                player.time = VLCTime(
-                    int: Int32(max(fallback, 0.5) * 1000))
-                player.play()
-                markExpectedSeek(to: max(fallback, 0.5),
-                                 grace: 10, correction: true)
-            }
-            return fallback
-        }
         guard !fallbackStopped,
-              rawNow.isFinite, rawNow >= 0 else {
-            return invalidClockFallback()
-        }
+              rawNow.isFinite, rawNow >= 0 else { return rawNow }
         // 切集/重载加载中 (build 42 audit): the clock still
         // belongs to the previous media (or nothing yet);
         // pass it through untouched -- never correct it
         // against the old anchor, never move the anchor.
         // sync()/load() (re)mark the expected target for
         // the new media around this window.
-        if loadingURL != nil {
-            // Loading pass-through is for the previous
-            // media's sane clock only; a giant reading is
-            // invalid even here.
-            return abs(rawNow - pendingTime) > 30
-                && abs(rawNow - (lastGoodPosition ?? pendingTime)) > 30
-                ? invalidClockFallback() : rawNow
-        }
-        guard currentURL != nil else {
-            return abs(rawNow - pendingTime) > 30
-                ? invalidClockFallback() : rawNow
-        }
+        if loadingURL != nil { return rawNow }
+        guard currentURL != nil else { return rawNow }
         // 片尾归零/停止/出错 (build 42 audit): at end of
         // media VLC stops and its clock resets to 0;
         // correcting that "jump" seeks back to the end,
@@ -702,31 +386,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 return rawNow
             }
             if now < expectedSeekUntil {
-                // Bounded but nowhere near the target or the
-                // pre-seek origin: a giant jump inside the
-                // grace window is still an invalid clock,
-                // not travelling (build 84: drag to 0.5,
-                // raw 6186.7 on a 1567s video). Report the
-                // anchor; never let it reach pacing.
-                let origin = seekStartClock ?? lastGoodPosition ?? target
-                // Reload placeholder raw~0 heading to a
-                // far target is travelling, not invalid
-                // (build 85: repeated raw=0 rejections +
-                // grace extension dragged recovery past
-                // 12s). Report the anchor frozen; black-
-                // screen recovery owns the timeout.
-                if rawNow <= 1, target > 6 {
-                    return target
-                }
-                if abs(rawNow - target) > 30,
-                   abs(rawNow - origin) > 30 {
-                    if now.timeIntervalSince(lastInvalidClockLogAt) > 2 {
-                        lastInvalidClockLogAt = now
-                        AppLog.write("player", "vlc invalid clock rejected raw=\(String(format: "%.1f", rawNow)) target=\(String(format: "%.1f", target)) origin=\(String(format: "%.1f", origin)) duration=\(String(format: "%.1f", durationBound()))")
-                    }
-                    return target + sinceMark
-                        * Double(max(pendingRate, 0))
-                }
                 // Still travelling/buffering toward the
                 // target: do not update the sane anchor,
                 // do not correct. A correction reports the
@@ -761,17 +420,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // cap applies from there and a missed seek is
             // accepted as soon as the clock advances).
             let pausedSeek = player.state == .paused && !userPlaying
-            // Raw~0 far-target reload: grace caps at 3s,
-            // not 12/60s -- black-screen recovery
-            // (rebind/rebuild/downgrade) takes over.
-            if rawNow <= 1, target > 6, sinceMark > 3,
-               userPlaying {
-                if !expectedSeekExtensionLogged {
-                    expectedSeekExtensionLogged = true
-                    AppLog.write("player", "vlc reload raw0 grace capped target=\(String(format: "%.1f", target)) sinceMarkSec=\(String(format: "%.1f", sinceMark)); black recovery owns timeout")
-                }
-                return target
-            }
             let notYetLanded = player.state == .opening
                 || (rawNow <= 1 && target > 6)
                 || !expectedSeekClockMoved
@@ -819,13 +467,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // those streams (that loop was the 卡壳).
         let isTranscodeStream = currentURL?.path.contains("/api/hls/")
             == true || currentURL?.path.contains("/api/transcode") == true
-            // Build 78 loopback HLS prefetch proxy playlist
-            // (original-tier Range proxy keeps the strict
-            // original clock rules, not the transcode ones).
-            || (currentURL?.host == "127.0.0.1"
-                && currentURL?.path.hasSuffix(".m3u8") == true)
-        if abs(delta) <= 5 || alignmentSuspended
-            || (isTranscodeStream && abs(delta) <= 30) {
+            // Build 78 loopback HLS prefetch proxy playlist.
+            || currentURL?.host == "127.0.0.1"
+        if abs(delta) <= 5 || alignmentSuspended || isTranscodeStream {
             // Natural advance / buffering / scrubbing
             // (preview seeks mark expected targets, this
             // is only a belt-and-braces accept).
@@ -837,7 +481,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         jumpCorrections = jumpCorrections.filter {
             now.timeIntervalSince($0) < 60
         }
-        if jumpCorrections.count >= 5, abs(delta) <= 30 {
+        if jumpCorrections.count >= 5 {
             AppLog.write("player", "vlc position jump NOT corrected (5 corrections in 60s, accepting) expected=\(String(format: "%.1f", expected)) actual=\(String(format: "%.1f", rawNow)) delta=\(String(format: "%.1f", delta))")
             lastGoodPosition = rawNow
             lastGoodAt = now
@@ -899,8 +543,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if currentURL != url {
             if loadingURL == url { return } // cookie fetch in flight
             loadingURL = url
-            trustedDuration = 0
-            subtitleAudioBox.setClockDuration(0)
             retries = 0
             failedNotified = false
             stallNudgeCount = 0
@@ -957,11 +599,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// so recognition/PTS handling is the build-33 path.
     func reloadPicture(url: URL, startTime: Double,
                        playing: Bool,
-                       audioStreamTemplate: String? = nil,
-                       seekRecovery: Bool = false) {
+                       audioStreamTemplate: String? = nil) {
         guard !fallbackStopped else { return }
-        let seconds = max(
-            validatedAudioTarget(startTime, why: "reload", allowJump: true), 0.5)
+        let seconds = max(startTime, 0.5)
         pendingTime = seconds
         pendingPlaying = playing
         userPlaying = playing
@@ -969,14 +609,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                      seekBoost: true)
         subtitleAudioBox.buffering = true
         seekTarget = seconds
-        pausedSeekTarget = nil
-        seekStartClock = Double(player.time.intValue) / 1000
-        seekFirstClock = nil
-        seekRecoveryDone = seekRecovery
         markExpectedSeek(to: seconds, grace: 12,
                          reportTarget: true)
-        seekGraceUntil = Date().addingTimeInterval(8)
-        beginPictureCover(anchor: seconds, reason: "reload")
         seekArmedAt = Date(); seekStage = 0
         seekResumeLogged = false
         lastClockValue = -1
@@ -1005,21 +639,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             media.addOption(":start-time=\(Int(seconds))")
         }
         applyDrawableSelection()
-        rebindDrawable(reason: "reload")
         player.media = media
         player.rate = pendingRate
         player.audio?.isMuted = false
         player.audio?.volume = 100
         loadedAt = Date()
         lastSeekAt = Date()
-        lastRawClock = -1
-        lastRawAdvanceAt = Date()
         lastVlcTime = 0
         lastVlcAdvanceAt = .distantPast
-        if playing { player.play() } else {
-            player.pause()
-            subtitleAudioBox.setPictureHeld(true)
-        }
+        if playing { player.play() } else { player.pause() }
         // Always: pendingSeek survives FFmpeg still opening.
         latestFFmpegSeekTarget = seconds
         if audioStreamTemplate != nil {
@@ -1043,45 +671,19 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         userPlaying = playing
         pendingPlaying = playing
         isHoldingAV = false
-        if playing {
-            subtitleAudioBox.setPictureHeld(false)
-            // Re-arm a seek interrupted by pause; watchdog
-            // clock starts at resume, not at the seek.
-            if seekTarget == nil, let target = pausedSeekTarget {
-                seekTarget = target
-                pausedSeekTarget = nil
-                seekArmedAt = Date(); seekStage = 0
-                seekFirstClock = nil
-                lastClockAdvanceAt = Date()
-                AppLog.write("player", "vlc seek watchdog re-armed after pause target=\(String(format: "%.1f", target))")
-            } else if seekTarget != nil {
-                seekArmedAt = Date(); seekStage = 0
-                lastClockAdvanceAt = Date()
-            }
-            if !player.isPlaying { player.play() }
-            avSetPlaying?(true, pendingRate)
-            AppLog.write("player", "vlc user play state=\(Self.stateName(player.state)) seekTarget=\(seekTarget.map { String(format: "%.1f", $0) } ?? "none")")
-        } else {
-            // Pause must win immediately over stall/seek
-            // recovery: cancel watchdog + pending audio
-            // restart, hold pacing/subtitle clock, and
-            // never let tick nudge play while paused.
-            pauseCount += 1
-            if let target = seekTarget { pausedSeekTarget = target }
-            seekTarget = nil; seekStage = 0
-            audioStreamRestartWork?.cancel()
-            audioStreamRestartWork = nil
-            if pictureStalled {
-                pictureStalled = false
-                onPictureStall?(false, currentTrustedClock())
-            }
-            subtitleAudioBox.setPictureHeld(true)
-            player.pause()
-            avSetPlaying?(false, pendingRate)
-            AppLog.write("player", "vlc user pause count=\(pauseCount) state=\(Self.stateName(player.state)) cancelledSeekTarget=\(pausedSeekTarget.map { String(format: "%.1f", $0) } ?? "none") stallCount=\(stallCount)")
+        // Seek made while paused: the stall watchdog clock starts
+        // when playback actually resumes, not at the seek.
+        if playing, seekTarget != nil {
+            seekArmedAt = Date(); seekStage = 0
+            lastClockAdvanceAt = Date()
         }
-        pipController?.invalidatePlaybackState()
+        if playing {
+            if !player.isPlaying { player.play() }
+        } else {
+            player.pause()
+        }
     }
+
     private func ensureTimer() {
         guard timer == nil else { return }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -1102,7 +704,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // Seeking to exactly 0 stalls VLC at time 0 (playing
         // state, clock never advances, subtitles held future;
         // user log 2026-12-22). Land at 0.5s instead.
-        let seconds = max(validatedAudioTarget(seconds, why: "seek", allowJump: true), 0.5)
+        let seconds = max(seconds, 0.5)
         pendingTime = seconds
         // Re-anchor PCM pacing at the target and buffer from now:
         // sout will race ahead into its cache, pacing holds that
@@ -1110,14 +712,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         subtitleAudioBox.resetPacing(baseTime: max(seconds, 0), seekBoost: true)
         subtitleAudioBox.buffering = true
         seekTarget = max(seconds, 0)
-        pausedSeekTarget = nil
-        seekStartClock = Double(player.time.intValue) / 1000
-        seekFirstClock = nil
-        seekRecoveryDone = false
-        seekCount += 1
         markExpectedSeek(to: seconds, grace: 10)
-        seekGraceUntil = Date().addingTimeInterval(8)
-        beginPictureCover(anchor: seconds, reason: "seek")
         seekArmedAt = Date()
         seekStage = 0
         seekResumeLogged = false
@@ -1130,10 +725,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         player.time = VLCTime(int: Int32(max(seconds, 0) * 1000))
         // Re-assert AFTER issuing the seek: play() sent before
         // it can be dropped by the seek landing paused.
-        if userPlaying { player.play() } else {
-            player.pause()
-            subtitleAudioBox.setPictureHeld(true)
-        }
+        if userPlaying { player.play() } else { player.pause() }
         // FFmpeg pipeline seeks independently (generation +
         // av_seek_frame on its own thread); it does not wait
         // for the picture to land.
@@ -1147,7 +739,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             ffmpegAudio.seek(to: max(seconds, 0))
         }
         lastSeekAt = Date()
-        AppLog.write("player", "vlc seek count=\(seekCount) target=\(String(format: "%.1f", seconds)) from=\(String(format: "%.1f", seekStartClock ?? -1)) state=\(Self.stateName(player.state))")
+        AppLog.write("player", "vlc seek target=\(String(format: "%.1f", seconds)) state=\(Self.stateName(player.state))")
     }
     /// Scrub preview seek (build 33): move the picture only
     /// while the user drags. Playback is already paused by
@@ -1162,11 +754,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func previewSeek(to seconds: Double) {
         guard !fallbackStopped else { return }
         let seconds = max(seconds, 0.5)
-        // Old preview seeks cannot be cancelled inside
-        // VLC; dedupe near-identical targets so a drag
-        // does not queue a seek storm behind buffering.
-        if abs(seconds - pendingTime) < 0.5,
-           Date().timeIntervalSince(lastSeekAt) < 0.3 { return }
         pendingTime = seconds
         markExpectedSeek(to: seconds, grace: 10)
         lastSeekAt = Date()
@@ -1346,11 +933,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip play")
     }
     func pipPause() {
-        setUserPlaying(false)
+        userPlaying = false
+        pendingPlaying = false
+        isHoldingAV = false
+        player.pause()
+        pipController?.invalidatePlaybackState()
         AppLog.write("player", "vlc pip pause")
     }
     func pipSeek(by offsetMs: Int64, completion: @escaping () -> Void) {
-        let target = max(currentTrustedClock() + Double(offsetMs) / 1000, 0)
+        let target = max(Double(player.time.intValue) / 1000 + Double(offsetMs) / 1000, 0)
         seek(to: target)
         pipController?.invalidatePlaybackState()
         AppLog.write("player", "vlc pip seek offsetMs=\(offsetMs) target=\(String(format: "%.1f", target))")
@@ -1368,337 +959,30 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // unauthorized jump is seeked back before the UI
         // clock / stall watchdog ever see the jumped
         // position as truth.
-        let rawNow = Double(player.time.intValue) / 1000
         let vlcNow = checkPositionDiscontinuity(
-            rawNow: rawNow, now: Date())
-        // Raw-clock advance is first-frame truth, but
-        // build 86 cover could spin forever when
-        // videoSize stayed 0, raw was offset from the
-        // anchor (transcode clock), or a backward seek
-        // left raw below its old high-water mark.
-        // Any one credible signal confirms the frame:
-        // near-anchor advancing raw, OR real videoSize
-        // with advancing raw, OR size+near+playing.
-        let rawBounded = isBoundedClock(rawNow)
-        let rawAdvancing = rawBounded
-            && rawNow > lastRawClock + 0.03
-        if rawAdvancing {
-            lastRawClock = rawNow
-            lastRawAdvanceAt = Date()
-        } else if rawBounded, lastRawClock < 0 {
-            lastRawClock = rawNow
-        }
-        // Build 87 log 22:47:34: seek anchor 16.7, raw
-        // stayed 255.5 (paused preview position), expected
-        // grace extended and cover only failed at cap8 --
-        // 16s after the drag. A bounded raw clock >10s
-        // from the seek anchor and not travelling toward
-        // it is a missed seek, not buffering: reload
-        // transcode 480p at the anchor immediately (1.2s
-        // confirmation, once per anchor), whatever the
-        // seek grace / paused state says.
-        let tickNow0 = Date()
-        if !alignmentSuspended, rawBounded, rawNow > 1,
-           let anchor = seekTarget ?? pausedSeekTarget,
-           abs(rawNow - anchor) > 10,
-           tickNow0.timeIntervalSince(seekArmedAt) >= 1.2,
-           recoveryReloadAllowed(anchor: anchor) {
-            let startRaw = seekStartClock ?? rawNow
-            let travelling = abs(rawNow - anchor)
-                < abs(startRaw - anchor) - 2
-            let openingWait = player.state == .opening
-                && tickNow0.timeIntervalSince(seekArmedAt) < 3
-            if !travelling, !openingWait {
-                recordRecoveryReload(anchor: anchor)
-                AppLog.write("player", "vlc seek mismatch reload480 anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(seekArmedAt)))")
-                seekGraceUntil = tickNow0.addingTimeInterval(8)
-                if onStallAutoDowngrade?(anchor,
-                                         "seek-mismatch") != true,
-                   let url = currentURL {
-                    reloadPicture(url: url, startTime: anchor,
-                                  playing: userPlaying,
-                                  audioStreamTemplate: audioStreamTemplate,
-                                  seekRecovery: true)
-                }
-                return
-            }
-        }
-        // True freeze must not be masked by stall
-        // suppression (build 87 log 22:48:18: raw pinned
-        // 16.7 frozenSec=8.2, suppressed as
-        // playing-raw-at-anchor while audio advanced;
-        // picture only moved at 22:48:22). Raw not
-        // advancing >8s while the user wants playback --
-        // whether subtitle audio is advancing or not --
-        // is a genuinely stuck picture (e.g. 原画 on a
-        // 9.7Mbps link): downgrade by bandwidth in the
-        // view (1080p/720p/480p), once per anchor episode
-        // with a finite ladder for repeat stalls. The
-        // build-86 loop is still prevented by the 8s
-        // threshold + seek grace (not 2.5s reloads).
-        if userPlaying, !alignmentSuspended, rawBounded,
-           player.state == .playing
-            || player.state == .opening,
-           tickNow0.timeIntervalSince(lastRawAdvanceAt) > 8,
-           tickNow0.timeIntervalSince(loadedAt) > 8,
-           tickNow0 >= seekGraceUntil.addingTimeInterval(-0.5) {
-            let anchor = max(rawNow, 0.5)
-            let duration0 = Double(player.media?.length.intValue ?? 0) / 1000
-            if !(duration0 > 0 && rawNow >= duration0 - 0.5),
-               recoveryReloadAllowed(anchor: anchor) {
-                recordRecoveryReload(anchor: anchor)
-                AppLog.write("player", "vlc true freeze downgrade anchor=\(String(format: "%.1f", anchor)) rawFrozenSec=\(String(format: "%.1f", tickNow0.timeIntervalSince(lastRawAdvanceAt))) audioAdvancing=\(subtitleAudioBox.audioAdvancingRecently(within: 5))")
-                seekGraceUntil = tickNow0.addingTimeInterval(8)
-                if onStallAutoDowngrade?(anchor,
-                                         "true-freeze") != true,
-                   let url = currentURL {
-                    reloadPicture(url: url, startTime: anchor,
-                                  playing: true,
-                                  audioStreamTemplate: audioStreamTemplate,
-                                  seekRecovery: true)
-                }
-                return
-            }
-        }
-        if pictureCoverNeeded {
-            let coverAge = Date().timeIntervalSince(
-                pictureCoverSince)
-            let nearAnchor = abs(rawNow - pictureCoverAnchor) <= 8
-                || (pictureCoverAnchor < 8 && rawNow <= 16)
-            let sizeOK = player.videoSize.width > 0
-                && player.videoSize.height > 0
-            let rawFresh = Date().timeIntervalSince(
-                lastRawAdvanceAt) < 1.0
-            let playingState = player.state == .playing
-                || player.state == .paused
-            let frameCredible = rawBounded && (
-                (nearAnchor && (rawAdvancing || rawFresh
-                    || !userPlaying))
-                || (sizeOK && rawAdvancing)
-                || (sizeOK && nearAnchor && playingState))
-            if frameCredible {
-                firstFrameConfirmTicks += 1
-                // After 3s one credible tick is enough;
-                // strict 2-tick + size + near + fresh was
-                // the never-dismiss path.
-                if firstFrameConfirmTicks >= 2 || coverAge > 3 {
-                    endPictureCover(reason: "first-frame-confirmed")
-                }
-            } else {
-                firstFrameConfirmTicks = 0
-            }
-            // Recovery ladder, rolled back (build 87):
-            // it does not run during the 8s seek grace,
-            // and never against a .playing picture whose
-            // audio/subtitles are advancing or whose raw
-            // clock merely sits on the anchor -- that was
-            // the build 86 reload/downgrade/rebuild loop.
-            // Ladder age counts from grace end so stages
-            // do not all fire at once when grace expires.
-            // Each stage once per anchor episode.
-            let ladderNow = Date()
-            let inSeekGrace = ladderNow < seekGraceUntil
-            let audioAdvancing = subtitleAudioBox
-                .audioAdvancingRecently(within: 5)
-            let rawAtAnchor = abs(rawNow - pictureCoverAnchor) <= 2
-            let rawFrozenSec = ladderNow
-                .timeIntervalSince(lastRawAdvanceAt)
-            let healthyPlaying = player.state == .playing
-                && rawFrozenSec <= 8
-                && (audioAdvancing || rawAtAnchor)
-            let ladderAge = ladderNow.timeIntervalSince(
-                max(pictureCoverSince, seekGraceUntil))
-            if pictureCoverNeeded, !pictureCoverFailed,
-               !alignmentSuspended, !inSeekGrace,
-               !healthyPlaying {
-                let anchor = pictureCoverAnchor
-                if ladderAge >= 8 {
-                    pictureCoverFailed = true
-                    blackRecoveryStage = 4
-                    AppLog.write("player", "picture cover failed cap8s anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) size=\(Int(player.videoSize.width))x\(Int(player.videoSize.height))")
-                    onPictureCoverFailed?(true, anchor)
-                } else if userPlaying, ladderAge >= 4.5,
-                          blackRecoveryStage < 3 {
-                    blackRecoveryStage = 3
-                    blackRecoveryAt = Date()
-                    guard recoveryReloadAllowed(anchor: anchor) else {
-                        AppLog.write("player", "black screen recovery suppressed reason=one-reload-per-anchor anchor=\(String(format: "%.1f", anchor))")
-                        return
-                    }
-                    recordRecoveryReload(anchor: anchor)
-                    AppLog.write("player", "black screen recovery stage=3 downgrade anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
-                    if onStallAutoDowngrade?(anchor,
-                                             "black-downgrade") == true {
-                        return
-                    }
-                    rebuildMediaPlayer(reason: "black-downgrade-fallback")
-                    if let url = currentURL {
-                        reloadPicture(url: url, startTime: anchor,
-                                      playing: true,
-                                      audioStreamTemplate: audioStreamTemplate,
-                                      seekRecovery: true)
-                        return
-                    }
-                } else if userPlaying, ladderAge >= 3,
-                          blackRecoveryStage < 2 {
-                    blackRecoveryStage = 2
-                    blackRecoveryAt = Date()
-                    guard recoveryReloadAllowed(anchor: anchor) else {
-                        AppLog.write("player", "black screen recovery suppressed reason=one-reload-per-anchor anchor=\(String(format: "%.1f", anchor))")
-                        return
-                    }
-                    recordRecoveryReload(anchor: anchor)
-                    AppLog.write("player", "black screen recovery stage=2 rebuild anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
-                    rebuildMediaPlayer(reason: "black-timeout")
-                    if let url = currentURL {
-                        reloadPicture(url: url, startTime: anchor,
-                                      playing: true,
-                                      audioStreamTemplate: audioStreamTemplate,
-                                      seekRecovery: true)
-                        return
-                    }
-                } else if userPlaying, ladderAge >= 1.5,
-                          blackRecoveryStage < 1 {
-                    blackRecoveryStage = 1
-                    blackRecoveryAt = Date()
-                    AppLog.write("player", "black screen recovery stage=1 rebind anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) age=\(String(format: "%.1f", coverAge))")
-                    rebindDrawable(reason: "black-1.5s")
-                    player.play()
-                }
-            }
-        }
+            rawNow: Double(player.time.intValue) / 1000, now: Date())
         let vlcDuration = Double(player.media?.length.intValue ?? 0) / 1000
-        // Clock-advance tracking first: VLC can report
-        // .playing while its clock is frozen buffering
-        // (build 83 original stall, subtitles walked on
-        // and pause looked dead). Effective playing =
-        // user intent + clock actually advancing; the
-        // corrected subtitle clock and pacing hold on
-        // a frozen picture instead of extrapolating.
-        let tickNow = Date()
+        onClock?(vlcNow, vlcDuration,
+                 player.state == .playing || player.isPlaying)
+        // Clock-advance tracking + seek/stall watchdog (v1.0.8).
+        // The old watchdog only fired near 0s, so a seek landing
+        // stuck at e.g. 137s buffered forever with subtitles
+        // running ahead. Runs in single-engine mode too.
         if vlcNow > lastClockValue + 0.05 {
             lastClockValue = vlcNow
-            lastClockAdvanceAt = tickNow
+            lastClockAdvanceAt = Date()
         }
-        // Scrub/pause time is not a picture freeze: without
-        // this the first post-drag tick reported frozenSec
-        // 8.3s and recovery waited on a stale clock.
-        if alignmentSuspended || !userPlaying {
-            lastClockAdvanceAt = tickNow
-            lastClockValue = vlcNow
-        }
-        var frozenSec = tickNow.timeIntervalSince(lastClockAdvanceAt)
-        if pictureCoverNeeded || seekTarget != nil {
-            frozenSec = max(frozenSec,
-                tickNow.timeIntervalSince(lastRawAdvanceAt))
-        }
-        let nearEnd = vlcDuration > 0 && vlcNow >= vlcDuration - 0.5
-        // Build 87 rollback: no stall judgement during
-        // the 8s seek grace, and never while VLC is
-        // .playing with audio/subtitles advancing --
-        // raw clock pinned on the seek anchor is a VLC
-        // reporting quirk on this link, not a freeze
-        // (build 86 log 233.8/398.3: pacing content ran
-        // ~10s ahead while recovery kept reloading).
-        let inSeekGrace = tickNow < seekGraceUntil
-        let audioAdvancing = subtitleAudioBox
-            .audioAdvancingRecently(within: 5)
-        let playingWithAudio = player.state == .playing
-            && audioAdvancing
-        let stalledNow = userPlaying && !alignmentSuspended
-            && !nearEnd && frozenSec > 2.5
-            && !inSeekGrace && !playingWithAudio
-            && (player.state == .playing || player.state == .opening)
-            && tickNow.timeIntervalSince(loadedAt) > 2.5
-        if stalledNow != pictureStalled {
-            pictureStalled = stalledNow
-            // During cover/black recovery the server-
-            // audio timeline is already at the anchor;
-            // holding pacing only delays subtitle
-            // recovery past 3s. Hold only for a plain
-            // stall with no recovery in flight.
-            subtitleAudioBox.setPictureHeld(
-                stalledNow && !pictureCoverNeeded)
-            if stalledNow {
-                stallCount += 1
-                AppLog.write("player", "vlc picture stall start count=\(stallCount) vlc=\(String(format: "%.1f", vlcNow)) frozenSec=\(String(format: "%.1f", frozenSec)) state=\(Self.stateName(player.state)) seekTarget=\(seekTarget.map { String(format: "%.1f", $0) } ?? "none")")
-            } else {
-                AppLog.write("player", "vlc picture stall end count=\(stallCount) vlc=\(String(format: "%.1f", vlcNow))")
-            }
-            onPictureStall?(stalledNow, vlcNow)
-            if stalledNow, userPlaying, !alignmentSuspended,
-               tickNow.timeIntervalSince(lastSeekLandedAt) < 20,
-               let landedTarget = lastSeekLandedTarget {
-                // Build 87 rollback: raw clock pinned on
-                // the anchor while state=.playing NEVER
-                // reloads (hint + subtitle hold only).
-                // A genuine non-playing freeze gets ONE
-                // recovery reload per anchor episode --
-                // no stage-2 downgrade taking a second
-                // turn at the same anchor.
-                let rawAtAnchor = abs(rawNow - landedTarget) <= 2
-                if player.state == .playing {
-                    AppLog.write("player", "vlc stall recovery suppressed reason=playing\(rawAtAnchor ? "-raw-at-anchor" : "") target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec))")
-                } else if !recoveryReloadAllowed(anchor: landedTarget) {
-                    AppLog.write("player", "vlc stall recovery suppressed reason=one-reload-per-anchor target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec))")
-                } else {
-                    stallRecoveryAnchor = landedTarget
-                    stallRecoveryStage = 1
-                    stallRecoveryAt = tickNow
-                    recordRecoveryReload(anchor: landedTarget)
-                    AppLog.write("player", "vlc stall recovery reload target=\(String(format: "%.1f", landedTarget)) frozenSec=\(String(format: "%.1f", frozenSec)) stallCount=\(stallCount)")
-                    if let url = currentURL {
-                        reloadPicture(
-                            url: url, startTime: landedTarget,
-                            playing: true,
-                            audioStreamTemplate: audioStreamTemplate,
-                            seekRecovery: true)
-                        return
-                    }
-                }
-            }
-            if !stalledNow,
-               tickNow.timeIntervalSince(stallRecoveryAt) > 30 {
-                stallRecoveryAnchor = nil
-                stallRecoveryStage = 0
-            }
-        }
-        let pictureAdvancing = userPlaying
-            && (player.state == .playing || player.isPlaying)
-            && frozenSec < 1.0
-        onClock?(vlcNow, vlcDuration, pictureAdvancing)
         if userPlaying, !alignmentSuspended {
             let now = Date()
             if let target = seekTarget {
                 let elapsed = now.timeIntervalSince(seekArmedAt)
-                if seekFirstClock == nil { seekFirstClock = vlcNow }
-                let seekClockMoved = abs(vlcNow - (seekFirstClock ?? vlcNow)) > 0.2
-                let nearTarget = rawNow >= target - 2
-                    && rawNow <= target + elapsed
-                        * Double(max(pendingRate, 0)) + 6
-                    && isBoundedClock(rawNow)
-                // Landed = near target and (clock moving,
-                // or settled there >2s buffering). The old
-                // rule required advancing past target+0.3
-                // in .playing, so a seek that landed and
-                // buffered at the target was misread as
-                // stuck and re-seeked/gave up (build 83).
-                if nearTarget, elapsed > 0.8,
-                   seekClockMoved || elapsed > 2 {
+                if vlcNow > target + 0.3,
+                   vlcNow <= target + elapsed
+                       * Double(max(pendingRate, 0)) + 6,
+                   elapsed > 0.8,
+                   player.state == .playing {
                     AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
                     seekTarget = nil; seekStage = 0
-                    lastSeekLandedAt = now
-                    lastSeekLandedTarget = target
-                    // At least 8s grace after landing:
-                    // no stall judgement / recovery while
-                    // VLC's raw clock settles on the anchor.
-                    seekGraceUntil = max(seekGraceUntil,
-                                         now.addingTimeInterval(8))
-                    // Freeze clock starts at landing, so a
-                    // landed-then-frozen picture triggers
-                    // stall recovery at 2.5s, not 8s.
-                    lastClockValue = vlcNow
-                    lastClockAdvanceAt = now
                 } else if elapsed > 0.35, player.state == .paused {
                     // Build 46: seek landed paused although the
                     // user wants playback (scrub release). The
@@ -1711,11 +995,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         seekResumeLogged = true
                         AppLog.write("player", "vlc seek resume play target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
                     }
-                } else if seekStage == 0,
-                          abs(vlcNow - target) > 30,
-                          (elapsed > 4 && seekClockMoved
-                           && abs(vlcNow - (seekStartClock ?? vlcNow)) > 1.5)
-                          || elapsed > 10 {
+                } else if elapsed > 4, seekStage == 0,
+                          abs(vlcNow - target) > 30 {
                     // HLS reload ignored :start-time and is
                     // playing from playlist start: seek now
                     // instead of nudging (build 79).
@@ -1738,29 +1019,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     lastSeekAt = now
                     AppLog.write("player", "vlc seek stall re-seek target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state))")
                 } else if elapsed > 16, seekStage == 2 {
-                    // Timeout recovery, once per seek: a
-                    // far/original seek still not landed
-                    // reloads the picture at the target
-                    // (start-time) instead of giving up on
-                    // a frozen clock. Near-target buffering
-                    // just waits under the stall hold.
-                    if !seekRecoveryDone, abs(vlcNow - target) > 5,
-                       let url = currentURL,
-                       !url.path.contains("/api/hls/") {
-                        seekRecoveryDone = true
-                        seekStage = 0
-                        seekArmedAt = now
-                        seekFirstClock = nil
-                        AppLog.write("player", "vlc seek timeout recovery reload target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed)) seekCount=\(seekCount) stallCount=\(stallCount)")
-                        reloadPicture(url: url, startTime: target,
-                                      playing: true,
-                                      audioStreamTemplate: audioStreamTemplate,
-                                      seekRecovery: true)
-                    } else {
-                        seekStage = 3
-                        seekTarget = nil
-                        AppLog.write("player", "vlc seek stall gave up target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) seekCount=\(seekCount) stallCount=\(stallCount)")
-                    }
+                    seekStage = 3
+                    seekTarget = nil
+                    AppLog.write("player", "vlc seek stall gave up target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state))")
                 }
             } else if currentURL != nil,
                       now.timeIntervalSince(lastClockAdvanceAt) > 5,
@@ -2115,8 +1376,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.player.audio?.volume = 100
             self.loadedAt = Date()
             self.lastSeekAt = Date()
-            self.lastRawClock = -1
-            self.lastRawAdvanceAt = Date()
             self.lastVlcTime = 0
             self.lastVlcAdvanceAt = Date()
             // Re-arm the load window from actual play
@@ -2137,11 +1396,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // unauthenticated, returns the login page, and
             // FFmpeg open fails with invalid data (log
             // 2026-12-25 15:14, cookies=0).
-            let isTranscodePicture = url.path.contains("/api/hls/")
+            let isTranscodePicture = (audioURL != nil && audioURL != url)
+                || url.path.contains("/api/hls/")
                 || url.path.contains("/api/transcode")
                 || url.lastPathComponent == "index.m3u8"
-                || (url.host == "127.0.0.1"
-                    && !url.path.hasPrefix("/original."))
+                || url.host == "127.0.0.1"
             var audioCookies = cookies
             if let audioURL, audioURL.host != url.host {
                 audioCookies = Self.cookieCache[audioURL.host ?? ""]
@@ -2160,7 +1419,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
             guard self.currentURL == url, !self.fallbackStopped else { return }
             self.ffmpegAudio.clockProvider = { [weak self] in
-                self?.currentTrustedClock()
+                guard let self else { return nil }
+                let t = Double(self.player.time.intValue) / 1000.0
+                return t >= 0 ? t : nil
             }
             self.ffmpegAudio.playingProvider = { [weak self] in
                 self?.userPlaying ?? false
@@ -2181,29 +1442,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // to original-file FFmpeg (never sout picture
             // reload for server items).
             var streamFellBack = false
-            var startFFmpeg: ((Int, Int?) -> Void)!
-            startFFmpeg = { [weak self] attempt, inheritedGen in
+            var startFFmpeg: ((Int) -> Void)!
+            startFFmpeg = { [weak self] attempt in
                 guard let self else { return }
-                // Strict generation: a fresh start supersedes
-                // every older start/retry/ready callback;
-                // retries inherit their generation only.
-                let audioGen: Int
-                if let inheritedGen {
-                    guard inheritedGen == self.subtitleAudioGeneration
-                    else {
-                        AppLog.write("player", "subtitle audio stale retry dropped gen=\(inheritedGen) current=\(self.subtitleAudioGeneration)")
-                        return
-                    }
-                    audioGen = inheritedGen
-                } else {
-                    self.subtitleAudioGeneration += 1
-                    audioGen = self.subtitleAudioGeneration
-                    self.ffmpegAudio.stop()
-                }
-                let target = self.validatedAudioTarget(
-                    self.latestFFmpegSeekTarget ?? startAt,
-                    why: "start")
-                self.latestFFmpegSeekTarget = target
+                let target = self.latestFFmpegSeekTarget ?? startAt
                 let openStart = Date()
                 var streamURL: URL?
                 if !streamFellBack, let template = self.audioStreamTemplate {
@@ -2211,9 +1453,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         of: "__STARTSEC__",
                         with: String(format: "%.1f", max(target, 0))))
                 }
-                SubtitleAudioPriority.note(seconds: 4)
                 AppLog.write("player",
-                    "subtitle audio start source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) attempt=\(attempt) gen=\(audioGen)")
+                    "subtitle audio start source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) attempt=\(attempt)")
                 self.ffmpegAudio.start(
                     url: streamURL ?? audioURL ?? url,
                     headers: headers,
@@ -2223,12 +1464,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 ) { [weak self] ok in
                     Task { @MainActor in
                         guard let self, self.currentURL == url,
-                              !self.fallbackStopped,
-                              audioGen == self.subtitleAudioGeneration
-                        else {
-                            AppLog.write("player", "subtitle audio stale ready dropped gen=\(audioGen)")
-                            return
-                        }
+                              !self.fallbackStopped else { return }
                         self.ffmpegActive = ok
                         AppLog.write("player",
                             "subtitle audio source=\(streamURL != nil ? "server-audio" : "original-file") ok=\(ok) openMs=\(Int(Date().timeIntervalSince(openStart) * 1000)) attempt=\(attempt)")
@@ -2242,12 +1478,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                     deadline: .now() + Double(attempt + 1)) { [weak self] in
                                     guard let self, self.currentURL == url,
                                           !self.fallbackStopped else { return }
-                                    startFFmpeg(attempt + 1, audioGen)
+                                    startFFmpeg(attempt + 1)
                                 }
                             } else {
                                 streamFellBack = true
                                 AppLog.write("player", "subtitle audio server-audio failed, fallback original-file")
-                                startFFmpeg(0, audioGen)
+                                startFFmpeg(0)
                             }
                             return
                         }
@@ -2281,7 +1517,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                         }
                                         guard self.currentURL == url,
                                               !self.fallbackStopped else { return }
-                                        startFFmpeg(attempt + 1, audioGen)
+                                        startFFmpeg(attempt + 1)
                                     }
                                 }
                             } else {
@@ -2301,7 +1537,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                 guard let self, self.currentURL == url,
                                       !self.fallbackStopped,
                                       self.pendingSMB != nil else { return }
-                                startFFmpeg(attempt + 1, audioGen)
+                                startFFmpeg(attempt + 1)
                             }
                             return
                         }
@@ -2312,7 +1548,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         guard let fifo = self.makeAudioFIFO(),
                               let soutMedia = makeMedia(
                                 soutFIFO: fifo,
-                                startTime: max(self.currentTrustedClock(), startAt))
+                                startTime: max(Double(self.player.time.intValue) / 1000, startAt))
                         else {
                             AppLog.write("player", "vlc audio tap fifo failed; subtitles unavailable in vlc mode")
                             return
@@ -2321,7 +1557,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         // Authorized reload at the current
                         // position (build 42 guard).
                         self.markExpectedSeek(
-                            to: max(self.currentTrustedClock(), startAt),
+                            to: max(Double(self.player.time.intValue) / 1000, startAt),
                             grace: 12)
                         self.player.media = soutMedia
                         self.player.rate = self.pendingRate
@@ -2329,7 +1565,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         self.player.audio?.volume = 100
                         self.loadedAt = Date()
                         if self.pendingPlaying { self.player.play() }
-                        AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", self.currentTrustedClock()))")
+                        AppLog.write("player", "vlc reload with sout tap at t=\(String(format: "%.1f", Double(self.player.time.intValue) / 1000))")
                     }
                 }
             }
@@ -2341,11 +1577,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.restartSubtitleAudio = { [weak self] target in
                 guard let self, self.currentURL == url,
                       !self.fallbackStopped else { return }
-                self.latestFFmpegSeekTarget =
-                    self.validatedAudioTarget(target, why: "restart")
+                self.latestFFmpegSeekTarget = max(target, 0)
                 self.ffmpegActive = false
                 streamFellBack = false // seek/switch retries stream first
-                startFFmpeg(0, nil)
+                startFFmpeg(0)
             }
             // Build 50 gate: do not feed the recognizer
             // until the picture is truly playing. FFmpeg
@@ -2361,7 +1596,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // first frame took 11.9s and audio then
                 // another ~37s (log 2026-12-25).
                 AppLog.write("player", "subtitle audio parallel start (server-audio, no picture gate)")
-                startFFmpeg(0, nil)
+                startFFmpeg(0)
             } else if self.pendingPlaying && self.player.state != .playing {
                 let gateGen = self.ffmpegGateGeneration
                 let gateStart = Date()
@@ -2374,12 +1609,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         AppLog.write("player", "ffmpeg gate open: picture playing after \(String(format: "%.1f", Date().timeIntervalSince(gateStart)))s")
                         RemoteAdaptive.shared.recordFirstFrame(
                             seconds: Date().timeIntervalSince(gateStart))
-                        startFFmpeg(0, nil)
+                        startFFmpeg(0)
                         return
                     }
                     if Date().timeIntervalSince(gateStart) > 20 {
                         AppLog.write("player", "ffmpeg gate timeout 20s: picture still \(Self.stateName(self.player.state)); starting audio anyway")
-                        startFFmpeg(0, nil)
+                        startFFmpeg(0)
                         return
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForPicture() }
@@ -2388,7 +1623,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 waitForPicture()
             } else {
                 RemoteAdaptive.shared.markFirstFrame()
-                startFFmpeg(0, nil)
+                startFFmpeg(0)
             }
         }
     }
@@ -2476,7 +1711,6 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func stop() {
-        endPictureCover(reason: "stop")
         ffmpegGateGeneration += 1
         ffmpegAudio.stop()
         ffmpegActive = false
