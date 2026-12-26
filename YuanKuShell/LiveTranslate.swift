@@ -8558,8 +8558,7 @@ struct LivePlayerView: View {
                 start: cue.start, end: cue.end,
                 lagSec: cue.start >= 0 ? now - cue.start : -1,
                 provisional: true, final: false,
-                chars: cue.source.count,
-                inPlace: inPlace,
+                inPlace: inPlace, chars: cue.source.count,
                 detail: "firstAfterSeek=\(firstCueWindow && belongsToSeek) inPlace=\(inPlace)"))
         }
         selfTest?.record(SelfTestPlaybackEvent(
