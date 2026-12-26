@@ -368,6 +368,7 @@ struct SelfTestPlaybackSnapshot: Equatable {
     var pipReady: Bool = false
     var pipActive: Bool = false
     var playbackOpen: Bool = false
+    var ended: Bool = false
 }
 
 struct SelfTestPlaybackEvent {
@@ -390,6 +391,7 @@ struct SelfTestPlaybackEvent {
     var lagSec: Double = -1
     var provisional: Bool = false
     var final: Bool = false
+    var inPlace: Bool = false
     var chars: Int = 0
     var latencyMs: Int = -1
     var recoveryMs: Int = -1
@@ -483,6 +485,7 @@ final class SelfTestPlaybackSession: ObservableObject {
             || old.pipReady != next.pipReady
             || old.pipActive != next.pipActive
             || old.playbackOpen != next.playbackOpen
+            || old.ended != next.ended
             || old.isPlaying != next.isPlaying
             || old.locked != next.locked
         let now = Date()

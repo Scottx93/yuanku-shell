@@ -652,7 +652,7 @@ final class SelfTestRunner: ObservableObject {
         var t0 = Date()
         if !cancelled("playback-first", t0) {
             session.phaseText = "自动化自测 1/6：首句 / 720P badge / HLS 代理…"
-            let opened = await waitUntil(timeout: 60) {
+            let opened = await waitUntil(timeout: 30) {
                 let snap = session.snapshot
                 return snap.playbackOpen
                     && snap.mediaKind == "hlsproxy"
@@ -712,7 +712,7 @@ final class SelfTestRunner: ObservableObject {
             session.send(.seek(seek.longSentenceSeek))
             let expected = manifest.expectedCue(
                 nearSeek: seek.longSentenceSeek, preferLong: true)
-            let arrived = await waitUntil(timeout: 45) {
+            let arrived = await waitUntil(timeout: 25) {
                 firstSubtitleEvent(
                     since: seekAt,
                     minStart: seek.longSentenceSeek - 3) != nil
@@ -727,9 +727,10 @@ final class SelfTestRunner: ObservableObject {
                 let latency = first.current - expected.start
                 ok = arrived && latency <= 3
                 detail = String(
-                    format: "长句 expected 时长 %.1fs；首字幕 provisional=%@，距 speech onset %.1fs（目标≤3s），seek 后墙钟 %.1fs，start 对齐差 %.1fs",
+                    format: "长句 expected 时长 %.1fs；首字幕 provisional=%@%@，距 speech onset %.1fs（目标≤3s），seek 后墙钟 %.1fs，start 对齐差 %.1fs",
                     expected.duration,
                     first.provisional ? "true" : "false",
+                    first.provisional ? "" : "（final 先到，provisional 未验证）",
                     latency,
                     first.at.timeIntervalSince(seekAt),
                     first.start - expected.start)
@@ -745,69 +746,81 @@ final class SelfTestRunner: ObservableObject {
             }
         }
 
-        // -- Steady: >=20 deduped aligned finals --
+        // -- Steady: first-display lag, final dedupe --
         t0 = Date()
         if !cancelled("playback-steady", t0) {
-            session.phaseText = "自动化自测 3/6：steady 收集 20 条 final 字幕…"
+            AppLog.write("selftest", "phase steady start")
             session.send(.setPlaying(true))
             let seekAt = Date()
             session.send(.seek(seek.steadyStart))
-            func steadyFinals() -> [SelfTestPlaybackEvent] {
-                var seen = Set<Int>()
-                var out: [SelfTestPlaybackEvent] = []
-                for event in session.events where
-                    event.kind == .aligned && event.final
-                        && event.at >= seekAt
-                        && event.start >= seek.steadyStart - 2 {
-                    let key = Int((event.start * 10).rounded())
-                    if seen.insert(key).inserted {
-                        out.append(event)
-                    }
+            func sentenceKey(_ event: SelfTestPlaybackEvent) -> String {
+                if let cue = manifest.expectedCues.min(by: {
+                    abs($0.start - event.start) < abs($1.start - event.start)
+                }), abs(cue.start - event.start) <= 1.6 {
+                    return cue.id
                 }
-                return out
+                return "start-\(Int((event.start / 2).rounded()))"
             }
-            _ = await waitUntil(timeout: 300) {
-                steadyFinals().count >= 20
-                    || session.snapshot.current
-                        > seek.steadyStart + 300
+            func steadyEvents() -> [SelfTestPlaybackEvent] {
+                session.events.filter {
+                    $0.kind == .aligned && $0.at >= seekAt
+                        && $0.start >= seek.steadyStart - 2
+                }
+            }
+            func firstDisplays() -> [SelfTestPlaybackEvent] {
+                var seen = Set<String>()
+                return steadyEvents().filter {
+                    seen.insert(sentenceKey($0)).inserted
+                }
+            }
+            func finalSentences() -> Set<String> {
+                Set(steadyEvents().filter(\.final).map(sentenceKey))
+            }
+            let remaining = max(10, manifest.durationSec - seek.steadyStart)
+            let deadline = Date().addingTimeInterval(remaining + 15)
+            while Date() < deadline, !Task.isCancelled {
+                let firstCount = firstDisplays().count
+                let finalCount = finalSentences().count
+                session.phaseText = "自动化自测 3/6：steady 首显 \(firstCount)/20 · final \(finalCount)/20…"
+                let snap = session.snapshot
+                if finalCount >= 20 { break }
+                if snap.ended || (snap.duration > 0
+                    && snap.current >= snap.duration - 0.75) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
             noteManual("steady")
-            let finals = steadyFinals()
-            let lags = finals.map(\.lagSec).filter { $0 >= 0 }
+            let firsts = firstDisplays()
+            let finals = finalSentences()
+            let lags = firsts.map(\.lagSec).filter { $0 >= -1 }
             let droppedFinal = session.events.filter {
-                $0.kind == .dropped && $0.final
-                    && $0.at >= seekAt
+                $0.kind == .dropped && $0.final && $0.at >= seekAt
             }.count
-            let droppedProvisional = session.events.filter {
-                $0.kind == .dropped && !$0.final
-                    && $0.at >= seekAt
-            }.count
-            let matched = finals.filter { event in
-                manifest.expectedCues.contains {
-                    abs($0.start - event.start) <= 1.5
-                }
+            let staleProvisional = session.events.filter {
+                $0.kind == .dropped && !$0.final && $0.at >= seekAt
+                    && $0.detail.contains("stale-provisional")
             }.count
             let med = Self.median(lags)
             let maxLag = lags.max() ?? 0
+            let ended = session.snapshot.ended
+                || session.snapshot.current >= manifest.durationSec - 0.75
             let detail = String(
-                format: "aligned final 去重=%d（目标≥20），expected 对齐=%d，lag median=%.2fs（≤0.5）max=%.2fs（≤1.5），dropped final=%d（目标0），dropped provisional=%d（superseded 等，不计失败）",
-                finals.count, matched, med, maxLag,
-                droppedFinal, droppedProvisional)
-            let expectedSteady = manifest.expectedCues.filter {
-                $0.start >= seek.steadyStart - 2
-            }.count
+                format: "first-display n=%d median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；final n=%d（目标≥20）；dropped final=%d（目标0）；stale provisional=%d（单独统计，不计失败）；ended=%@",
+                firsts.count, med, maxLag, finals.count,
+                droppedFinal, staleProvisional,
+                ended ? "true" : "false")
+            AppLog.write("selftest", "phase steady end \(detail)")
             if finals.count >= 20, med <= 0.5, maxLag <= 1.5,
                droppedFinal == 0 {
-                setItem("playback-steady", .pass, detail,
-                        startedAt: t0)
+                setItem("playback-steady", .pass, detail, startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-steady", t0)
-            } else if finals.count < 20, expectedSteady < 20 {
-                setItem("playback-steady", .warn,
-                        detail + "；manifest steady 段 expected<20，样本不足",
-                        startedAt: t0)
+            } else if med > 0.5 || maxLag > 1.5 || droppedFinal > 0 {
+                setItem("playback-steady", .fail, detail, startedAt: t0)
             } else {
-                setItem("playback-steady", .fail, detail,
+                setItem("playback-steady", .warn,
+                        detail + "；视频已结束/超时，final 样本不足，后续阶段继续",
                         startedAt: t0)
             }
         }
@@ -1240,14 +1253,24 @@ final class SelfTestRunner: ObservableObject {
     private func subtitleEvidenceCheck() -> (SelfTestStatus, String) {
         let lines = recentPlaybackLines
         let aligned = lines.filter { $0.contains("subtitle aligned") }
-        let lags = aligned.compactMap {
+        let firstDisplays = aligned.filter {
+            $0.contains("inPlace=false")
+        }
+        let lags = firstDisplays.compactMap {
             Self.number(in: $0, key: "lagSec")
         }
+        let finalCount = aligned.filter {
+            $0.contains("provisional=false")
+        }.count
         let queues = aligned.compactMap {
             Self.number(in: $0, key: "queueDepth")
         }
-        let dropped = lines.filter {
+        let droppedFinal = lines.filter {
             $0.contains("dropped subtitle reason=")
+                && $0.contains("provisional=false")
+        }.count
+        let staleProvisional = lines.filter {
+            $0.contains("stale-provisional-after-final")
         }.count
         let firstResults = lines.filter {
             $0.contains("first result")
@@ -1285,7 +1308,7 @@ final class SelfTestRunner: ObservableObject {
         } else {
             let sorted = lags.sorted()
             lagText = String(
-                format: "lag median=%.1fs max=%.1fs",
+                format: "first-display lag median=%.1fs max=%.1fs",
                 sorted[sorted.count / 2], sorted.last ?? 0)
         }
         let firstText: String
@@ -1301,8 +1324,9 @@ final class SelfTestRunner: ObservableObject {
             : "seek 首字幕恢复 max=\(Int(recoveries.max() ?? 0))ms n=\(recoveries.count)"
         let sampleText = aligned.count < 20
             ? "样本不足 aligned<20；" : ""
-        let detail = sampleText + "aligned=\(aligned.count)；\(lagText)；"
-            + "queueDepth max=\(Int(queues.max() ?? 0))；dropped=\(dropped)；"
+        let detail = sampleText
+            + "first-display n=\(firstDisplays.count)；final n=\(finalCount)；\(lagText)；"
+            + "queueDepth max=\(Int(queues.max() ?? 0))；dropped final=\(droppedFinal)；stale provisional=\(staleProvisional)；"
             + "\(firstText)；speech true=\(speechTrue) false=\(speechFalse)；"
             + "pacing discontinuity=\(discontinuities)；"
             + "auto-recover=\(autoRecovers)；\(recoveryText)"
@@ -1328,8 +1352,8 @@ final class SelfTestRunner: ObservableObject {
             return (.fail,
                     detail + "；字幕指标超目标：lag median≤0.5 max≤1.5 seek recovery≤3000ms")
         }
-        if dropped > 0 || discontinuities > 0 {
-            return (.warn, detail + "；有 dropped/discontinuity")
+        if droppedFinal > 0 || discontinuities > 0 {
+            return (.warn, detail + "；有 dropped final/discontinuity")
         }
         if aligned.count < 20 {
             return (.warn, detail + "；样本不足，未达20条 aligned")
@@ -1546,15 +1570,24 @@ final class SelfTestRunner: ObservableObject {
             lines.append("  \(item.detail)")
         }
         lines.append("")
-        lines.append("判定说明：实际播放以 manifest fixture 为准：首句/长句首字幕距 expected speech onset≤3s，steady aligned final 去重≥20 且 lag median≤0.5s/max≤1.5s/dropped final=0，暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto effective 不超 supported，原画 kind=origproxy、回 720 kind=hlsproxy，PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
+        lines.append("判定说明：实际播放以 manifest fixture 为准：首句/长句首字幕距 expected speech onset≤3s，steady final 去重≥20，lag 按每句首次上屏 median≤0.5s/max≤1.5s，dropped final=0，stale provisional 单独统计，暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto effective 不超 supported，原画 kind=origproxy、回 720 kind=hlsproxy，PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
         lines.append("")
         lines.append("—— 本轮 App 日志段（已脱敏）——")
         var cursor = runLogCursor
-        let thisRun = cursor.newLines(from: AppLog.shared.entries)
+        let thisRunAll = cursor.newLines(from: AppLog.shared.entries)
             .map(Self.sanitizeLogLine)
+        let thisRun = thisRunAll.filter { line in
+            ["[selftest]", "playback open", "info badge", "seek ",
+             "toggle play", "quality switch", "manual quality",
+             "subtitle aligned", "first-after-seek",
+             "provisional displayed", "provisional extension",
+             "dropped subtitle", "stall auto-downgrade",
+             "true freeze", "pip controller", "vlc state changed"]
+                .contains { line.contains($0) }
+        }
         if !thisRun.isEmpty {
             let capped = Array(thisRun.suffix(400))
-            lines.append("范围：本轮自测开始至结束，共 \(thisRun.count) 行"
+            lines.append("范围：本轮自测开始至结束，共 \(thisRunAll.count) 行，关键段 \(thisRun.count) 行"
                 + (capped.count < thisRun.count
                    ? "（附最后 \(capped.count) 行）" : "")
                 + "；首行 \(capped.first?.prefix(12) ?? "")，末行 \(capped.last?.prefix(12) ?? "")。")

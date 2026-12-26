@@ -697,10 +697,6 @@ final class LiveTranslateController: ObservableObject {
         originalIsFinal = complete
         if text != original { original = text }
         if changed { sentenceRevision += 1 }
-        if changed {
-            AppLog.write("subtitle",
-                "provisional received final=\(complete) chars=\(text.count) rawRangeStart=\(String(format: "%.1f", audioStart)) sentenceEnd=\(String(format: "%.1f", audioEnd)) sentenceDuration=\(String(format: "%.1f", max(0, audioEnd - originalAudioStart))) revision=\(sentenceRevision)")
-        }
         if complete, audioEnd >= 0 { prevFinalAudioEnd = audioEnd }
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         scheduleSilenceClear(after: 2.5)
@@ -6225,6 +6221,9 @@ struct LivePlayerView: View {
     /// as stale merely because the short final landed first.
     @State private var seekFirstCueStartedAt: Date? = nil
     @State private var seekFirstCueShown = false
+    @State private var seekFirstCueTarget: Double = 0
+    @State private var lastProvisionalGateLogKey = ""
+    @State private var lastDisplayGateLogKey = ""
     @State private var provisionalGateRetryTask: Task<Void, Never>? = nil
     @State private var waitHint = ""
     /// Build 40 (user asked), build 42 reason-aware: when
@@ -8210,8 +8209,14 @@ struct LivePlayerView: View {
             // its late final; pacing lead stays 2.5s.
             let gateSec = firstCuePending ? 0.35 : 1.1
             let throttleSec = firstCuePending ? 0.25 : 0.7
-            AppLog.write("subtitle",
-                "provisional gate chars=\(text.count) sentenceDuration=\(String(format: "%.1f", sentenceAudioDur)) gateSec=\(gateSec) firstAfterSeek=\(firstCuePending) pass=\(sentenceAudioDur > gateSec && text.count >= 3)")
+            let gatePass = sentenceAudioDur > gateSec && text.count >= 3
+            let gateKey = "\(gateSec)|\(firstCuePending)|\(gatePass)"
+            if firstCuePending || !gatePass,
+               gateKey != lastProvisionalGateLogKey {
+                lastProvisionalGateLogKey = gateKey
+                AppLog.write("subtitle",
+                    "provisional gate chars=\(text.count) sentenceDuration=\(String(format: "%.1f", sentenceAudioDur)) gateSec=\(gateSec) firstAfterSeek=\(firstCuePending) pass=\(gatePass)")
+            }
             guard sentenceAudioDur > gateSec, text.count >= 3 else {
                 if firstCuePending {
                     provisionalGateRetryTask?.cancel()
@@ -8533,7 +8538,9 @@ struct LivePlayerView: View {
         let firstCueWindow = seekFirstCueStartedAt.map {
             Date().timeIntervalSince($0) < 20
         } ?? false
-        if firstCueWindow, !seekFirstCueShown {
+        let belongsToSeek = cue.start < 0
+            || cue.start >= seekFirstCueTarget - 2.5
+        if firstCueWindow, !seekFirstCueShown, belongsToSeek {
             seekFirstCueShown = true
             let latencyMs = seekFirstCueStartedAt.map {
                 Int(Date().timeIntervalSince($0) * 1000)
@@ -8542,22 +8549,25 @@ struct LivePlayerView: View {
                 "first-after-seek cue displayed provisional=\(!cue.final) latencyMs=\(latencyMs) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
         }
         if !cue.final {
-            AppLog.write("subtitle",
-                "provisional displayed chars=\(cue.source.count) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) firstAfterSeek=\(firstCueWindow) inPlace=\(inPlace)")
+            if !inPlace || (firstCueWindow && !seekFirstCueShown) {
+                AppLog.write("subtitle",
+                    "provisional displayed chars=\(cue.source.count) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) firstAfterSeek=\(firstCueWindow && belongsToSeek) inPlace=\(inPlace)")
+            }
             selfTest?.record(SelfTestPlaybackEvent(
                 kind: .provisionalDisplayed, current: now,
                 start: cue.start, end: cue.end,
                 lagSec: cue.start >= 0 ? now - cue.start : -1,
                 provisional: true, final: false,
                 chars: cue.source.count,
-                detail: "firstAfterSeek=\(firstCueWindow) inPlace=\(inPlace)"))
+                inPlace: inPlace,
+                detail: "firstAfterSeek=\(firstCueWindow && belongsToSeek) inPlace=\(inPlace)"))
         }
         selfTest?.record(SelfTestPlaybackEvent(
             kind: .aligned, current: now, start: cue.start,
             end: cue.end,
             lagSec: cue.start >= 0 ? now - cue.start : -1,
             provisional: !cue.final, final: cue.final,
-            chars: cue.source.count,
+            inPlace: inPlace, chars: cue.source.count,
             detail: "inPlace=\(inPlace) queueDepth=\(displayQueueDepth)"))
         logAligned(cue, now: now, inPlace: inPlace)
     }
@@ -8780,7 +8790,9 @@ struct LivePlayerView: View {
                        !controller.translated.isEmpty {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
-                        }) ?? false {
+                        }) ?? false,
+                           lastDisplayGateLogKey != "min|\(!cue.final)" {
+                            lastDisplayGateLogKey = "min|\(!cue.final)"
                             AppLog.write("subtitle",
                                 "display gate reason=min-duration provisional=\(!cue.final) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
                         }
@@ -8790,7 +8802,9 @@ struct LivePlayerView: View {
                        now < cue.start - 0.3 {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
-                        }) ?? false {
+                        }) ?? false,
+                           lastDisplayGateLogKey != "future|\(!cue.final)" {
+                            lastDisplayGateLogKey = "future|\(!cue.final)"
                             AppLog.write("subtitle",
                                 "display gate reason=future provisional=\(!cue.final) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
                         }
@@ -12710,6 +12724,7 @@ struct LivePlayerView: View {
         }
         seekFirstCueStartedAt = Date()
         seekFirstCueShown = false
+        seekFirstCueTarget = isSelfTest ? max(initialPosition, 0) : 0
         armInfoToast()
         loadResolution(item.url)
         schedulePrecache()
@@ -12748,6 +12763,7 @@ struct LivePlayerView: View {
         seekSubtitleStartAt = nil
         seekFirstCueStartedAt = Date()
         seekFirstCueShown = false
+        seekFirstCueTarget = 0
         if controller.enabled { controller.stop() }
         controller.clearSubtitles()
         lastSent = ""
@@ -13246,6 +13262,7 @@ struct LivePlayerView: View {
             seekSubtitleStartAt = Date()
             seekFirstCueStartedAt = Date()
             seekFirstCueShown = false
+            seekFirstCueTarget = scrubValue
             seekSubtitleTarget = scrubValue
             seekBaselineAt = Date()
             translateSeq += 1; translateDebounce?.cancel()
@@ -13578,7 +13595,9 @@ struct LivePlayerView: View {
             pipReady: vlcEngine.isPiPReady,
             pipActive: vlcEngine.isPiPActive
                 || PiPManager.shared.isActive,
-            playbackOpen: open ?? (player != nil)))
+            playbackOpen: open ?? (player != nil),
+            ended: duration > 0 && current >= duration - 0.75
+                && !isPlaying))
     }
     private func executeSelfTestCommand() {
         guard let selfTest = selfTest, let command = selfTest.command
