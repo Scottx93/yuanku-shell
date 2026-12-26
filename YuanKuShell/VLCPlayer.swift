@@ -1238,7 +1238,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         AppLog.write("player", "vlc pip controller ready")
         if manualPiPArmed, !isPiPActive {
             AppLog.write("player", "vlc pip manual auto-start on controller ready")
-            startPiPManually()
+            Task { @MainActor in self.startPiPManually() }
         }
     }
 
