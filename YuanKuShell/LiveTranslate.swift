@@ -707,6 +707,21 @@ final class LiveTranslateController: ObservableObject {
                end - prevFinalAudioEnd <= estDur + 2.5 {
                 start = max(start, prevFinalAudioEnd)
             }
+            // Build 102: non-CJK steady estimates ran early
+            // (build-101 steady median -0.23, min -0.62 vs
+            // expected onset; identity shifted to the
+            // previous cue, hurting coverage attribution).
+            // With a previous final as anchor (steady state,
+            // not first-after-seek), shift +0.65 after the
+            // lower-bound clamps; prevFinal+0.35 floor keeps
+            // it after the previous sentence. CJK/ja rate,
+            // trail and pacing lead unchanged.
+            let isCJK = ["ja", "zh", "yue", "ko"]
+                .contains(sourceLang)
+            if !isCJK, prevFinalAudioEnd >= 0 {
+                start = max(start + 0.65,
+                            prevFinalAudioEnd + 0.35)
+            }
             return max(0, min(start, end - 0.3))
         }
         // Build 101 cumulative split: emit completed chunks
@@ -726,10 +741,19 @@ final class LiveTranslateController: ObservableObject {
         if chunks.count > 1, audioEnd >= 0 {
             for i in 0..<(chunks.count - 1) {
                 let chunk = chunks[i]
+                // Build 102: dedupe by text+end-bucket, not
+                // text alone -- a repeated identical sentence
+                // later in the video was suppressed forever,
+                // a real final-coverage loss.
+                let laterDur0 = (i + 1..<chunks.count).reduce(0.0) {
+                    $0 + Double(chunks[$1].count) / charsRate + 0.3
+                }
+                let dedupeKey = chunk + "|"
+                    + String(Int((audioEnd - laterDur0) / 2))
                 guard chunk.count >= 3,
-                      !emittedCompletedTexts.contains(chunk)
+                      !emittedCompletedTexts.contains(dedupeKey)
                 else { continue }
-                emittedCompletedTexts.append(chunk)
+                emittedCompletedTexts.append(dedupeKey)
                 if emittedCompletedTexts.count > 8 {
                     emittedCompletedTexts.removeFirst(
                         emittedCompletedTexts.count - 8)
@@ -740,8 +764,14 @@ final class LiveTranslateController: ObservableObject {
                         + 0.3
                 }
                 let chunkEnd = audioEnd - laterDur
-                let chunkStart = max(0, chunkEnd
-                    - Double(chunk.count) / charsRate - 0.3)
+                // Build 102: same non-CJK +0.65 steady offset
+                // as estimatedStart, capped before chunkEnd.
+                let chunkOffset = ["ja", "zh", "yue", "ko"]
+                    .contains(sourceLang) ? 0.0 : 0.65
+                let chunkStart = max(0, min(
+                    chunkEnd - Double(chunk.count) / charsRate
+                        - 0.3 + chunkOffset,
+                    chunkEnd - 0.3))
                 AppLog.write("subtitle",
                     "completed sentence emitted chars=\(chunk.count) start=\(String(format: "%.1f", chunkStart)) end=\(String(format: "%.1f", chunkEnd)) cumulativeSplit=true")
                 onCompletedSentence?(chunk, chunkStart, chunkEnd,
@@ -2199,8 +2229,32 @@ final class TapBox {
         // sentence. Display stays gated by the future hold.
         let rate = queued.first?.format.sampleRate ?? 0
         if rate > 0 {
+            // Build 102: after a seek, retain buffered audio
+            // stamped >= seek target (pacingBase) up to 10s
+            // instead of trimming to the freshest 3s, which
+            // threw away the dialogue at the drag point
+            // while the recognizer cold-restarted. Pre-target
+            // audio is dropped first.
+            pacingLock.lock()
+            let seekTargetBase = pacingBase
+            pacingLock.unlock()
+            if let seekTargetBase,
+               stamps.contains(where: { $0 >= 0 }) {
+                var droppedOld = 0
+                while queued.count > 1,
+                      let firstStamp = stamps.first,
+                      firstStamp >= 0,
+                      firstStamp < seekTargetBase - 0.5 {
+                    queued.removeFirst(); stamps.removeFirst()
+                    droppedOld += 1
+                }
+                if droppedOld > 0 {
+                    AppLog.write("subtitle", "trimmed pre-seek buffered audio dropped=\(droppedOld) seekTarget=\(String(format: "%.1f", seekTargetBase))")
+                }
+            }
             var total = queued.reduce(0) { $0 + Int($1.frameLength) }
-            let keep = Int(rate * 3.0) // seek burst: match 3s boost lead, not 6s ahead
+            let keep = Int(rate * (seekTargetBase != nil
+                ? 10.0 : 3.0))
             var dropped = 0
             while total > keep, queued.count > 1 {
                 total -= Int(queued.removeFirst().frameLength)
@@ -2517,8 +2571,17 @@ final class TapBox {
             pacingLock.unlock()
             return
         }
+        // Build 102: catch-up exemption inside the seek
+        // boost window for audio at/after the seek target:
+        // cold-restart PCM legitimately lags the travelling
+        // picture clock; dropping it + restarting audio
+        // again was the scrub-to-dialogue first-cue loss.
+        let seekCatchupExempt = Date() < seekBoostUntil
+            && (pacingBase.map { (pts ?? -1) >= $0 - 0.5 }
+                ?? false)
         if let pts, let clock = clockProvider?(),
            clock.isFinite, clock - (pts + duration) > 5,
+           !seekCatchupExempt,
            !clockAnchorPending,
            // Catch-up only on a TRUSTED clock: bounded by
            // duration, content inside duration, and not
@@ -6578,6 +6641,11 @@ struct LivePlayerView: View {
         var rawStart: Double; var offset: Double
         var gen: Int; var final: Bool
         var seq: Int = 0
+        /// Build 102: future-gate hold captured at cue
+        /// creation (non-CJK start+0.25, CJK start-0.1) so
+        /// a language switch mid-queue cannot re-gate a cue
+        /// under the wrong language.
+        var gateHold: Double = -0.1
     }
     @State private var displayQueue: [DisplayCue] = []
     @State private var displayedCue: DisplayCue? = nil
@@ -6603,7 +6671,13 @@ struct LivePlayerView: View {
         var text: String; var final: Bool
         var start: Double; var end: Double
         var rawStart: Double; var seq: Int
+        /// Build 102: first-after-seek provisional gets
+        /// translation priority -- never overwritten in the
+        /// pending slot, never dropped as superseded in
+        /// the deferred drain before it has displayed.
+        var firstCue: Bool = false
     }
+    @State private var pendingTranslationFirstCue = false
     @State private var translationSendSeq = 0
     @State private var pendingTranslationSeq = 0
     @State private var consumedTranslationSeq = 0
@@ -8778,11 +8852,14 @@ struct LivePlayerView: View {
                                    start: Double, end: Double,
                                    rawStart: Double, final: Bool,
                                    seq: Int = 0) {
+        let cueIsCJK = ["ja", "zh", "yue", "ko"]
+            .contains(controller.sourceLang)
         let cue = DisplayCue(text: text, source: source, start: start,
                              end: end, rawStart: rawStart,
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final,
-                             seq: seq)
+                             seq: seq,
+                             gateHold: cueIsCJK ? -0.1 : 0.25)
         let now = playbackClock()
         // (1) Same sentence as on screen: replace in place,
         // never queue (the build 32 serial-queue bug). This
@@ -8882,6 +8959,22 @@ struct LivePlayerView: View {
             // queue of provisionals. Shown by runDisplayQueue
             // once due / minimum-display allows / behind.
             if let old = pendingProvisional {
+                // Build 102: first-after-seek provisional is
+                // shown before it may be overwritten; a newer
+                // distinct provisional waits for its own
+                // final/re-send instead of evicting it.
+                let firstPending = !seekFirstCueShown
+                    && (seekFirstCueStartedAt.map {
+                        Date().timeIntervalSince($0) < 20
+                    } ?? false)
+                if firstPending {
+                    logDropped(
+                        cue,
+                        reason: "provisional-held-first-cue",
+                        now: now)
+                    runDisplayQueue()
+                    return
+                }
                 logDropped(old, reason: "provisional-superseded",
                            now: now)
             }
@@ -8975,6 +9068,50 @@ struct LivePlayerView: View {
                     let provisionalBehind = pendingProvisional.map {
                         $0.start >= 0 && now > $0.start + 0.5
                     } ?? false
+                    // Build 102 backlog first-cue exemption:
+                    // before the first post-seek cue has shown,
+                    // show the EARLIEST behind cue instead of
+                    // dropping intermediates for the latest --
+                    // cold audio restart bursts otherwise skip
+                    // the dialogue the user dragged to.
+                    let firstCueExempt = !seekFirstCueShown
+                        && (seekFirstCueStartedAt.map {
+                            Date().timeIntervalSince($0) < 20
+                        } ?? false)
+                    if firstCueExempt,
+                       behindFinals.count
+                        + (provisionalBehind ? 1 : 0) >= 2 {
+                        var earliest: DisplayCue?
+                        var earliestIsProvisional = false
+                        if let head = behindFinals.first {
+                            earliest = head
+                        }
+                        if provisionalBehind,
+                           let pending = pendingProvisional,
+                           earliest == nil
+                            || pending.start < earliest!.start {
+                            earliest = pending
+                            earliestIsProvisional = true
+                        }
+                        if let earliest {
+                            if earliestIsProvisional {
+                                pendingProvisional = nil
+                            } else if let idx = displayQueue
+                                .firstIndex(where: {
+                                    $0.seq == earliest.seq
+                                        && $0.start
+                                            == earliest.start
+                                }) {
+                                displayQueue.remove(at: idx)
+                            }
+                            AppLog.write("subtitle",
+                                "display gate reason=backlog-first-cue-exempt provisional=\(!earliest.final) queueDepth=\(displayQueueDepth)")
+                            showCue(earliest, now: now,
+                                    inPlace: false)
+                            return displayQueue.isEmpty
+                                && pendingProvisional == nil
+                        }
+                    }
                     if behindFinals.count
                         + (provisionalBehind ? 1 : 0) >= 2 {
                         if provisionalBehind,
@@ -9045,19 +9182,20 @@ struct LivePlayerView: View {
                         }
                         return false
                     }
-                    // Build 101: future hold until start-0.1
-                    // (was start-0.3, which with an accurate
-                    // estimate still showed every cue ~0.3s
-                    // before speech onset).
+                    // Build 102: future hold per cue gateHold
+                    // (non-CJK start+0.25, CJK start-0.1),
+                    // captured at creation; with the +0.65
+                    // estimate offset this targets steady
+                    // median ~0 instead of -0.23.
                     if cue.start >= 0, !seekInside,
-                       now < cue.start - 0.1 {
+                       now < cue.start + cue.gateHold {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
                         }) ?? false,
                            lastDisplayGateLogKey != "future|\(!cue.final)" {
                             lastDisplayGateLogKey = "future|\(!cue.final)"
                             AppLog.write("subtitle",
-                                "display gate reason=future provisional=\(!cue.final) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+                                "display gate reason=future provisional=\(!cue.final) gateHold=\(String(format: "%.2f", cue.gateHold)) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
                         }
                         return false // future: wait for its start
                     }
@@ -9112,13 +9250,18 @@ struct LivePlayerView: View {
         guard key != lastSent else { return }
         lastSent = key
         translationSendSeq += 1
+        let isFirstCueProvisional = !final && !seekFirstCueShown
+            && (seekFirstCueStartedAt.map {
+                Date().timeIntervalSince($0) < 20
+            } ?? false)
         let item = DeferredTranslation(
             text: text, final: final,
             start: startOverride ?? controller.originalAudioStart,
             end: endOverride ?? controller.originalAudioEnd,
             rawStart: rawOverride
                 ?? controller.originalRawRangeStart,
-            seq: translationSendSeq)
+            seq: translationSendSeq,
+            firstCue: isFirstCueProvisional)
         // Build 101: never overwrite an unconsumed final in
         // the session's single pending slot. Queue behind it
         // (finals FIFO; one deferred provisional, latest
@@ -9127,7 +9270,8 @@ struct LivePlayerView: View {
         // task has not snapshot it yet.
         if pendingTranslationSeq > consumedTranslationSeq,
            !pendingTranslationText.isEmpty,
-           pendingTranslationFinal {
+           pendingTranslationFinal
+            || pendingTranslationFirstCue {
             if final {
                 deferredTranslations.append(item)
                 if deferredTranslations.count > 4 {
@@ -9136,7 +9280,7 @@ struct LivePlayerView: View {
                         "deferred final dropped queue-full chars=\(dropped.text.count) seq=\(dropped.seq)")
                 }
             } else {
-                deferredTranslations.removeAll { !$0.final }
+                deferredTranslations.removeAll { !$0.final && !$0.firstCue }
                 deferredTranslations.append(item)
             }
             AppLog.write("translate",
@@ -9155,6 +9299,7 @@ struct LivePlayerView: View {
         pendingTranslationRevision = controller.sentenceRevision
         pendingTranslationFinal = item.final
         pendingTranslationSeq = item.seq
+        pendingTranslationFirstCue = item.firstCue
         if !needsTranslation(controller.sourceLang) {
             // Same script: show original (中文原声→简体 / 粤语→繁体).
             consumedTranslationSeq = max(
@@ -9199,7 +9344,7 @@ struct LivePlayerView: View {
     private func drainDeferredTranslations() {
         while let next = deferredTranslations.first {
             deferredTranslations.removeFirst()
-            if !next.final,
+            if !next.final, !next.firstCue,
                controller.originalIsFinal
                 || !isRelatedSource(controller.original,
                                     next.text) {

@@ -524,7 +524,13 @@ final class OriginalRangeProxy {
     private let readySemaphore = DispatchSemaphore(value: 0)
     private var listenerReady = false
 
-    private let chunkSize: Int64 = 2 * 1024 * 1024
+    // Build 102: 512KB sub-chunks (was 2MB). A dataTask
+    // delivers nothing until the whole chunk lands, so on
+    // the ~1.5Mbps chain the first original byte waited
+    // ~10s for a full 2MB chunk. 512KB blocks stream
+    // progressively to VLC; window scaled to keep the
+    // same prefetch span.
+    private let chunkSize: Int64 = 512 * 1024
     private let cacheCapBytes: Int64 = 192 * 1024 * 1024
 
     private let urlSession: URLSession = {
@@ -593,7 +599,7 @@ final class OriginalRangeProxy {
         if lat >= 200 { return 4 }  // build94 cap4 high-latency original
         return 4
     }
-    private var windowChunks: Int { laneCount * 3 } // build94 more lanes, bounded window
+    private var windowChunks: Int { laneCount * 12 } // 512KB chunks, ~same span as build94
 
     /// Register (or reuse) the original-file session and
     /// return the loopback URL for VLC, nil = direct URL.
@@ -649,7 +655,7 @@ final class OriginalRangeProxy {
             result = URL(string:
                 "http://127.0.0.1:\(port)/original.\(ext)?s=\(sid)")
             AppLog.write("origproxy",
-                "session \(sid) lanes=\(laneCount) chunkMB=2 capMB=192")
+                "session \(sid) lanes=\(laneCount) chunkKB=512 capMB=192 cookieKnown=\(cookieHeader != nil) sizeKnown=\(fileSize > 0)")
         }
         Task { [weak self] in
             let cookies = await WKWebsiteDataStore.default()
@@ -657,11 +663,23 @@ final class OriginalRangeProxy {
             let header = HTTPCookie.requestHeaderFields(
                 with: cookies)["Cookie"]
             self?.queue.async {
-                self?.cookieHeader = header
-                self?.probeSize()
-                if self?.fileSize ?? 0 > 0 {
-                    self?.flushSizeWaiters()
+                guard let self else { return }
+                self.cookieHeader = header
+                self.probeSize()
+                if self.fileSize > 0 {
+                    self.flushSizeWaiters()
                 }
+                // Build 102 first-block priority: fetch the
+                // anchor chunk as soon as cookies land,
+                // before VLC's first Range request arrives.
+                if self.cached(self.anchorChunk) == nil,
+                   self.inFlight[self.anchorChunk] == nil {
+                    AppLog.write("origproxy",
+                        "prepare first-chunk priority chunk=\(self.anchorChunk) cookieKnown=\(header != nil) size=\(self.fileSize)")
+                    self.startFetch(self.anchorChunk,
+                                    prefetch: false)
+                }
+                self.schedulePrefetch()
             }
         }
         return result
@@ -841,6 +859,8 @@ final class OriginalRangeProxy {
                 return
             }
             let sid = self.sessionID
+            AppLog.write("origproxy",
+                "serve sid=\(sid) method=\(method) range=\(start)-\(end) size=\(size) partial=\(partial) anchorChunk=\(chunk)")
             conn.send(content: Data(head.utf8),
                 completion: .contentProcessed { [weak self] err in
                     guard let self, err == nil else {
@@ -953,7 +973,8 @@ final class OriginalRangeProxy {
         }
     }
 
-    private func startFetch(_ idx: Int, prefetch: Bool) {
+    private func startFetch(_ idx: Int, prefetch: Bool,
+                            attempt: Int = 0) {
         guard let remote else { return }
         let sid = sessionID
         let start = Int64(idx) * chunkSize
@@ -1005,6 +1026,28 @@ final class OriginalRangeProxy {
                 if let ok, let f = self.chunkFile(idx) {
                     try? ok.write(to: f, options: .atomic)
                     self.enforceCacheCap()
+                }
+                // Build 102: one retry on fetch failure
+                // before failing waiters (transient chain
+                // resets killed the original stream).
+                if ok == nil, attempt == 0,
+                   sid == self.sessionID {
+                    AppLog.write("origproxy",
+                        "fetch failed chunk=\(idx) prefetch=\(prefetch); retry once")
+                    self.queue.asyncAfter(
+                        deadline: .now() + 0.3) { [weak self] in
+                        guard let self,
+                              sid == self.sessionID,
+                              self.inFlight[idx] == nil
+                        else { return }
+                        self.startFetch(idx, prefetch: prefetch,
+                                        attempt: 1)
+                    }
+                    return
+                }
+                if ok == nil {
+                    AppLog.write("origproxy",
+                        "fetch failed chunk=\(idx) attempt=\(attempt) giving up")
                 }
                 let ws = self.waiters.removeValue(forKey: idx)
                     ?? []

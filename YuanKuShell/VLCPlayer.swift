@@ -392,6 +392,39 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// full timeline and duration.
     private var pendingStartSeek: Double?
     private var pendingStartSeekAt = Date.distantPast
+    /// Build 102 pending-start-seek state machine: armed
+    /// with the exact URL + generation, applied only when
+    /// media length > 0 and playing/buffering(opening),
+    /// verified 1.5s later (raw within target+-2 allowing
+    /// elapsed, or raw advancing), retried at most 3
+    /// times. Every transition logs gen+attempt so log
+    /// dedupe cannot hide retries.
+    private var pendingStartSeekURL: URL?
+    private var pendingStartSeekGen = 0
+    private var pendingStartSeekAttempts = 0
+    private var pendingStartSeekAppliedAt: Date?
+    private var pendingStartSeekVerifyRaw: Double = -1
+    private func armPendingStartSeek(_ seconds: Double?,
+                                     url: URL) {
+        pendingStartSeekGen += 1
+        pendingStartSeek = seconds
+        pendingStartSeekURL = seconds == nil ? nil : url
+        pendingStartSeekAt = Date()
+        pendingStartSeekAttempts = 0
+        pendingStartSeekAppliedAt = nil
+        pendingStartSeekVerifyRaw = -1
+        if let seconds {
+            AppLog.write("player",
+                "vlc pending start seek armed gen=\(pendingStartSeekGen) target=\(String(format: "%.1f", seconds))")
+        }
+    }
+    /// Build 102: subtitle-audio session generation. The
+    /// restart closure used to guard on currentURL == the
+    /// URL captured at first load; any quality switch
+    /// (HLS<->origproxy) changed currentURL and every
+    /// later restart was silently dropped as stale.
+    /// Session bumps only on a genuinely new video load.
+    private var subtitleAudioSession = 0
     /// Latest quality selection, set by the view on every
     /// switch/reload. Stall closures captured in onAppear
     /// read a stale @AppStorage playerQuality (build 100:
@@ -402,6 +435,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var seekStage = 0
     private var seekStartClock: Double?
     private var seekFirstClock: Double?
+    private var seekFirstRawClock: Double?
     private var seekRecoveryDone = false
     private var lastSeekLandedAt = Date.distantPast
     private var lastSeekLandedTarget: Double?
@@ -934,6 +968,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             seekTarget = nil; seekStage = 0
             latestFFmpegSeekTarget = max(time, 0)
             self.audioStreamTemplate = audioStreamTemplate
+            subtitleAudioSession += 1
             restartSubtitleAudio = nil
             audioStreamRestartWork?.cancel()
             // Resume/start position: authorized once, in
@@ -991,6 +1026,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pausedSeekTarget = nil
         seekStartClock = Double(player.time.intValue) / 1000
         seekFirstClock = nil
+        seekFirstRawClock = nil
         seekRecoveryDone = seekRecovery
         markExpectedSeek(to: seconds, grace: 12,
                          reportTarget: true)
@@ -1025,10 +1061,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let isHTTP = ["http", "https"].contains(
             url.scheme?.lowercased() ?? "")
         if isHTTP, seconds > 1 {
-            pendingStartSeek = seconds
-            pendingStartSeekAt = Date()
+            armPendingStartSeek(seconds, url: url)
         } else {
-            pendingStartSeek = nil
+            armPendingStartSeek(nil, url: url)
             if seconds > 1 {
                 media.addOption(":start-time=\(Int(seconds))")
             }
@@ -1088,6 +1123,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 pausedSeekTarget = nil
                 seekArmedAt = Date(); seekStage = 0
                 seekFirstClock = nil
+                seekFirstRawClock = nil
                 lastClockAdvanceAt = Date()
                 AppLog.write("player", "vlc seek watchdog re-armed after pause target=\(String(format: "%.1f", target))")
             } else if seekTarget != nil {
@@ -1152,6 +1188,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pausedSeekTarget = nil
         seekStartClock = Double(player.time.intValue) / 1000
         seekFirstClock = nil
+        seekFirstRawClock = nil
         seekRecoveryDone = false
         seekCount += 1
         markExpectedSeek(to: seconds, grace: 10)
@@ -1413,16 +1450,67 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // below (seekTarget) still owns landing/stalls.
         if let startSeek = pendingStartSeek {
             let state = player.state
-            let mediaReady = (player.media?.length.intValue ?? 0) > 0
-            if state == .playing || state == .opening
-                || state == .paused || mediaReady {
-                pendingStartSeek = nil
-                player.time = VLCTime(
-                    int: Int32(startSeek * 1000))
-                if userPlaying { player.play() }
-                lastSeekAt = Date()
+            let rawPending = Double(player.time.intValue) / 1000
+            if pendingStartSeekURL != nil,
+               pendingStartSeekURL != (currentURL ?? loadingURL) {
                 AppLog.write("player",
-                    "vlc pending start seek applied target=\(String(format: "%.1f", startSeek)) state=\(Self.stateName(state)) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(pendingStartSeekAt)))")
+                    "vlc pending start seek dropped gen=\(pendingStartSeekGen) reason=url-changed target=\(String(format: "%.1f", startSeek))")
+                pendingStartSeek = nil
+                pendingStartSeekURL = nil
+            } else if let appliedAt = pendingStartSeekAppliedAt {
+                // Verify 1.5s after applying: raw near the
+                // (elapsed-adjusted) target, or raw truly
+                // advancing from the apply-time reading.
+                let sinceApply = Date()
+                    .timeIntervalSince(appliedAt)
+                if sinceApply >= 1.5 {
+                    let expected = startSeek
+                        + (userPlaying ? sinceApply : 0)
+                    let near = abs(rawPending - expected) <= 2
+                    let advancing = pendingStartSeekVerifyRaw >= 0
+                        && rawPending
+                            > pendingStartSeekVerifyRaw + 0.4
+                        && rawPending >= startSeek - 2
+                    if near || advancing || !userPlaying {
+                        AppLog.write("player",
+                            "vlc pending start seek verified gen=\(pendingStartSeekGen) attempt=\(pendingStartSeekAttempts) target=\(String(format: "%.1f", startSeek)) raw=\(String(format: "%.1f", rawPending)) near=\(near) advancing=\(advancing)")
+                        pendingStartSeek = nil
+                        pendingStartSeekURL = nil
+                        pendingStartSeekAppliedAt = nil
+                    } else if pendingStartSeekAttempts < 3 {
+                        pendingStartSeekAppliedAt = nil
+                        AppLog.write("player",
+                            "vlc pending start seek verify-failed gen=\(pendingStartSeekGen) attempt=\(pendingStartSeekAttempts) target=\(String(format: "%.1f", startSeek)) raw=\(String(format: "%.1f", rawPending)); retrying")
+                    } else {
+                        AppLog.write("player",
+                            "vlc pending start seek gave-up gen=\(pendingStartSeekGen) attempts=\(pendingStartSeekAttempts) target=\(String(format: "%.1f", startSeek)) raw=\(String(format: "%.1f", rawPending))")
+                        pendingStartSeek = nil
+                        pendingStartSeekURL = nil
+                        pendingStartSeekAppliedAt = nil
+                    }
+                }
+            } else {
+                let mediaReady = (player.media?.length.intValue
+                    ?? 0) > 0
+                // Playing/buffering(opening) only, plus the
+                // paused-intent case (seek while paused must
+                // still land). Never apply against a media
+                // with no length yet: VLC dropped it and
+                // build 101 never retried.
+                let stateReady = state == .playing
+                    || state == .opening || player.isPlaying
+                    || (state == .paused && !userPlaying)
+                if mediaReady, stateReady {
+                    pendingStartSeekAttempts += 1
+                    pendingStartSeekAppliedAt = Date()
+                    pendingStartSeekVerifyRaw = rawPending
+                    player.time = VLCTime(
+                        int: Int32(startSeek * 1000))
+                    if userPlaying { player.play() }
+                    lastSeekAt = Date()
+                    AppLog.write("player",
+                        "vlc pending start seek applied gen=\(pendingStartSeekGen) attempt=\(pendingStartSeekAttempts) target=\(String(format: "%.1f", startSeek)) state=\(Self.stateName(state)) length=\(String(format: "%.1f", Double(player.media?.length.intValue ?? 0) / 1000)) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(pendingStartSeekAt)))")
+                }
             }
         }
         // Discontinuity guard first (build 42): an
@@ -1528,15 +1616,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 || (pictureCoverAnchor < 8 && rawNow <= 16)
             let sizeOK = player.videoSize.width > 0
                 && player.videoSize.height > 0
-            let rawFresh = Date().timeIntervalSince(
-                lastRawAdvanceAt) < 1.0
-            let playingState = player.state == .playing
-                || player.state == .paused
+            // Build 102: cover clears only on raw clock
+            // TRULY advancing (near anchor or real size).
+            // rawFresh/size+near+playing false-confirmed a
+            // frozen original frame. Paused intent is the
+            // one exception: raw cannot advance while the
+            // user holds pause at the anchor.
             let frameCredible = rawBounded && (
-                (nearAnchor && (rawAdvancing || rawFresh
-                    || !userPlaying))
-                || (sizeOK && rawAdvancing)
-                || (sizeOK && nearAnchor && playingState))
+                (rawAdvancing && (nearAnchor || sizeOK))
+                || (!userPlaying && nearAnchor
+                    && player.state == .paused))
             if frameCredible {
                 firstFrameConfirmTicks += 1
                 // After 3s one credible tick is enough;
@@ -1746,7 +1835,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if let target = seekTarget {
                 let elapsed = now.timeIntervalSince(seekArmedAt)
                 if seekFirstClock == nil { seekFirstClock = vlcNow }
-                let seekClockMoved = abs(vlcNow - (seekFirstClock ?? vlcNow)) > 0.2
+                // Build 102: landed requires the RAW clock
+                // advancing, not the corrected/report clock
+                // (which reports the target during reload)
+                // and not merely elapsed > 2s.
+                if seekFirstRawClock == nil {
+                    seekFirstRawClock = rawNow
+                }
+                let seekRawMoved = rawNow
+                    > (seekFirstRawClock ?? rawNow) + 0.2
+                let seekClockMoved = seekRawMoved
                 let nearTarget = rawNow >= target - 2
                     && rawNow <= target + elapsed
                         * Double(max(pendingRate, 0)) + 6
@@ -1758,7 +1856,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // buffered at the target was misread as
                 // stuck and re-seeked/gave up (build 83).
                 if nearTarget, elapsed > 0.8,
-                   seekClockMoved || elapsed > 2 {
+                   seekClockMoved {
                     AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
                     seekTarget = nil; seekStage = 0
                     lastSeekLandedAt = now
@@ -1825,6 +1923,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         seekStage = 0
                         seekArmedAt = now
                         seekFirstClock = nil
+                        seekFirstRawClock = nil
                         AppLog.write("player", "vlc seek timeout recovery reload target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed)) seekCount=\(seekCount) stallCount=\(stallCount)")
                         reloadPicture(url: url, startTime: target,
                                       playing: true,
@@ -2197,10 +2296,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // via :start-time in the media options.
             self.markExpectedSeek(to: startTime, grace: 12)
             if isHTTP, startTime > 1 {
-                self.pendingStartSeek = startTime
-                self.pendingStartSeekAt = Date()
+                self.armPendingStartSeek(startTime, url: url)
             } else {
-                self.pendingStartSeek = nil
+                self.armPendingStartSeek(nil, url: url)
             }
             if self.pendingPlaying { self.player.play() }
             AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", startTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil) cacheMs=\(cacheMs)")
@@ -2236,7 +2334,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 .joined(separator: "; ")
             var headers: [String: String] = [:]
             if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
-            guard self.currentURL == url, !self.fallbackStopped else { return }
+            guard audioSession == self.subtitleAudioSession, !self.fallbackStopped else { return }
             self.ffmpegAudio.clockProvider = { [weak self] in
                 self?.currentTrustedClock()
             }
@@ -2255,6 +2353,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 }
             }
             let startAt = startTime
+            let audioSession = self.subtitleAudioSession
             // Build 83: server-audio stream failure falls back
             // to original-file FFmpeg (never sout picture
             // reload for server items).
@@ -2300,7 +2399,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     streamStartSec: streamURL == nil ? nil : target
                 ) { [weak self] ok in
                     Task { @MainActor in
-                        guard let self, self.currentURL == url,
+                        guard let self,
+                              audioSession
+                                == self.subtitleAudioSession,
                               !self.fallbackStopped,
                               audioGen == self.subtitleAudioGeneration
                         else {
@@ -2318,7 +2419,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                             if attempt < 2 {
                                 DispatchQueue.main.asyncAfter(
                                     deadline: .now() + Double(attempt + 1)) { [weak self] in
-                                    guard let self, self.currentURL == url,
+                                    guard let self, audioSession == self.subtitleAudioSession,
                                           !self.fallbackStopped else { return }
                                     startFFmpeg(attempt + 1, audioGen)
                                 }
@@ -2343,7 +2444,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                 AppLog.write("player", "ffmpeg transcode audio retry attempt=\(attempt + 1) picture untouched")
                                 DispatchQueue.main.asyncAfter(
                                     deadline: .now() + Double(attempt + 1)) { [weak self] in
-                                    guard let self, self.currentURL == url,
+                                    guard let self, audioSession == self.subtitleAudioSession,
                                           !self.fallbackStopped else { return }
                                     Task { @MainActor in
                                         if let audioURL {
@@ -2357,7 +2458,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                                 }
                                             }
                                         }
-                                        guard self.currentURL == url,
+                                        guard audioSession == self.subtitleAudioSession,
                                               !self.fallbackStopped else { return }
                                         startFFmpeg(attempt + 1, audioGen)
                                     }
@@ -2376,7 +2477,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                             AppLog.write("player", "ffmpeg smb open retry attempt=\(attempt + 1)")
                             DispatchQueue.main.asyncAfter(
                                 deadline: .now() + Double(attempt + 1)) { [weak self] in
-                                guard let self, self.currentURL == url,
+                                guard let self, audioSession == self.subtitleAudioSession,
                                       !self.fallbackStopped,
                                       self.pendingSMB != nil else { return }
                                 startFFmpeg(attempt + 1, audioGen)
@@ -2417,8 +2518,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // the original tier). Generation bump inside
             // ffmpegAudio.start cancels the old stream.
             self.restartSubtitleAudio = { [weak self] target in
-                guard let self, self.currentURL == url,
-                      !self.fallbackStopped else { return }
+                // Build 102: session guard, not URL -- quality
+                // switches change currentURL (HLS/origproxy)
+                // and must not stale-drop audio restarts.
+                guard let self,
+                      audioSession == self.subtitleAudioSession,
+                      !self.fallbackStopped else {
+                    AppLog.write("player", "subtitle audio restart dropped stale-session")
+                    return
+                }
                 self.latestFFmpegSeekTarget =
                     self.validatedAudioTarget(target, why: "restart")
                 self.ffmpegActive = false

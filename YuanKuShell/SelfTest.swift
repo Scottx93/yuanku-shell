@@ -802,6 +802,10 @@ final class SelfTestRunner: ObservableObject {
         // Build 99: phase marks attribute every subtitle
         // sample to its source phase in the evidence item.
         func markPhase(_ name: String) {
+            // Build 102: drain logs at every stage boundary
+            // so the 500-line AppLog ring cannot evict the
+            // previous stage's evidence before the report.
+            playbackLogLines += session.drainNewLogLines()
             phaseMarks.append((name, Date()))
             AppLog.write("selftest", "phase \(name) start")
         }
@@ -861,8 +865,7 @@ final class SelfTestRunner: ObservableObject {
             // reopen retry at ~3s if landed but frozen.
             func landedNow() -> Bool {
                 let snap = session.snapshot
-                let raw = snap.rawCurrent >= 0
-                    ? snap.rawCurrent : snap.current
+                let raw = snap.rawCurrent
                 return snap.playbackOpen && snap.isPlaying
                     && !snap.ended
                     && raw >= target - 2
@@ -874,13 +877,14 @@ final class SelfTestRunner: ObservableObject {
             }
             var advancing = false
             if landed {
-                let base = max(session.snapshot.rawCurrent,
-                               session.snapshot.current)
+                // Build 102: raw clock only -- the reported
+                // current can advance on the seek target
+                // while raw is frozen.
+                let base = session.snapshot.rawCurrent
                 advancing = await waitUntil(timeout: 2) {
                     let snap = session.snapshot
                     return snap.isPlaying && !snap.ended
-                        && max(snap.rawCurrent, snap.current)
-                            >= base + 0.4
+                        && snap.rawCurrent >= base + 0.4
                 }
             }
             if !landed || !advancing, !Task.isCancelled {
@@ -892,13 +896,11 @@ final class SelfTestRunner: ObservableObject {
                     landedNow()
                 }
                 if landed {
-                    let base = max(session.snapshot.rawCurrent,
-                                   session.snapshot.current)
+                    let base = session.snapshot.rawCurrent
                     advancing = await waitUntil(timeout: 2) {
                         let snap = session.snapshot
                         return snap.isPlaying && !snap.ended
-                            && max(snap.rawCurrent, snap.current)
-                                >= base + 0.4
+                            && snap.rawCurrent >= base + 0.4
                     }
                 }
             }
@@ -1045,6 +1047,24 @@ final class SelfTestRunner: ObservableObject {
                 }
                 seekRecoverySamplesMs.append(
                     max(0, Int(latency * 1000)))
+                // Build 102: report the gate path actually
+                // taken; clause-final is acceptable. A truly
+                // long sentence (>=6s expected) is required
+                // to prove provisional-before-final; shorter
+                // fixture cues cannot prove it either way.
+                playbackLogLines += session.drainNewLogLines()
+                let gateLines = playbackLogLines.filter {
+                    $0.contains("provisional gate")
+                        || $0.contains("display gate")
+                        || $0.contains("first-after-seek")
+                }
+                let gatePath = "gate日志\(gateLines.count)行["
+                    + gateLines.suffix(3)
+                        .map { String($0.suffix(90)) }
+                        .joined(separator: " | ") + "]"
+                    + (expected.duration >= 6
+                        ? "；真长句验证有效"
+                        : "；fixture 长句<6s，provisional先行不可证伪，需真长句(>=6s)样本")
                 detail = String(
                     format: "长句 cue=%@ expected 时长 %.1fs；首字幕 provisional=%@（%@），距 speech onset %.2fs（目标-0.5..3s），first-display lag=%.2fs，seek 后墙钟 %.1fs，start 对齐差 %.2fs，raw=%.1f est=%.1f end=%.1f display=%.1f",
                     expected.id, expected.duration,
@@ -1054,7 +1074,7 @@ final class SelfTestRunner: ObservableObject {
                     first.at.timeIntervalSince(seekAt),
                     first.start - expected.start,
                     first.rawStart, first.start, first.end,
-                    first.current)
+                    first.current) + "；" + gatePath
             }
             AppLog.write("selftest",
                 "phase long end arrived=\(arrived) \(detail)")
@@ -1138,11 +1158,25 @@ final class SelfTestRunner: ObservableObject {
             // superseded counts separate from stale/dropped.
             let steadyTotalAll = manifest.expectedCues
                 .filter { $0.kind == "steady" }.count
-            let finalCoverage = finalCoverageIds(
+            let finalCoverageSet = finalCoverageIds(
                 events: session.events, manifest: manifest,
                 since: seekAt).filter {
                     manifest.cue(id: $0)?.kind == "steady"
-                }.count
+                }
+            let finalCoverage = finalCoverageSet.count
+            // Build 102: name the uncovered steady cues so
+            // coverage loss is attributable (identity shift
+            // vs cumulative-split vs superseded), not just
+            // a count.
+            let steadyCueIds = manifest.expectedCues
+                .filter { $0.kind == "steady" }.map(\.id)
+            let firstShownIds = Set(samples.map(\.cueId))
+            let firstUncovered = steadyCueIds.filter {
+                !firstShownIds.contains($0)
+            }
+            let finalUncovered = steadyCueIds.filter {
+                !finalCoverageSet.contains($0)
+            }
             let updateLags = finalUpdateLags(
                 events: session.events, manifest: manifest,
                 since: seekAt)
@@ -1188,6 +1222,10 @@ final class SelfTestRunner: ObservableObject {
                 updateLags.count, Self.median(updateLags),
                 updateLags.max() ?? 0,
                 supersededProvisional, supersededFinal)
+            detail += "；steady first未覆盖=["
+                + firstUncovered.joined(separator: ",")
+                + "] final未覆盖=["
+                + finalUncovered.joined(separator: ",") + "]"
             AppLog.write("selftest", "phase steady end \(detail)")
             if finals.count >= 20, med <= 0.5, med >= -0.5,
                maxLag <= 1.5, minLag >= -1.2,
@@ -1310,6 +1348,7 @@ final class SelfTestRunner: ObservableObject {
                 var coverOnAt: Date?
                 var firstFrameAt: Date?
                 var landedRaw = -1.0
+                var prevRaw = -1.0
                 var lastPoll = Date()
                 let deadline = releaseAt.addingTimeInterval(10)
                 while Date() < deadline, !Task.isCancelled {
@@ -1330,11 +1369,19 @@ final class SelfTestRunner: ObservableObject {
                     }
                     let raw = snap.rawCurrent
                     if raw >= 0 {
+                        // Build 102: landed = near target AND
+                        // raw truly advancing (paused drag
+                        // excepted); a frozen raw parked near
+                        // the anchor is not landed.
+                        let rawAdvancing = prevRaw >= 0
+                            && raw > prevRaw + 0.02
                         if landedAt == nil {
                             let near = forward
                                 ? raw >= target - 1.5
                                 : raw <= target + 1.5
-                            if near, abs(raw - target) <= 4 {
+                            if near, abs(raw - target) <= 4,
+                               !expectPlaying || rawAdvancing
+                                || raw >= target + 0.3 {
                                 landedAt = now
                                 if firstFrameAt == nil,
                                    coverOnAt == nil {
@@ -1345,6 +1392,7 @@ final class SelfTestRunner: ObservableObject {
                         if landedAt != nil, landedRaw < 0 {
                             landedRaw = raw
                         }
+                        prevRaw = raw
                     }
                     if let landedAt,
                        now.timeIntervalSince(landedAt) >= 1.2 {
@@ -1532,14 +1580,30 @@ final class SelfTestRunner: ObservableObject {
                     "phase scrub paused-drag resume=\(resumedAfterPausedDrag)")
                 // 5) Drag into dialogue: first cue <=3s
                 // from expected onset.
+                // Build 102: drag to an UNSHOWN steady cue
+                // at cue.start-2.0 (cold audio restart into
+                // dialogue), wait 12s, report the first ANY
+                // aligned cue plus dropped reasons.
+                let shownIds = Set(session.events
+                    .filter { $0.kind == .aligned }
+                    .compactMap {
+                        manifest.cueIdentity(
+                            start: $0.start, end: $0.end)?.id
+                    })
                 let dialogueCue = manifest.expectedCues
-                    .filter { $0.kind == "steady" }
-                    .dropFirst(20).first
+                    .filter {
+                        $0.kind == "steady"
+                            && !shownIds.contains($0.id)
+                            && $0.start >= 12
+                    }.first
+                    ?? manifest.expectedCues
+                        .filter { $0.kind == "steady" }
+                        .dropFirst(20).first
                     ?? manifest.expectedCues.last {
                         $0.kind != "silence"
                     }
                 if let cue = dialogueCue {
-                    let target = max(0.5, cue.start - 0.4)
+                    let target = max(0.5, cue.start - 2.0)
                     let dialogueDragAt = Date()
                     let dragResult = await drag(
                         name: "拖到对白", to: target, steps: 8)
@@ -1559,11 +1623,38 @@ final class SelfTestRunner: ObservableObject {
                         }
                     }
                     let cueArrived = await waitUntil(
-                        timeout: 8) {
+                        timeout: 12) {
                         dialogueEvent() != nil
                     }
                     var cueOK = false
                     var cueDetail = "首字幕无样本 cue=\(cue.id)"
+                    let anyAligned = session.events.first {
+                        $0.kind == .aligned && !$0.inPlace
+                            && $0.at >= dialogueDragAt
+                    }
+                    let droppedReasons = session.events
+                        .filter {
+                            $0.kind == .dropped
+                                && $0.at >= dialogueDragAt
+                        }.map(\.detail)
+                    let anyText: String
+                    if let anyAligned {
+                        let anyId = manifest.cueIdentity(
+                            start: anyAligned.start,
+                            end: anyAligned.end)?.id ?? "unmatched"
+                        anyText = String(
+                            format: "首个任意aligned cue=%@ est=%.1f display=%.1f provisional=%@；dropped=[%@]",
+                            anyId, anyAligned.start,
+                            anyAligned.current,
+                            anyAligned.provisional
+                                ? "true" : "false",
+                            droppedReasons
+                                .joined(separator: ","))
+                    } else {
+                        anyText = "首个任意aligned=无；dropped=["
+                            + droppedReasons
+                                .joined(separator: ",") + "]"
+                    }
                     if let event = dialogueEvent() {
                         let latency = event.current - cue.start
                         cueOK = cueArrived && latency <= 3
@@ -1572,7 +1663,9 @@ final class SelfTestRunner: ObservableObject {
                             cue.id,
                             event.provisional
                                 ? "true" : "false",
-                            latency)
+                            latency) + "；" + anyText
+                    } else {
+                        cueDetail += "；" + anyText
                     }
                     results.append(DragResult(
                         name: "对白首字幕",
@@ -1963,6 +2056,23 @@ final class SelfTestRunner: ObservableObject {
                 AppLog.write("selftest",
                     "phase quality-auto end \(autoDetail)")
                 // -- original: landed + advancing --
+                // Build 102: auto must be landed+raw-advancing
+                // before switching to original, else the
+                // original judgement inherits a travelling
+                // clock.
+                var autoAdvancing = false
+                if autoOK, !Task.isCancelled {
+                    let autoBase = session.snapshot.rawCurrent
+                    autoAdvancing = await waitUntil(timeout: 12) {
+                        let s2 = session.snapshot
+                        return s2.isPlaying && !s2.ended
+                            && s2.rawCurrent > autoBase + 0.5
+                    }
+                    autoDetail += "；auto raw推进="
+                        + (autoAdvancing ? "true" : "false")
+                        + " rawBase="
+                        + String(format: "%.1f", autoBase)
+                }
                 if !Task.isCancelled {
                     let at = await sendCmd(
                         .switchQuality("original"))
@@ -1974,18 +2084,23 @@ final class SelfTestRunner: ObservableObject {
                             && s2.isPlaying && !s2.ended
                     }
                     if originalOK {
-                        let base = session.snapshot.current
+                        // Build 102: rawCurrent advancing,
+                        // 12s budget (cold origproxy).
+                        let base = session.snapshot.rawCurrent
                         originalAdvancing = await waitUntil(
-                            timeout: 6) {
-                            session.snapshot.current > base + 0.5
+                            timeout: 12) {
+                            let s2 = session.snapshot
+                            return s2.isPlaying && !s2.ended
+                                && s2.rawCurrent > base + 0.5
                         }
                     }
                     originalDetail = String(
-                        format: "original kind=%@ landed=%@ 推进=%@ current=%.1f elapsed=%.1fs",
+                        format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs",
                         session.snapshot.mediaKind,
                         originalOK ? "true" : "false",
                         originalAdvancing ? "true" : "false",
                         session.snapshot.current,
+                        session.snapshot.rawCurrent,
                         Date().timeIntervalSince(at))
                     AppLog.write("selftest",
                         "phase quality-original end \(originalDetail)")
@@ -2004,10 +2119,12 @@ final class SelfTestRunner: ObservableObject {
                     }
                     var backAdvancing = false
                     if backOK {
-                        let base = session.snapshot.current
+                        let base = session.snapshot.rawCurrent
                         backAdvancing = await waitUntil(
-                            timeout: 6) {
-                            session.snapshot.current > base + 0.5
+                            timeout: 12) {
+                            let s2 = session.snapshot
+                            return s2.isPlaying && !s2.ended
+                                && s2.rawCurrent > base + 0.5
                         }
                     }
                     backDetail = String(
@@ -2043,7 +2160,7 @@ final class SelfTestRunner: ObservableObject {
                 setItem("playback-quality",
                         originalAdvancing ? .pass : .warn,
                         detail + (originalAdvancing
-                            ? "" : "；原画已走 origproxy 但 6s 内未见位置推进"),
+                            ? "" : "；原画已走 origproxy 但 12s 内未见 raw 推进"),
                         startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-quality", t0)
@@ -2905,11 +3022,16 @@ final class SelfTestRunner: ObservableObject {
              "true freeze", "pip controller", "vlc state changed",
              "scrub", "picture cover", "jump delta",
              "selftest speed", "selftest episode",
-             "selftest translation", "seek anchor landed"]
+             "selftest translation", "seek anchor landed",
+             "origproxy", "pcm pacing", "provisional gate",
+             "display gate", "subtitle audio",
+             "completed sentence", "deferred",
+             "pending start seek", "vlc seek landed",
+             "backlog-first-cue"]
                 .contains { line.contains($0) }
         }
         if !thisRun.isEmpty {
-            let capped = Array(thisRun.suffix(400))
+            let capped = Array(thisRun.suffix(800))
             lines.append("范围：本轮自测开始至结束，共 \(thisRunAll.count) 行，关键段 \(thisRun.count) 行"
                 + (capped.count < thisRun.count
                    ? "（附最后 \(capped.count) 行）" : "")
