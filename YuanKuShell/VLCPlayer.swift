@@ -522,6 +522,40 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// not), so a stale stream can never revive.
     private var subtitleAudioGeneration = 0
     private var audioRestartScheduleGeneration = 0
+    /// Build 103 original-tier subtitle diagnostics: last
+    /// subtitle-audio source / streamStart / HTTP / reason,
+    /// read by the view's original subtitle diag log so a
+    /// late cue can be attributed (server-audio vs fallback,
+    /// stale startSec) without guessing.
+    private(set) var lastSubtitleAudioSource = "none"
+    private(set) var lastSubtitleAudioStartSec: Double = -1
+    private(set) var lastSubtitleAudioHTTP: Int?
+    private(set) var lastSubtitleAudioReason = "none"
+    /// Build 103 health counters (session totals; the
+    /// view's subtitle-health window reports deltas).
+    private(set) var subtitleAudioFallbackCount = 0
+    private(set) var subtitleAudioHTTPErrorCount = 0
+    private(set) var subtitleAudioStaleRestartCount = 0
+    /// Picture kind from the loaded URL (origproxy /
+    /// hlsproxy / direct-hls / server-original / smb / file).
+    var pictureMediaKind: String {
+        guard let url = currentURL else { return "none" }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        if host == "127.0.0.1", path.hasSuffix(".m3u8") {
+            return "hlsproxy"
+        }
+        if host == "127.0.0.1", path.contains("/original.") {
+            return "origproxy"
+        }
+        if path.contains("/api/hls/") { return "direct-hls" }
+        if url.scheme == "smb" { return "smb" }
+        if url.isFileURL { return "file" }
+        if url.scheme == "http" || url.scheme == "https" {
+            return "server-original"
+        }
+        return url.scheme ?? "other"
+    }
     /// Last media duration VLC reported sanely; the bound
     /// every clock/startSec must respect (build 84 log:
     /// raw clock 6186.7s on a 1567s video poisoned
@@ -583,6 +617,69 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let fallback = invalidClockFallback()
         AppLog.write("player", "subtitle audio target rejected why=\(why) requested=\(String(format: "%.1f", seconds)) duration=\(String(format: "%.1f", durationBound())) using=\(String(format: "%.1f", fallback))")
         return fallback
+    }
+    /// Build 103: fresh subtitle-audio target for a retry /
+    /// fallback. The build-102 failure chain reused the
+    /// stale seek target (46.0) after ~4s of http-500
+    /// retries while the picture had advanced to 51, so
+    /// fallback PCM recognised 5s-old speech and aligned
+    /// lag hit 3.1/5.8s. Rules: paused -> the seek target
+    /// (picture is held there); playing but the raw clock
+    /// is still travelling to a seek/reload anchor (far
+    /// from it) -> that anchor; otherwise the current
+    /// trusted picture clock.
+    func freshSubtitleAudioTarget(stale: Double, why: String)
+        -> (target: Double, source: String, clock: Double) {
+        let clock = currentTrustedClock()
+        let raw = Double(player.time.intValue) / 1000
+        if !userPlaying {
+            let anchor = seekTarget ?? pausedSeekTarget
+                ?? pendingStartSeek ?? stale
+            return (validatedAudioTarget(
+                        anchor, why: why, allowJump: true),
+                    "paused-seek-target", clock)
+        }
+        let anchor = seekTarget ?? pendingStartSeek
+            ?? (expectedSeekReportTarget
+                ? expectedSeekTarget : nil)
+        if let anchor, isBoundedClock(raw),
+           abs(raw - anchor) > 3 {
+            // Travelling vs landed-and-advanced: raw behind
+            // the anchor, or raw far past where the anchor
+            // plus elapsed playback could have reached
+            // (still reading the pre-seek position), means
+            // the picture has not landed -- anchor wins.
+            // Raw within anchor+elapsed*rate+3 has landed
+            // and advanced; the trusted clock below wins.
+            let elapsed = Date().timeIntervalSince(
+                max(seekArmedAt, loadedAt, lastSeekAt))
+            let reachable = anchor
+                + elapsed * Double(max(pendingRate, 0)) + 3
+            if elapsed < 10, raw < anchor - 3 || raw > reachable {
+                return (validatedAudioTarget(
+                            anchor, why: why, allowJump: true),
+                        "seek-anchor-travelling", clock)
+            }
+        }
+        return (validatedAudioTarget(
+                    clock, why: why, allowJump: true),
+                "trusted-clock", clock)
+    }
+    /// Re-anchor PCM pacing at a fresh retry/fallback
+    /// target: drop old-position PCM, seek-boost release,
+    /// buffer until the recognizer consumes, and re-hold
+    /// when paused (resetPacing clears pictureHeld).
+    func reanchorSubtitleAudioPacing(to target: Double,
+                                     reason: String) {
+        subtitleAudioBox.dropQueuedPCM(reason: reason)
+        subtitleAudioBox.resetPacing(baseTime: target,
+                                     seekBoost: true)
+        subtitleAudioBox.buffering = true
+        if !userPlaying {
+            subtitleAudioBox.setPictureHeld(true)
+        }
+        AppLog.write("player",
+            "subtitle audio pacing reanchored base=\(String(format: "%.1f", target)) seekBoost=true buffering=true held=\(!userPlaying) reason=\(reason)")
     }
     /// Build 83: external restart request (language-switch
     /// watchdog / pacing catch-up) at the picture clock.
@@ -2358,8 +2455,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // to original-file FFmpeg (never sout picture
             // reload for server items).
             var streamFellBack = false
-            var startFFmpeg: ((Int, Int?) -> Void)!
-            startFFmpeg = { [weak self] attempt, inheritedGen in
+            var staleReadyRestarts = 0
+            // Build 103: third parameter is the fresh
+            // retry/fallback target (current trusted clock,
+            // or the seek target while paused); nil = fresh
+            // start at latestFFmpegSeekTarget as before.
+            var startFFmpeg: ((Int, Int?, Double?) -> Void)!
+            startFFmpeg = { [weak self] attempt, inheritedGen,
+                targetOverride in
                 guard let self else { return }
                 // Strict generation: a fresh start supersedes
                 // every older start/retry/ready callback;
@@ -2378,9 +2481,21 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.ffmpegAudio.stop()
                 }
                 let target = self.validatedAudioTarget(
-                    self.latestFFmpegSeekTarget ?? startAt,
-                    why: "start")
+                    targetOverride
+                        ?? self.latestFFmpegSeekTarget ?? startAt,
+                    why: targetOverride == nil
+                        ? "start" : "retry-fresh",
+                    allowJump: targetOverride != nil)
                 self.latestFFmpegSeekTarget = target
+                if targetOverride != nil {
+                    // Retry/fallback re-anchor: clear old PCM,
+                    // seek-boost pacing at the fresh target.
+                    self.reanchorSubtitleAudioPacing(
+                        to: target,
+                        reason: streamFellBack
+                            ? "original-file-fresh-target"
+                            : "server-audio-retry-fresh-target")
+                }
                 let openStart = Date()
                 var streamURL: URL?
                 if !streamFellBack, let template = self.audioStreamTemplate {
@@ -2389,15 +2504,19 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         with: String(format: "%.1f", max(target, 0))))
                 }
                 SubtitleAudioPriority.note(seconds: 4)
+                self.lastSubtitleAudioSource =
+                    streamURL != nil
+                        ? "server-audio" : "original-file"
+                self.lastSubtitleAudioStartSec = target
                 AppLog.write("player",
-                    "subtitle audio start source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) attempt=\(attempt) gen=\(audioGen)")
+                    "subtitle audio start source=\(self.lastSubtitleAudioSource) startSec=\(String(format: "%.1f", target)) attempt=\(attempt) gen=\(audioGen) quality=\(self.qualityHint.isEmpty ? "unknown" : self.qualityHint) kind=\(self.pictureMediaKind) clock=\(String(format: "%.1f", self.currentTrustedClock()))")
                 self.ffmpegAudio.start(
                     url: streamURL ?? audioURL ?? url,
                     headers: headers,
                     startTime: target,
                     smb: streamURL == nil ? self.pendingSMB : nil,
                     streamStartSec: streamURL == nil ? nil : target
-                ) { [weak self] ok in
+                ) { [weak self] result in
                     Task { @MainActor in
                         guard let self,
                               audioSession
@@ -2408,25 +2527,109 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                             AppLog.write("player", "subtitle audio stale ready dropped gen=\(audioGen)")
                             return
                         }
-                        self.ffmpegActive = ok
+                        self.ffmpegActive = result.ok
+                        self.lastSubtitleAudioHTTP =
+                            result.httpStatus
+                        self.lastSubtitleAudioReason =
+                            result.reason
+                        if !result.ok,
+                           (result.httpStatus ?? 0) >= 400 {
+                            self.subtitleAudioHTTPErrorCount += 1
+                        }
                         AppLog.write("player",
-                            "subtitle audio source=\(streamURL != nil ? "server-audio" : "original-file") ok=\(ok) openMs=\(Int(Date().timeIntervalSince(openStart) * 1000)) attempt=\(attempt)")
-                        if ok { return }
-                        // Build 83: server stream failed ->
-                        // retry stream twice, then original
-                        // file fallback. Picture untouched.
+                            "subtitle audio source=\(streamURL != nil ? "server-audio" : "original-file") startSec=\(String(format: "%.1f", target)) ok=\(result.ok) http=\(result.httpStatus.map(String.init) ?? "none") reason=\(result.reason) openMs=\(Int(Date().timeIntervalSince(openStart) * 1000)) attempt=\(attempt) quality=\(self.qualityHint.isEmpty ? "unknown" : self.qualityHint) kind=\(self.pictureMediaKind)")
+                        if result.ok {
+                            // Build 103: a slow open can land
+                            // already stale (picture advanced
+                            // >3s past startSec while opening).
+                            // Accepting it recognises old
+                            // speech -- the same late-subtitle
+                            // chain as the stale fallback.
+                            // Server-audio restarts at the
+                            // fresh clock (bounded); the
+                            // opened original file seeks
+                            // in-file instead of reopening.
+                            let fresh = self
+                                .freshSubtitleAudioTarget(
+                                    stale: target,
+                                    why: "stale-ready")
+                            if self.userPlaying,
+                               fresh.source == "trusted-clock",
+                               fresh.clock - target > 3 {
+                                if streamURL != nil,
+                                   staleReadyRestarts < 2 {
+                                    staleReadyRestarts += 1
+                                    self.subtitleAudioStaleRestartCount += 1
+                                    AppLog.write("player",
+                                        "subtitle audio stale-ready restart source=server-audio startSec=\(String(format: "%.1f", target)) clock=\(String(format: "%.1f", fresh.clock)) freshTarget=\(String(format: "%.1f", fresh.target)) restart=\(staleReadyRestarts)")
+                                    startFFmpeg(0, nil,
+                                                fresh.target)
+                                } else if streamURL == nil {
+                                    AppLog.write("player",
+                                        "subtitle audio stale-ready seek source=original-file startSec=\(String(format: "%.1f", target)) clock=\(String(format: "%.1f", fresh.clock)) freshTarget=\(String(format: "%.1f", fresh.target))")
+                                    self.latestFFmpegSeekTarget =
+                                        fresh.target
+                                    self.lastSubtitleAudioStartSec =
+                                        fresh.target
+                                    self.reanchorSubtitleAudioPacing(
+                                        to: fresh.target,
+                                        reason: "stale-ready-seek")
+                                    self.ffmpegAudio.seek(
+                                        to: fresh.target)
+                                }
+                            }
+                            return
+                        }
+                        // Build 103: server-audio failure --
+                        // at most ONE fast retry, then
+                        // original-file fallback at the
+                        // CURRENT clock. Build 102 retried
+                        // twice with 1s+2s delays (~7s with
+                        // opens) and fell back at the stale
+                        // seek target, recognising speech
+                        // the picture had already passed.
+                        // Deterministic 4xx (auth/not-found)
+                        // and non-network open errors fall
+                        // back immediately; 5xx and transient
+                        // network errors get the one retry.
                         if streamURL != nil {
-                            if attempt < 2 {
+                            let fresh = self
+                                .freshSubtitleAudioTarget(
+                                    stale: target,
+                                    why: "server-audio-retry")
+                            let http = result.httpStatus ?? 0
+                            let retryable = attempt < 1
+                                && (http >= 500
+                                    || result.reason
+                                        .hasPrefix("network-"))
+                            if retryable {
+                                let delay = http >= 500
+                                    ? 0.3 : 0.5
+                                AppLog.write("player",
+                                    "subtitle audio retry decision source=server-audio http=\(http) reason=\(result.reason) attempt=\(attempt) action=retry-fast delayMs=\(Int(delay * 1000)) staleTarget=\(String(format: "%.1f", target)) freshTarget=\(String(format: "%.1f", fresh.target)) targetSource=\(fresh.source) clock=\(String(format: "%.1f", fresh.clock))")
                                 DispatchQueue.main.asyncAfter(
-                                    deadline: .now() + Double(attempt + 1)) { [weak self] in
+                                    deadline: .now() + delay) { [weak self] in
                                     guard let self, audioSession == self.subtitleAudioSession,
-                                          !self.fallbackStopped else { return }
-                                    startFFmpeg(attempt + 1, audioGen)
+                                          !self.fallbackStopped,
+                                          audioGen == self.subtitleAudioGeneration else { return }
+                                    // Recompute at fire time:
+                                    // the picture kept moving.
+                                    let atFire = self
+                                        .freshSubtitleAudioTarget(
+                                            stale: target,
+                                            why: "server-audio-retry-fire")
+                                    startFFmpeg(attempt + 1,
+                                                audioGen,
+                                                atFire.target)
                                 }
                             } else {
                                 streamFellBack = true
+                                self.subtitleAudioFallbackCount += 1
+                                AppLog.write("player",
+                                    "subtitle audio retry decision source=server-audio http=\(http) reason=\(result.reason) attempt=\(attempt) action=fallback-original-file staleTarget=\(String(format: "%.1f", target)) freshTarget=\(String(format: "%.1f", fresh.target)) targetSource=\(fresh.source) clock=\(String(format: "%.1f", fresh.clock))")
                                 AppLog.write("player", "subtitle audio server-audio failed, fallback original-file")
-                                startFFmpeg(0, audioGen)
+                                startFFmpeg(0, audioGen,
+                                            fresh.target)
                             }
                             return
                         }
@@ -2439,11 +2642,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         // ORIGINAL file instead (fresh cookies
                         // each time); picture keeps playing
                         // untouched whatever the outcome.
-                        if isTranscodePicture {
+                        if isTranscodePicture
+                            || self.audioStreamTemplate != nil {
                             if attempt < 3 {
-                                AppLog.write("player", "ffmpeg transcode audio retry attempt=\(attempt + 1) picture untouched")
+                                let fresh = self
+                                    .freshSubtitleAudioTarget(
+                                        stale: target,
+                                        why: "original-retry")
+                                AppLog.write("player",
+                                    "ffmpeg transcode audio retry attempt=\(attempt + 1) http=\(result.httpStatus.map(String.init) ?? "none") reason=\(result.reason) staleTarget=\(String(format: "%.1f", target)) freshTarget=\(String(format: "%.1f", fresh.target)) targetSource=\(fresh.source) picture untouched")
                                 DispatchQueue.main.asyncAfter(
-                                    deadline: .now() + Double(attempt + 1)) { [weak self] in
+                                    deadline: .now()
+                                        + [0.5, 1.0, 2.0][attempt]) { [weak self] in
                                     guard let self, audioSession == self.subtitleAudioSession,
                                           !self.fallbackStopped else { return }
                                     Task { @MainActor in
@@ -2459,8 +2669,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                                             }
                                         }
                                         guard audioSession == self.subtitleAudioSession,
-                                              !self.fallbackStopped else { return }
-                                        startFFmpeg(attempt + 1, audioGen)
+                                              !self.fallbackStopped,
+                                              audioGen == self.subtitleAudioGeneration else { return }
+                                        let atFire = self
+                                            .freshSubtitleAudioTarget(
+                                                stale: target,
+                                                why: "original-retry-fire")
+                                        startFFmpeg(attempt + 1,
+                                                    audioGen,
+                                                    atFire.target)
                                     }
                                 }
                             } else {
@@ -2474,13 +2691,20 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         if self.pendingSMB != nil, attempt < 2 {
                             SMBThumbnails.cancelAll()
                             SMBStreaming.cancelLoaders()
-                            AppLog.write("player", "ffmpeg smb open retry attempt=\(attempt + 1)")
+                            AppLog.write("player", "ffmpeg smb open retry attempt=\(attempt + 1) reason=\(result.reason)")
                             DispatchQueue.main.asyncAfter(
                                 deadline: .now() + Double(attempt + 1)) { [weak self] in
                                 guard let self, audioSession == self.subtitleAudioSession,
                                       !self.fallbackStopped,
+                                      audioGen == self.subtitleAudioGeneration,
                                       self.pendingSMB != nil else { return }
-                                startFFmpeg(attempt + 1, audioGen)
+                                let atFire = self
+                                    .freshSubtitleAudioTarget(
+                                        stale: target,
+                                        why: "smb-retry-fire")
+                                startFFmpeg(attempt + 1,
+                                            audioGen,
+                                            atFire.target)
                             }
                             return
                         }
@@ -2531,7 +2755,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.validatedAudioTarget(target, why: "restart")
                 self.ffmpegActive = false
                 streamFellBack = false // seek/switch retries stream first
-                startFFmpeg(0, nil)
+                staleReadyRestarts = 0
+                startFFmpeg(0, nil, nil)
             }
             // Build 50 gate: do not feed the recognizer
             // until the picture is truly playing. FFmpeg
@@ -2547,7 +2772,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // first frame took 11.9s and audio then
                 // another ~37s (log 2026-12-25).
                 AppLog.write("player", "subtitle audio parallel start (server-audio, no picture gate)")
-                startFFmpeg(0, nil)
+                startFFmpeg(0, nil, nil)
             } else if self.pendingPlaying && self.player.state != .playing {
                 let gateGen = self.ffmpegGateGeneration
                 let gateStart = Date()
@@ -2560,12 +2785,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                         AppLog.write("player", "ffmpeg gate open: picture playing after \(String(format: "%.1f", Date().timeIntervalSince(gateStart)))s")
                         RemoteAdaptive.shared.recordFirstFrame(
                             seconds: Date().timeIntervalSince(gateStart))
-                        startFFmpeg(0, nil)
+                        startFFmpeg(0, nil, nil)
                         return
                     }
                     if Date().timeIntervalSince(gateStart) > 20 {
                         AppLog.write("player", "ffmpeg gate timeout 20s: picture still \(Self.stateName(self.player.state)); starting audio anyway")
-                        startFFmpeg(0, nil)
+                        startFFmpeg(0, nil, nil)
                         return
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForPicture() }
@@ -2574,7 +2799,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 waitForPicture()
             } else {
                 RemoteAdaptive.shared.markFirstFrame()
-                startFFmpeg(0, nil)
+                startFFmpeg(0, nil, nil)
             }
         }
     }
