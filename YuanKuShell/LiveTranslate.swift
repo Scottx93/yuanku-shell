@@ -697,6 +697,10 @@ final class LiveTranslateController: ObservableObject {
         originalIsFinal = complete
         if text != original { original = text }
         if changed { sentenceRevision += 1 }
+        if changed {
+            AppLog.write("subtitle",
+                "provisional received final=\(complete) chars=\(text.count) rawRangeStart=\(String(format: "%.1f", audioStart)) sentenceEnd=\(String(format: "%.1f", audioEnd)) sentenceDuration=\(String(format: "%.1f", max(0, audioEnd - originalAudioStart))) revision=\(sentenceRevision)")
+        }
         if complete, audioEnd >= 0 { prevFinalAudioEnd = audioEnd }
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         scheduleSilenceClear(after: 2.5)
@@ -5715,6 +5719,27 @@ struct LivePlayerView: View {
     let url: URL
     var playlist: [PlaylistItem] = []
     var bridge: WebBridge? = nil
+    /// Build 97 automated self-test: when set, the runner
+    /// drives this exact player (seek/play/quality/close)
+    /// and reads snapshots/events back. Nil in normal use;
+    /// every self-test guard below keys off this.
+    var selfTest: SelfTestPlaybackSession? = nil
+    var initialPosition: Double = 0
+    @ObservedObject private var selfTestObserver:
+        SelfTestPlaybackSession
+    init(url: URL, playlist: [PlaylistItem] = [],
+         bridge: WebBridge? = nil,
+         selfTest: SelfTestPlaybackSession? = nil,
+         initialPosition: Double = 0) {
+        self.url = url
+        self.playlist = playlist
+        self.bridge = bridge
+        self.selfTest = selfTest
+        self.initialPosition = initialPosition
+        _selfTestObserver = ObservedObject(
+            wrappedValue: selfTest ?? .inactive)
+    }
+    private var isSelfTest: Bool { selfTest != nil }
     @State private var index = 0
     // Build 82 album swipe: album-grid neighbours
     // arrive as yuanku-photo:// placeholders (only
@@ -5980,7 +6005,16 @@ struct LivePlayerView: View {
         else { return candidate }
         return Self.qualityTiers[max(candIdx, supIdx)]
     }
+    /// Scott 2026-12-26: a manually selected tier is
+    /// sticky. Seek/stall/freeze recovery may rebuild at
+    /// that tier, but must never auto-change it. Only an
+    /// explicit user tap (quality menu / 切480p) changes it.
+    private var isManualQuality: Bool {
+        playerQuality != "auto" && !qualityLocked
+            && Self.qualityTiers.contains(playerQuality)
+    }
     private var effectiveQuality: String {
+        if isManualQuality { return playerQuality }
         // Seek-recovery 480p preview overrides even a
         // locked original tier until picture lands and
         // bandwidth supports upgrading again.
@@ -6184,6 +6218,14 @@ struct LivePlayerView: View {
     /// subtitles show directly instead of sitting in the
     /// future-subtitle hold while VLC's clock catches up.
     @State private var seekBaselineAt: Date? = nil
+    /// Build 97: bounded first-cue window after playback
+    /// open / seek / restart. The first long sentence may
+    /// only produce a short final before its provisional
+    /// continuation; that continuation must not be treated
+    /// as stale merely because the short final landed first.
+    @State private var seekFirstCueStartedAt: Date? = nil
+    @State private var seekFirstCueShown = false
+    @State private var provisionalGateRetryTask: Task<Void, Never>? = nil
     @State private var waitHint = ""
     /// Build 40 (user asked), build 42 reason-aware: when
     /// generation pauses (player open / realtime
@@ -6736,6 +6778,10 @@ struct LivePlayerView: View {
         return tiers[max(supIdx, capIdx)]
     }
     private func enterSeek480Preview(prior: String) {
+        if isManualQuality {
+            AppLog.write("player", "manual quality sticky reason=seek-preview tier=\(playerQuality)")
+            return
+        }
         if seekPreviewQuality == nil,
            seekPreviewRestoreQuality == nil {
             seekPreviewRestoreQuality = prior
@@ -6749,12 +6795,15 @@ struct LivePlayerView: View {
         }
     }
     /// Apply a stall downgrade without fighting the
-    /// selection mode: 自动 moves abrQuality, manual
-    /// moves the manual tier, and 锁定 uses the preview
-    /// override (then upgrades only if bandwidth later
-    /// supports the prior tier, e.g. >=25Mbps for 原画).
+    /// selection mode: 自动 moves abrQuality and 锁定
+    /// uses the preview override. Manual is sticky and
+    /// never enters preview/downgrade here.
     private func enterQualityPreview(target: String,
                                      prior: String) {
+        if isManualQuality {
+            AppLog.write("player", "manual quality sticky reason=quality-preview tier=\(playerQuality) target=\(target)")
+            return
+        }
         if seekPreviewQuality == nil,
            seekPreviewRestoreQuality == nil {
             seekPreviewRestoreQuality = prior
@@ -6764,15 +6813,22 @@ struct LivePlayerView: View {
             abrLastSwitch = Date()
         } else if qualityLocked {
             seekPreviewQuality = target
-        } else {
-            playerQuality = target
         }
     }
     private func scheduleSeekPreviewUpgrade(delay: Double = 10) {
+        if isManualQuality {
+            seekPreviewUpgradeWork?.cancel()
+            seekPreviewUpgradeWork = nil
+            seekPreviewQuality = nil
+            seekPreviewRestoreQuality = nil
+            AppLog.write("player", "manual quality sticky reason=preview-upgrade tier=\(playerQuality)")
+            return
+        }
         guard seekPreviewQuality != nil else { return }
         seekPreviewUpgradeWork?.cancel()
         let work = DispatchWorkItem { [self] in
-            guard seekPreviewQuality != nil,
+            guard !isManualQuality,
+                  seekPreviewQuality != nil,
                   useVLC, isServerItem(item) else { return }
             guard isPlaying, !pictureStalled else {
                 scheduleSeekPreviewUpgrade(delay: 10)
@@ -6818,6 +6874,10 @@ struct LivePlayerView: View {
         guard useVLC, isServerItem(item),
               effectiveQuality == "original",
               isRemoteLink else { return false }
+        if isManualQuality {
+            AppLog.write("player", "manual quality sticky reason=original-seek tier=\(playerQuality) anchor=\(String(format: "%.1f", target))")
+            return false
+        }
         let prior = effectiveQuality
         current = target
         enterSeek480Preview(prior: prior)
@@ -6856,6 +6916,9 @@ struct LivePlayerView: View {
                  : "码率：\(qualityLabel)")
         AppLog.write("player",
             "quality switch -> \(quality) effective=\(effectiveQuality) t=\(String(format: "%.1f", current))")
+        selfTest?.record(SelfTestPlaybackEvent(
+            kind: .qualitySwitch, current: current,
+            detail: "quality=\(quality) effective=\(effectiveQuality) kind=\(mediaKind(for: expectedPictureURL))"))
         if effectiveQuality != before {
             reloadPictureQuality(effectiveQuality)
         }
@@ -6915,6 +6978,10 @@ struct LivePlayerView: View {
         }
     }
     private func maybeStartAutoNetTest() {
+        // Self-test: auto must resolve from the seeded /
+        // stored recommendation only -- a background speed
+        // test mid-run would move the goalposts.
+        guard !isSelfTest else { return }
         guard playerQuality == "auto", !qualityLocked,
               !Self.qualityTiers.contains(recommendedQuality),
               isServerItem(item), useVLC,
@@ -7989,6 +8056,59 @@ struct LivePlayerView: View {
             AppLog.write("player", "swipe switch dy=\(Int(v.translation.height)) index=\(index)/\(items.count)")
             step(v.translation.height < 0 ? 1 : -1)
         })
+        .overlay(alignment: .top) {
+            if let selfTest = selfTest {
+                HStack(spacing: 12) {
+                    Image(systemName: "stethoscope")
+                    Text(selfTestObserver.phaseText)
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button(role: .destructive) {
+                        selfTest.requestCancel()
+                    } label: {
+                        Text("取消自测")
+                            .font(.footnote.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .background(.black.opacity(0.72),
+                            in: RoundedRectangle(
+                                cornerRadius: 14,
+                                style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .contentShape(Rectangle())
+                // Swallow taps/drags on the banner so they
+                // never reach double-tap seek / swipe-step.
+                .onTapGesture {}
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { _ in })
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .onChange(of: selfTestObserver.commandSeq) { _, _ in
+            executeSelfTestCommand()
+        }
+        .onChange(of: controller.speechDetected) { _, detected in
+            if detected {
+                selfTest?.record(SelfTestPlaybackEvent(
+                    kind: .firstResult, current: current,
+                    start: controller.originalAudioStart,
+                    end: controller.originalAudioEnd,
+                    chars: controller.original.count))
+            }
+        }
+        .task(id: isSelfTest) {
+            guard isSelfTest else { return }
+            while !Task.isCancelled {
+                publishSelfTestSnapshot()
+                try? await Task.sleep(
+                    nanoseconds: 250_000_000)
+            }
+        }
         .onAppear {
             // Build 42: playback wins -- opening the player
             // pauses generation at the next chunk/batch
@@ -8079,20 +8199,51 @@ struct LivePlayerView: View {
             let sentenceAudioDur = controller.originalAudioEnd >= 0
                 && controller.originalAudioStart >= 0
                 ? controller.originalAudioEnd - controller.originalAudioStart : 0
-            guard sentenceAudioDur > 1.1, text.count >= 3 else { return }
-            // Provisional sentence: 700ms throttle. Send at
-            // once if the last provisional went out >=700ms
-            // ago, otherwise schedule ONE send at the 700ms
-            // boundary carrying the latest text (never
-            // rescheduled by newer updates).
+            let firstCueWindow = seekFirstCueStartedAt.map {
+                Date().timeIntervalSince($0) < 20
+            } ?? false
+            let firstCuePending = firstCueWindow && !seekFirstCueShown
+            // Build 97 bounded exception: steady state keeps
+            // 1.1s gate + 700ms throttle. Only the first cue
+            // after open/seek/restart uses 0.35s + 250ms, so a
+            // long first sentence can show provisional before
+            // its late final; pacing lead stays 2.5s.
+            let gateSec = firstCuePending ? 0.35 : 1.1
+            let throttleSec = firstCuePending ? 0.25 : 0.7
+            AppLog.write("subtitle",
+                "provisional gate chars=\(text.count) sentenceDuration=\(String(format: "%.1f", sentenceAudioDur)) gateSec=\(gateSec) firstAfterSeek=\(firstCuePending) pass=\(sentenceAudioDur > gateSec && text.count >= 3)")
+            guard sentenceAudioDur > gateSec, text.count >= 3 else {
+                if firstCuePending {
+                    provisionalGateRetryTask?.cancel()
+                    provisionalGateRetryTask = Task { [self] in
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            let latest = controller.original
+                            guard !latest.isEmpty,
+                                  !controller.originalIsFinal,
+                                  latest != lastProvisionalSentText
+                            else { return }
+                            AppLog.write("subtitle",
+                                "provisional gate retry firstAfterSeek=true chars=\(latest.count)")
+                            lastProvisionalSentText = latest
+                            lastProvisionalSentAt = Date()
+                            sendForTranslation(latest, final: false)
+                        }
+                    }
+                }
+                return
+            }
+            provisionalGateRetryTask?.cancel()
+            provisionalGateRetryTask = nil
             let sinceLast = Date().timeIntervalSince(lastProvisionalSentAt)
-            if sinceLast >= 0.7 {
+            if sinceLast >= throttleSec {
                 lastProvisionalSentText = text
                 lastProvisionalSentAt = Date()
                 sendForTranslation(text, final: false)
             } else if !provisionalScheduled {
                 provisionalScheduled = true
-                let wait = 0.7 - sinceLast
+                let wait = throttleSec - sinceLast
                 translateDebounce?.cancel()
                 translateDebounce = Task { [self] in
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -8138,6 +8289,12 @@ struct LivePlayerView: View {
         .onChange(of: controller.translated) { text in
             if !text.isEmpty, let t0 = seekSubtitleStartAt {
                 AppLog.write("subtitle", "seek subtitle recoveryMs=\(Int(Date().timeIntervalSince(t0) * 1000)) target=\(String(format: "%.1f", seekSubtitleTarget)) vlc=\(String(format: "%.1f", current)) rawRangeStart=\(String(format: "%.1f", controller.originalRawRangeStart)) estimatedStart=\(String(format: "%.1f", controller.originalAudioStart)) sentenceEnd=\(String(format: "%.1f", controller.originalAudioEnd)) offset=\(String(format: "%.2f", controller.timingOffsetSec)) source=live")
+                selfTest?.record(SelfTestPlaybackEvent(
+                    kind: .seekRecovery, current: current,
+                    start: controller.originalAudioStart,
+                    end: controller.originalAudioEnd,
+                    recoveryMs: Int(Date().timeIntervalSince(t0) * 1000),
+                    detail: "target=\(String(format: "%.1f", seekSubtitleTarget)) source=live"))
                 seekSubtitleStartAt = nil
             }
             checkSubtitleReady()
@@ -8351,6 +8508,12 @@ struct LivePlayerView: View {
     }
     private func logDropped(_ cue: DisplayCue, reason: String,
                             now: Double) {
+        selfTest?.record(SelfTestPlaybackEvent(
+            kind: .dropped, current: now, start: cue.start,
+            end: cue.end,
+            lagSec: cue.start >= 0 ? now - cue.start : -1,
+            provisional: !cue.final, final: cue.final,
+            chars: cue.source.count, detail: "reason=\(reason)"))
         AppLog.write("subtitle", "dropped subtitle reason=\(reason) rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) provisional=\(!cue.final) queueDepth=\(displayQueueDepth)")
     }
     /// Put a cue on screen now. Behind cues (clock past
@@ -8367,6 +8530,35 @@ struct LivePlayerView: View {
         let behind = cue.start >= 0 && now > cue.start + 0.5
         displayMinSec = behind
             ? 0 : min(2.0, max(0.8, Double(cue.text.count) / 12.0))
+        let firstCueWindow = seekFirstCueStartedAt.map {
+            Date().timeIntervalSince($0) < 20
+        } ?? false
+        if firstCueWindow, !seekFirstCueShown {
+            seekFirstCueShown = true
+            let latencyMs = seekFirstCueStartedAt.map {
+                Int(Date().timeIntervalSince($0) * 1000)
+            } ?? -1
+            AppLog.write("subtitle",
+                "first-after-seek cue displayed provisional=\(!cue.final) latencyMs=\(latencyMs) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+        }
+        if !cue.final {
+            AppLog.write("subtitle",
+                "provisional displayed chars=\(cue.source.count) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) firstAfterSeek=\(firstCueWindow) inPlace=\(inPlace)")
+            selfTest?.record(SelfTestPlaybackEvent(
+                kind: .provisionalDisplayed, current: now,
+                start: cue.start, end: cue.end,
+                lagSec: cue.start >= 0 ? now - cue.start : -1,
+                provisional: true, final: false,
+                chars: cue.source.count,
+                detail: "firstAfterSeek=\(firstCueWindow) inPlace=\(inPlace)"))
+        }
+        selfTest?.record(SelfTestPlaybackEvent(
+            kind: .aligned, current: now, start: cue.start,
+            end: cue.end,
+            lagSec: cue.start >= 0 ? now - cue.start : -1,
+            provisional: !cue.final, final: cue.final,
+            chars: cue.source.count,
+            detail: "inPlace=\(inPlace) queueDepth=\(displayQueueDepth)"))
         logAligned(cue, now: now, inPlace: inPlace)
     }
 
@@ -8386,6 +8578,23 @@ struct LivePlayerView: View {
             // A provisional translation landing after the
             // final of the same sentence must not downgrade it.
             if shown.final, !cue.final {
+                // Build 97: a longer provisional continuation
+                // of the same long sentence is newer evidence,
+                // not stale, when the short final landed first
+                // (build96: final chars=4, then provisional
+                // chars=28/49 dropped, final chars=55 late).
+                let extendsSentence = cue.source.count > shown.source.count
+                    || cue.end > shown.end + 0.5
+                let firstCueWindow = seekFirstCueStartedAt.map {
+                    Date().timeIntervalSince($0) < 20
+                } ?? false
+                if extendsSentence,
+                   firstCueWindow || cue.end - cue.start > 6 {
+                    AppLog.write("subtitle",
+                        "provisional extension accepted after-final chars=\(cue.source.count) shownChars=\(shown.source.count) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) firstAfterSeek=\(firstCueWindow)")
+                    showCue(cue, now: now, inPlace: true)
+                    return
+                }
                 logDropped(cue,
                            reason: "stale-provisional-after-final",
                            now: now)
@@ -8412,10 +8621,22 @@ struct LivePlayerView: View {
             isSameSentence($0, cue)
         }) {
             if displayQueue[i].final, !cue.final {
-                logDropped(cue,
-                           reason: "stale-provisional-after-final",
-                           now: now)
-                return
+                let extendsSentence = cue.source.count
+                    > displayQueue[i].source.count
+                    || cue.end > displayQueue[i].end + 0.5
+                let firstCueWindow = seekFirstCueStartedAt.map {
+                    Date().timeIntervalSince($0) < 20
+                } ?? false
+                guard extendsSentence,
+                      firstCueWindow || cue.end - cue.start > 6
+                else {
+                    logDropped(cue,
+                               reason: "stale-provisional-after-final",
+                               now: now)
+                    return
+                }
+                AppLog.write("subtitle",
+                    "provisional extension accepted queued-final chars=\(cue.source.count) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) firstAfterSeek=\(firstCueWindow)")
             }
             displayQueue[i] = cue
             runDisplayQueue()
@@ -8557,10 +8778,22 @@ struct LivePlayerView: View {
                         < displayMinSec,
                        !seekInside, !behind, !shownIsProvisional,
                        !controller.translated.isEmpty {
+                        if seekFirstCueStartedAt.map({
+                            Date().timeIntervalSince($0) < 20
+                        }) ?? false {
+                            AppLog.write("subtitle",
+                                "display gate reason=min-duration provisional=\(!cue.final) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+                        }
                         return false
                     }
                     if cue.start >= 0, !seekInside,
                        now < cue.start - 0.3 {
+                        if seekFirstCueStartedAt.map({
+                            Date().timeIntervalSince($0) < 20
+                        }) ?? false {
+                            AppLog.write("subtitle",
+                                "display gate reason=future provisional=\(!cue.final) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+                        }
                         return false // future: wait for its start
                     }
                     if cueIsProvisional {
@@ -10933,6 +11166,9 @@ struct LivePlayerView: View {
     /// 封面同一来源），未缓存则按需拉取一次；无 rel（相册/
     /// 文件/SMB）无服务端封面，直接不显示。
     private func loadDetailCover() async {
+        // Self-test: no cover cache reads/writes for the
+        // fixture item.
+        guard !isSelfTest else { return }
         // Seed the tag editor when the panel (re)opens on a
         // different video; same-video reopen keeps local
         // edits (they were already saved server-side).
@@ -11825,6 +12061,9 @@ struct LivePlayerView: View {
     /// still happens solely from the 生成字幕 button.
     @discardableResult
     private func loadLocalPregenIfExists(allowManual: Bool = false) -> Bool {
+        // Self-test measures the realtime pipeline: a local
+        // pregenerated track must never short-circuit it.
+        guard !isSelfTest else { return false }
         // Global switch off: no auto-load; manual open passes allowManual.
         guard !manualOff, defaultTranslateEnabled || allowManual else { return false }
         // Before probe lock: a local track in either
@@ -12132,6 +12371,13 @@ struct LivePlayerView: View {
             as? String ?? "?"
         AppLog.write("player",
             "playback open version=\(version) build=\(build) quality=\(playerQuality) effective=\(effectiveQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(bandwidthSupportedQuality) recommended=\(recommendedQuality) locked=\(qualityLocked)")
+        if isSelfTest {
+            current = max(initialPosition, 0)
+            scrubValue = current
+            selfTest?.record(SelfTestPlaybackEvent(
+                kind: .playbackOpen, current: current,
+                detail: "quality=\(playerQuality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) locked=\(qualityLocked)"))
+        }
         index = items.firstIndex(where: { $0.url == url }) ?? 0
         // VLC mode: no AVPlayerItem at all until fallback.
         // Creating one starts its resource loader streaming
@@ -12289,7 +12535,7 @@ struct LivePlayerView: View {
             pictureCoverShown = shown
             pictureCoverAnchor = at
             if !shown { pictureCoverFailed = false }
-            if shown, let rel = item.rel {
+            if shown, let rel = item.rel, !isSelfTest {
                 pictureCoverImage = nil
                 if let url = PersistentImageCache.shared
                     .cachedCoverURL(rel: rel),
@@ -12338,6 +12584,12 @@ struct LivePlayerView: View {
             seekAnchorFrom = current
             seekAnchorTarget = current
             let prior = effectiveQuality
+            if isManualQuality {
+                AppLog.write("player", "manual quality sticky reason=\(reason) tier=\(playerQuality) at=\(String(format: "%.1f", at))")
+                announce("画面卡顿，正在按\(qualityLabel)恢复播放")
+                reloadPictureQuality(playerQuality)
+                return true
+            }
             let target = reason == "seek-mismatch"
                 ? seekRecoveryQuality : stallDowngradeQuality
             let curIdx = Self.qualityTiers
@@ -12449,12 +12701,15 @@ struct LivePlayerView: View {
         // recognizer work; FFmpeg + recognition follow in the
         // background and subtitles catch up.
         if useVLC {
-            let picURL = pictureURL(for: item, quality: effectiveQuality, startSec: 0)
+            let startAt = isSelfTest ? max(initialPosition, 0) : 0
+            let picURL = pictureURL(for: item, quality: effectiveQuality, startSec: startAt)
             noteExpectedPictureURL(picURL, reason: "start")
-            vlcEngine.sync(url: picURL, time: 0, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item), audioStreamTemplate: audioStreamTemplate(for: item, quality: effectiveQuality))
+            vlcEngine.sync(url: picURL, time: startAt, playing: true, rate: speed, smb: SMBStreaming.descriptor(for: item), audioURL: vlcURL(for: item), audioStreamTemplate: audioStreamTemplate(for: item, quality: effectiveQuality))
             if transcodeActive { fetchTranscodeDuration() }
             maybeStartAutoNetTest()
         }
+        seekFirstCueStartedAt = Date()
+        seekFirstCueShown = false
         armInfoToast()
         loadResolution(item.url)
         schedulePrecache()
@@ -12491,6 +12746,8 @@ struct LivePlayerView: View {
         // re-probes unless a manual pick is in force.
         probeLockedLang = nil
         seekSubtitleStartAt = nil
+        seekFirstCueStartedAt = Date()
+        seekFirstCueShown = false
         if controller.enabled { controller.stop() }
         controller.clearSubtitles()
         lastSent = ""
@@ -12539,6 +12796,7 @@ struct LivePlayerView: View {
     /// Pre-cache next head + previous stop point; evict outside the
     /// prev/current/next window; warm translation for the language.
     private func schedulePrecache() {
+        guard !isSelfTest else { return }
         let cache = PlayerPrecacheManager.shared
         // v6.2: in VLC mode AV+VLC already stream the same file;
         // precache downloads starved the muted AV subtitle
@@ -12986,6 +13244,8 @@ struct LivePlayerView: View {
         if useVLC {
             current = scrubValue
             seekSubtitleStartAt = Date()
+            seekFirstCueStartedAt = Date()
+            seekFirstCueShown = false
             seekSubtitleTarget = scrubValue
             seekBaselineAt = Date()
             translateSeq += 1; translateDebounce?.cancel()
@@ -13176,6 +13436,8 @@ struct LivePlayerView: View {
                       height: want.height / fitH)
     }
     private func step(_ delta: Int) {
+        // Self-test: single fixture item, episode step off.
+        guard !isSelfTest else { return }
         let next = index + delta
         guard items.indices.contains(next) else { return }
         switchTo(next)
@@ -13299,12 +13561,67 @@ struct LivePlayerView: View {
         vlcEngine.stopPiP()
         pregenManager.enterPiP()
     }
+    // MARK: Self-test bridge (build 97)
+    private func publishSelfTestSnapshot(open: Bool? = nil) {
+        guard let selfTest = selfTest else { return }
+        selfTest.updateSnapshot(SelfTestPlaybackSnapshot(
+            current: current, duration: duration,
+            isPlaying: isPlaying,
+            playerQuality: playerQuality,
+            effectiveQuality: effectiveQuality,
+            supportedQuality: bandwidthSupportedQuality,
+            locked: qualityLocked,
+            mediaKind: mediaKind(for: expectedPictureURL),
+            badge: infoBadgeText,
+            videoWidth: Int(videoPixelSize.width),
+            videoHeight: Int(videoPixelSize.height),
+            pipReady: vlcEngine.isPiPReady,
+            pipActive: vlcEngine.isPiPActive
+                || PiPManager.shared.isActive,
+            playbackOpen: open ?? (player != nil)))
+    }
+    private func executeSelfTestCommand() {
+        guard let selfTest = selfTest, let command = selfTest.command
+        else { return }
+        switch command {
+        case .seek(let target):
+            // Same path as a scrub release: isolation,
+            // pacing re-anchor and recognition restart are
+            // exactly the user-seek ones.
+            if !scrubbing { beginScrub() }
+            let clamped = duration > 0
+                ? min(max(target, 0), max(duration - 1, 0))
+                : max(target, 0)
+            scrubValue = clamped
+            endScrub()
+        case .setPlaying(let playing):
+            setPlaying(playing)
+        case .switchQuality(let quality):
+            switchQuality(quality)
+        case .close:
+            close()
+        }
+        publishSelfTestSnapshot()
+    }
     private func togglePlay() {
+        setPlaying(nil)
+    }
+    /// Explicit play/pause (self-test runner) or toggle
+    /// when target is nil (UI tap). One path, so pause
+    /// intent / scrub intent / AV muting stay identical.
+    private func setPlaying(_ targetOverride: Bool?) {
         // Album original still resolving: nothing to
         // play/pause yet, load() starts it on arrival.
         guard photoResolvingIndex == nil else { return }
         guard let player else { return }
         if waitingForSubtitles {
+            if targetOverride == false {
+                // Explicit pause while held: stay held.
+                isPlaying = false
+                if useVLC { vlcEngine.setUserPlaying(false) }
+                player.pause()
+                return
+            }
             AppLog.write("subtitle", "wait released: manual play")
             finishSubtitleWait(hint: nil); return
         }
@@ -13316,8 +13633,9 @@ struct LivePlayerView: View {
             // reports playing and the mirror lagged, so
             // pause taps re-paused instead of toggling.
             player.pause(); player.isMuted = true; player.volume = 0
-            let target = scrubbing ? !wasPlayingBeforeScrub
-                : !vlcEngine.userWantsPlaying
+            let target = targetOverride ?? (scrubbing
+                ? !wasPlayingBeforeScrub
+                : !vlcEngine.userWantsPlaying)
             if scrubbing { wasPlayingBeforeScrub = target }
             _isPlaying.wrappedValue = target
             // Mid-drag: only record intent for release;
@@ -13327,15 +13645,18 @@ struct LivePlayerView: View {
                 vlcEngine.setUserPlaying(target)
             }
             AppLog.write("player", "toggle play target=\(target) scrubbing=\(scrubbing) stalled=\(pictureStalled)")
+            publishSelfTestSnapshot()
             return
         }
-        if player.rate > 0 {
-            player.pause(); isPlaying = false
-        } else {
+        let target = targetOverride ?? !(player.rate > 0)
+        if target {
             player.play(); if speed != 1 { player.rate = speed }; isPlaying = true
+        } else {
+            player.pause(); isPlaying = false
         }
+        publishSelfTestSnapshot()
     }
-    private func close() { photoResolveGeneration += 1; if let rid = photoRequestID { PHImageManager.default().cancelImageRequest(rid); photoRequestID = nil }; photoResolvingIndex = nil; OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
+    private func close() { selfTest?.record(SelfTestPlaybackEvent(kind: .closed, current: current)); publishSelfTestSnapshot(open: false); photoResolveGeneration += 1; if let rid = photoRequestID { PHImageManager.default().cancelImageRequest(rid); photoRequestID = nil }; photoResolvingIndex = nil; OrientationManager.setPlayerOverride(nil); PregenManager.shared.setPlaybackActive(false); PiPManager.shared.stopIfActive(); waitingForSubtitles = false; translateGeneration += 1; controller.resetPipeline(reason: "exit-playback"); player?.pause(); vlcEngine.stop(); PlayerPrecacheManager.shared.clearAll(); dismiss() }
     private func loadResolution(_ u: URL) {
         // In VLC mode the AVPlayerItem is an empty placeholder
         // and SMB items carry a yuanku-smb:// URL: AVAsset can
@@ -13559,6 +13880,9 @@ struct LivePlayerView: View {
         infoToastShrinking = false
         withAnimation(chromeAnimation) { infoToastVisible = true }
         AppLog.write("player", "info badge show generation=\(infoBadgeGeneration) kind=\(mediaKind(for: expectedPictureURL)) label=\(infoToastLabel.isEmpty ? "none" : infoToastLabel) videoSize=\(w)x\(h) range=\(infoToastDynamicRange) detail=\(infoToastVideoDetail) audio=\(infoToastAudioCodec) \(infoToastChannelLabel) highSubtitle=\(infoToastHighSubtitle)")
+        selfTest?.record(SelfTestPlaybackEvent(
+            kind: .badgeShow, current: current,
+            detail: "badge=\(infoBadgeText) label=\(infoToastLabel) kind=\(mediaKind(for: expectedPictureURL)) videoSize=\(w)x\(h) effective=\(effectiveQuality)"))
         Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             await MainActor.run {

@@ -78,6 +78,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         // Build 50: migrate the saved pre-generation engine to
         // WhisperKit and delete downloaded Whisper.cpp models.
+        // Build 97: a self-test that crashed mid-playback
+        // left its settings backup behind; restore the
+        // user's quality/lock/nettest/translate settings
+        // before anything reads them.
+        SelfTestSettingsBackup.restoreIfNeeded()
         LegacyWhisperCppCleanup.run()
         // Build 95: loopback picture proxies listen before
         // first playback, never race first HLS/original.

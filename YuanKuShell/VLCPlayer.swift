@@ -66,6 +66,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var isPiPActive = false {
         didSet { Self.anyPiPActive = isPiPActive }
     }
+    /// Build 97 self-test: PiP controller exists and can
+    /// start (ready only -- the automated test never
+    /// enters PiP; background endurance stays manual).
+    var isPiPReady: Bool { pipController != nil }
     // Build 37: isPiPActive is set true BEFORE start (build
     // 25); if the system silently drops the start and the
     // state-change handler never fires, anyPiPActive would
