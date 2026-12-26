@@ -217,6 +217,8 @@ struct SelfTestManifest {
         } else if path.hasPrefix("/") || !path.contains("://") {
             resolved = URL(string: path, relativeTo: base)?
                 .absoluteURL
+        } else {
+            resolved = nil
         }
         guard let url = resolved,
               url.user == nil, url.password == nil,
