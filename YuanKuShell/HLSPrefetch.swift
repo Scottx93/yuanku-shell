@@ -26,6 +26,8 @@ final class HLSPrefetchProxy {
     private let queue = DispatchQueue(label: "yuanku.hlsproxy")
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
+    private var listenerReady = false
+    private let readySemaphore = DispatchSemaphore(value: 0)
 
     // Current session (one picture stream at a time).
     private var sessionID = 0
@@ -73,8 +75,19 @@ final class HLSPrefetchProxy {
             if case .ready = s, let p = l.port {
                 self.queue.async {
                     self.port = p.rawValue
+                    if !self.listenerReady {
+                        self.listenerReady = true
+                        self.readySemaphore.signal()
+                    }
                     AppLog.write("hlsproxy",
                         "listening 127.0.0.1:\(p.rawValue)")
+                }
+            } else if case .failed(let err) = s {
+                AppLog.write("hlsproxy", "listener failed \(err)")
+                self.queue.async {
+                    self.listener = nil; self.port = 0
+                    self.listenerReady = false
+                    self.readySemaphore.signal()
                 }
             }
         }
@@ -105,9 +118,24 @@ final class HLSPrefetchProxy {
     /// playlist URL for VLC, or nil to fall back to direct.
     func prepare(remotePlaylist: URL, segBase: URLComponents,
                  cacheKey: String, startSec: Double) -> URL? {
+        // Build 95: same force-ready path as origproxy.
+        // Build 94 first HLS switch raced listener startup,
+        // prepare returned nil and pictureURL silently used
+        // the direct playlist (vlc ERROR index.m3u8).
+        if port == 0 {
+            queue.sync { startListener() }
+            let waited = readySemaphore.wait(
+                timeout: .now() + 1.5)
+            AppLog.write("hlsproxy",
+                "prepare wait ready=\(waited == .success) port=\(port)")
+        }
         var result: URL?
         queue.sync {
-            guard port != 0 else { return }
+            guard port != 0 else {
+                AppLog.write("hlsproxy",
+                    "prepare FAILED port=0")
+                return
+            }
             sessionID += 1
             let sid = sessionID
             for (_, t) in inFlight { t.cancel() }
@@ -403,18 +431,38 @@ final class HLSPrefetchProxy {
                          forHTTPHeaderField: "Cookie")
         }
         let task = urlSession.dataTask(with: req) {
-            [weak self] data, resp, _ in
+            [weak self] data, resp, err in
             let code = (resp as? HTTPURLResponse)?
                 .statusCode ?? 0
             if code == 200, let data, !data.isEmpty {
                 done(data)
-            } else if code == 503, prefetch, retry {
+            } else if (code == 401 || code == 503), retry {
+                // Playlist and priority segment too, not only
+                // prefetch: cookie readiness / generator busy
+                // must not surface as a dead index.m3u8.
+                AppLog.write("hlsproxy",
+                    "fetch status=\(code) retry=1 prefetch=\(prefetch) path=\(url.path)")
+                if code == 401 {
+                    Task { [weak self] in
+                        let cookies = await WKWebsiteDataStore
+                            .default().httpCookieStore
+                            .allCookies()
+                        let header = HTTPCookie
+                            .requestHeaderFields(
+                                with: cookies)["Cookie"]
+                        self?.queue.async {
+                            self?.cookieHeader = header
+                        }
+                    }
+                }
                 DispatchQueue.global().asyncAfter(
-                    deadline: .now() + 2) {
+                    deadline: .now() + (code == 503 ? 2 : 0.5)) {
                     _ = self?.fetch(url, prefetch: prefetch,
                                     retry: false, done: done)
                 }
             } else {
+                AppLog.write("hlsproxy",
+                    "fetch FAILED status=\(code) prefetch=\(prefetch) path=\(url.path) err=\(err?.localizedDescription ?? "-")")
                 done(nil)
             }
         }
