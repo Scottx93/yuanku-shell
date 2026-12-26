@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-// Build 97: automated self-test playback session.
+// Build 97/99: automated self-test playback session.
 // The server owns the fixture (GET /api/selftest/manifest);
 // the app never guesses a video URL, filename or rel. The
 // report carries only the manifest id, hash prefix,
@@ -21,6 +21,10 @@ struct SelfTestSeekPoints: Equatable {
     var longSentenceSeek: Double
     var steadyStart: Double
     var pausePoint: Double
+    /// Build 99: expectCueId per point when the manifest
+    /// carries it (v1/v2 both do); identity judging prefers
+    /// these ids over nearest-start guessing.
+    var expectCueIds: [String: String] = [:]
 }
 
 struct SelfTestManifest {
@@ -55,14 +59,18 @@ struct SelfTestManifest {
             + "video=\(width)x\(height)"
     }
 
-    /// Tolerant parse of the parallel server contract:
-    /// protocol/version/id/rel/videoPath|urlPath/
-    /// durationSec|duration/width/height/
-    /// expectedCues[{id,start,end,text,kind}]/
-    /// seekPoints{firstCueSeek,longSentenceSeek,
-    /// steadyStart,pausePoint}/sha256/size. Numbers may
-    /// arrive as NSNumber or String; the payload may be
-    /// wrapped in manifest/data. Unknown keys are ignored.
+    /// Tolerant parse of the server contract, fixture
+    /// v1 and v2 alike (build 99): id (or video.id),
+    /// version|selfTestVersion|fixtureVersion,
+    /// protocol|protocolVersion, rel/videoPath|videoURL
+    /// (top level or video.*), durationSec|duration,
+    /// width/height, size|sizeBytes, sha256,
+    /// expectedCues|cues[{id,start|startSec,end|endSec,
+    /// text,kind|type}], seekPoints as a dict of
+    /// {atSec,expectCueId} / plain numbers, or an array
+    /// of {id|name,atSec,expectCueId}. Numbers may arrive
+    /// as NSNumber or String; the payload may be wrapped
+    /// in manifest/data. Unknown keys are ignored.
     static func parse(_ data: Data) -> SelfTestManifest? {
         guard let raw = try? JSONSerialization.jsonObject(with: data),
               var root = raw as? [String: Any] else { return nil }
@@ -74,18 +82,32 @@ struct SelfTestManifest {
                     || nested["urlPath"] != nil {
             root = nested
         }
+        // v1/v2 both nest a video{...} copy of id/rel/
+        // videoPath/duration/size/sha/dims; top level wins,
+        // video.* is the fallback so either shape parses.
+        let video = root["video"] as? [String: Any] ?? [:]
         func str(_ keys: [String]) -> String {
-            for k in keys {
-                if let v = root[k] as? String, !v.isEmpty { return v }
-                if let v = root[k] as? NSNumber { return v.stringValue }
+            for src in [root, video] {
+                for k in keys {
+                    if let v = src[k] as? String, !v.isEmpty {
+                        return v
+                    }
+                    if let v = src[k] as? NSNumber {
+                        return v.stringValue
+                    }
+                }
             }
             return ""
         }
         func num(_ keys: [String]) -> Double {
-            for k in keys {
-                if let v = root[k] as? NSNumber { return v.doubleValue }
-                if let v = root[k] as? String,
-                   let d = Double(v) { return d }
+            for src in [root, video] {
+                for k in keys {
+                    if let v = src[k] as? NSNumber {
+                        return v.doubleValue
+                    }
+                    if let v = src[k] as? String,
+                       let d = Double(v) { return d }
+                }
             }
             return 0
         }
@@ -111,48 +133,92 @@ struct SelfTestManifest {
             cues.append(SelfTestExpectedCue(
                 id: cid, start: start, end: end,
                 text: c["text"] as? String ?? "",
-                kind: c["kind"] as? String ?? ""))
+                kind: (c["kind"] as? String)
+                    ?? (c["type"] as? String) ?? ""))
         }
         cues.sort { $0.start < $1.start }
         var seek: SelfTestSeekPoints?
-        if let sp = root["seekPoints"] as? [String: Any] {
-            func snum(_ keys: [String]) -> Double? {
-                for k in keys {
-                    if let v = sp[k] as? NSNumber { return v.doubleValue }
-                    if let v = sp[k] as? String,
-                       let d = Double(v) { return d }
-                    // Server contract: {atSec, expectCueId, note}.
-                    if let d = sp[k] as? [String: Any] {
-                        for dk in ["atSec", "at", "sec", "start"] {
-                            if let v = d[dk] as? NSNumber {
-                                return v.doubleValue
-                            }
-                            if let v = d[dk] as? String,
-                               let n = Double(v) { return n }
-                        }
+        // Normalise seekPoints (dict or array) into
+        // name -> (atSec, expectCueId?) first, so v1/v2
+        // and either container shape share one path.
+        var seekRaw: [String: (at: Double, cue: String?)] = [:]
+        func seekAt(_ value: Any) -> (Double, String?)? {
+            if let v = value as? NSNumber {
+                return (v.doubleValue, nil)
+            }
+            if let v = value as? String, let d = Double(v) {
+                return (d, nil)
+            }
+            if let d = value as? [String: Any] {
+                for dk in ["atSec", "at", "sec", "start",
+                           "startSec"] {
+                    if let v = d[dk] as? NSNumber {
+                        return (v.doubleValue,
+                                d["expectCueId"] as? String
+                                    ?? d["cueId"] as? String)
+                    }
+                    if let v = d[dk] as? String,
+                       let n = Double(v) {
+                        return (n, d["expectCueId"] as? String
+                                    ?? d["cueId"] as? String)
                     }
                 }
-                return nil
             }
-            if let a = snum(["firstCueSeek", "firstCue", "first"]),
-               let b = snum(["longSentenceSeek", "longSentence", "long"]),
-               let c = snum(["steadyStart", "steady"]),
-               let d = snum(["pausePoint", "pause"]) {
-                seek = SelfTestSeekPoints(
-                    firstCueSeek: a, longSentenceSeek: b,
-                    steadyStart: c, pausePoint: d)
+            return nil
+        }
+        if let sp = root["seekPoints"] as? [String: Any] {
+            for (k, v) in sp {
+                if let parsed = seekAt(v) {
+                    seekRaw[k] = parsed
+                }
             }
+        } else if let sp = root["seekPoints"] as? [Any] {
+            for entry in sp {
+                guard let d = entry as? [String: Any],
+                      let name = (d["id"] as? String)
+                        ?? (d["name"] as? String),
+                      let parsed = seekAt(d) else { continue }
+                seekRaw[name] = parsed
+            }
+        }
+        func seekPoint(_ keys: [String])
+            -> (at: Double, cue: String?)? {
+            for k in keys {
+                if let v = seekRaw[k] { return v }
+            }
+            return nil
+        }
+        if let a = seekPoint(["firstCueSeek", "firstCue", "first"]),
+           let b = seekPoint(["longSentenceSeek", "longSentence",
+                              "long"]),
+           let c = seekPoint(["steadyStart", "steady"]),
+           let d = seekPoint(["pausePoint", "pause"]) {
+            var expect: [String: String] = [:]
+            for (name, point) in [("firstCueSeek", a),
+                                  ("longSentenceSeek", b),
+                                  ("steadyStart", c),
+                                  ("pausePoint", d)] {
+                if let cue = point.cue { expect[name] = cue }
+            }
+            seek = SelfTestSeekPoints(
+                firstCueSeek: a.at, longSentenceSeek: b.at,
+                steadyStart: c.at, pausePoint: d.at,
+                expectCueIds: expect)
         }
         var m = SelfTestManifest(
             protocolVersion: str(["protocol", "protocolVersion"]),
-            version: str(["version"]),
+            // Fixture v1/v2 declare selfTestVersion (the
+            // build-98 report showed version=? for v1).
+            version: str(["version", "selfTestVersion",
+                          "fixtureVersion"]),
             id: str(["id", "fixtureId", "name"]),
             rel: {
                 let v = str(["rel"])
                 return v.isEmpty ? nil : v
             }(),
             videoPath: {
-                let v = str(["videoPath", "urlPath", "path", "url"])
+                let v = str(["videoPath", "videoURL", "urlPath",
+                             "path", "url"])
                 return v.isEmpty ? nil : v
             }(),
             durationSec: num(["durationSec", "duration"]),
@@ -161,7 +227,8 @@ struct SelfTestManifest {
             expectedCues: cues,
             seekPoints: seek,
             sha256: str(["sha256", "hash"]).lowercased(),
-            size: Int64(num(["size", "fileSize", "bytes"])))
+            size: Int64(num(["size", "sizeBytes", "fileSize",
+                             "bytes"])))
         // Validation: fatal = cannot play the fixture as
         // contracted; warn = play, but say so in the report.
         if m.rel == nil { m.fatalIssues.append("manifest 缺 rel") }
@@ -238,6 +305,38 @@ struct SelfTestManifest {
 
     private static func defaultPort(_ scheme: String?) -> Int {
         scheme?.lowercased() == "https" ? 443 : 80
+    }
+
+    func cue(id: String) -> SelfTestExpectedCue? {
+        expectedCues.first { $0.id == id }
+    }
+
+    /// Build 99: the one cue-identity rule shared by the
+    /// first/long/steady phases and the evidence check.
+    /// A displayed sentence belongs to the speech cue
+    /// whose start is nearest (within 1.6s -- recognizer
+    /// bounds drift, merged sentences start early), or,
+    /// when the estimate swallowed head silence (first
+    /// cue estimated at 0.2s vs expected 2.0s in the
+    /// build-98 log), the speech cue it overlaps most.
+    /// Silence cues never take identity.
+    func cueIdentity(start: Double, end: Double)
+        -> SelfTestExpectedCue? {
+        let speech = expectedCues.filter { $0.kind != "silence" }
+        guard start >= 0, !speech.isEmpty else { return nil }
+        if let nearest = speech.min(by: {
+            abs($0.start - start) < abs($1.start - start)
+        }), abs(nearest.start - start) <= 1.6 {
+            return nearest
+        }
+        guard end > start else { return nil }
+        let overlapped = speech.map { cue in
+            (cue, min(end, cue.end) - max(start, cue.start))
+        }.filter { $0.1 > 0 }
+        guard let best = overlapped.max(by: { $0.1 < $1.1 }),
+              best.1 >= min(1.0, best.0.duration * 0.4)
+        else { return nil }
+        return best.0
     }
 
     /// Expected cue whose speech onset a seek is testing:
@@ -348,6 +447,12 @@ enum SelfTestSettingsBackup {
 
 enum SelfTestPlaybackCommand: Equatable {
     case seek(Double)
+    /// Build 99: reload the picture stream at a valid
+    /// position and play. A plain seek on an ended/stopped
+    /// VLC player is a no-op (build-98 pause phase sat at
+    /// the tail for 20s), so pause/quality phases reopen
+    /// first whenever steady ran to the end.
+    case reopen(Double)
     case setPlaying(Bool)
     case switchQuality(String)
     case close
@@ -369,6 +474,14 @@ struct SelfTestPlaybackSnapshot: Equatable {
     var pipActive: Bool = false
     var playbackOpen: Bool = false
     var ended: Bool = false
+    /// Build 99: live link evidence + freshness stamp, so
+    /// the auto judgement can prove its snapshot was
+    /// published after the switch (build 98 judged a
+    /// stale manual-720 snapshot as auto effective=720).
+    var mbps: Double = 0
+    var recommendedQuality: String = ""
+    var publishedAt: Date = .distantPast
+    var publishSeq: Int = 0
 }
 
 struct SelfTestPlaybackEvent {
@@ -380,6 +493,7 @@ struct SelfTestPlaybackEvent {
         case provisionalDisplayed
         case seekRecovery
         case qualitySwitch
+        case reopened
         case firstResult
         case closed
     }
@@ -434,6 +548,13 @@ final class SelfTestPlaybackSession: ObservableObject {
         }
 
     @Published private(set) var commandSeq = 0
+    /// Build 99: last command the player actually
+    /// executed. The runner waits for this ack before
+    /// sending the next command -- back-to-back sends in
+    /// one runloop turn coalesce in SwiftUI onChange, so
+    /// build 98's setPlaying+seek+pause collapsed to the
+    /// pause alone and the seek never happened.
+    @Published private(set) var executedSeq = 0
     private(set) var command: SelfTestPlaybackCommand?
     @Published private(set) var snapshot = SelfTestPlaybackSnapshot()
     /// Banner text shown over the player (phase + hint).
@@ -448,13 +569,20 @@ final class SelfTestPlaybackSession: ObservableObject {
         events = []
         cancelRequested = false
         snapshot = SelfTestPlaybackSnapshot()
+        executedSeq = 0
         logCursor = SelfTestLogCursor(entries: AppLog.shared.entries)
     }
 
-    func send(_ command: SelfTestPlaybackCommand) {
+    @discardableResult
+    func send(_ command: SelfTestPlaybackCommand) -> Int {
         self.command = command
         commandSeq += 1
         AppLog.write("selftest", "command \(command) seq=\(commandSeq)")
+        return commandSeq
+    }
+
+    func markExecuted(seq: Int) {
+        if seq > executedSeq { executedSeq = seq }
     }
 
     func requestCancel() {
@@ -488,12 +616,16 @@ final class SelfTestPlaybackSession: ObservableObject {
             || old.ended != next.ended
             || old.isPlaying != next.isPlaying
             || old.locked != next.locked
+            || old.supportedQuality != next.supportedQuality
         let now = Date()
         guard material
                 || now.timeIntervalSince(lastSnapshotAt) >= 0.25
         else { return }
         lastSnapshotAt = now
-        snapshot = next
+        var stamped = next
+        stamped.publishedAt = now
+        stamped.publishSeq = old.publishSeq + 1
+        snapshot = stamped
     }
 
     /// AppLog lines appended since the last call (fallback

@@ -6914,12 +6914,22 @@ struct LivePlayerView: View {
                  ? "码率：自动 · \(qualityLabel)"
                  : "码率：\(qualityLabel)")
         AppLog.write("player",
-            "quality switch -> \(quality) effective=\(effectiveQuality) t=\(String(format: "%.1f", current))")
+            "quality switch -> \(quality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) recommended=\(recommendedQuality) t=\(String(format: "%.1f", current))")
         selfTest?.record(SelfTestPlaybackEvent(
             kind: .qualitySwitch, current: current,
-            detail: "quality=\(quality) effective=\(effectiveQuality) kind=\(mediaKind(for: expectedPictureURL))"))
+            detail: "quality=\(quality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) recommended=\(recommendedQuality) kind=\(mediaKind(for: expectedPictureURL))"))
         if effectiveQuality != before {
             reloadPictureQuality(effectiveQuality)
+        }
+        if isSelfTest {
+            // Build 99: @AppStorage playerQuality may still
+            // read stale in this call stack, so the snapshot
+            // published right after a switch can carry the
+            // old manual tier (build-98 auto judged 720).
+            // Republish next runloop turn once it settles.
+            DispatchQueue.main.async { [self] in
+                publishSelfTestSnapshot()
+            }
         }
     }
     /// 自动 with no speed-test recommendation yet: play at
@@ -12389,7 +12399,7 @@ struct LivePlayerView: View {
             scrubValue = current
             selfTest?.record(SelfTestPlaybackEvent(
                 kind: .playbackOpen, current: current,
-                detail: "quality=\(playerQuality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) locked=\(qualityLocked)"))
+                detail: "quality=\(playerQuality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) recommended=\(recommendedQuality) locked=\(qualityLocked)"))
         }
         index = items.firstIndex(where: { $0.url == url }) ?? 0
         // VLC mode: no AVPlayerItem at all until fallback.
@@ -13577,7 +13587,7 @@ struct LivePlayerView: View {
         vlcEngine.stopPiP()
         pregenManager.enterPiP()
     }
-    // MARK: Self-test bridge (build 97)
+    // MARK: Self-test bridge (build 97/99)
     private func publishSelfTestSnapshot(open: Bool? = nil) {
         guard let selfTest = selfTest else { return }
         selfTest.updateSnapshot(SelfTestPlaybackSnapshot(
@@ -13596,11 +13606,67 @@ struct LivePlayerView: View {
                 || PiPManager.shared.isActive,
             playbackOpen: open ?? (player != nil),
             ended: duration > 0 && current >= duration - 0.75
-                && !isPlaying))
+                && !isPlaying,
+            mbps: RemoteAdaptive.shared.abrSnapshot.mbps,
+            recommendedQuality: recommendedQuality))
+    }
+    /// Build 99: reopen the fixture at a valid position
+    /// after steady ran to the end. A seek on a stopped
+    /// VLC player does nothing and play-at-tail re-ends
+    /// instantly, so this reloads the picture stream at
+    /// the target (new VLCMedia via reloadPicture, the
+    /// quality-switch path) and restarts recognition
+    /// there exactly like a seek release. Self-test only;
+    /// steady pacing / recognition core untouched.
+    private func reopenSelfTestPlayback(at target: Double) {
+        let clamped = duration > 0
+            ? min(max(target, 0.5), max(duration - 5, 0.5))
+            : max(target, 0.5)
+        AppLog.write("selftest",
+            "reopen target=\(String(format: "%.1f", clamped)) from=\(String(format: "%.1f", current)) duration=\(String(format: "%.1f", duration)) quality=\(playerQuality) effective=\(effectiveQuality) supported=\(bandwidthSupportedQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps))")
+        seekPreviewUpgradeWork?.cancel()
+        seekPreviewUpgradeWork = nil
+        seekPreviewQuality = nil
+        seekPreviewRestoreQuality = nil
+        scrubbing = false
+        scrubSessionActive = false
+        seekAnchorFrom = current
+        seekAnchorTarget = clamped
+        current = clamped
+        scrubValue = clamped
+        seekSubtitleStartAt = Date()
+        seekFirstCueStartedAt = Date()
+        seekFirstCueShown = false
+        seekFirstCueTarget = clamped
+        seekSubtitleTarget = clamped
+        seekBaselineAt = Date()
+        translateSeq += 1
+        translateDebounce?.cancel()
+        controller.clearSubtitles()
+        lastSent = ""
+        pendingTranslationText = ""
+        let quality = effectiveQuality
+        let picURL = pictureURL(for: item, quality: quality,
+                                startSec: clamped)
+        noteExpectedPictureURL(picURL, reason: "selftest-reopen")
+        vlcEngine.reloadPicture(
+            url: picURL, startTime: clamped, playing: true,
+            audioStreamTemplate: audioStreamTemplate(
+                for: item, quality: quality))
+        if quality != "original" { fetchTranscodeDuration() }
+        if pregenCues.isEmpty, !manualOff,
+           defaultTranslateEnabled {
+            applyTranslation(force: true)
+        }
+        isPlaying = true
+        selfTest?.record(SelfTestPlaybackEvent(
+            kind: .reopened, current: clamped,
+            detail: "target=\(String(format: "%.1f", clamped)) quality=\(playerQuality) effective=\(quality) supported=\(bandwidthSupportedQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) recommended=\(recommendedQuality) kind=\(mediaKind(for: picURL))"))
     }
     private func executeSelfTestCommand() {
         guard let selfTest = selfTest, let command = selfTest.command
         else { return }
+        let seq = selfTest.commandSeq
         switch command {
         case .seek(let target):
             // Same path as a scrub release: isolation,
@@ -13612,6 +13678,8 @@ struct LivePlayerView: View {
                 : max(target, 0)
             scrubValue = clamped
             endScrub()
+        case .reopen(let target):
+            reopenSelfTestPlayback(at: target)
         case .setPlaying(let playing):
             setPlaying(playing)
         case .switchQuality(let quality):
@@ -13620,6 +13688,12 @@ struct LivePlayerView: View {
             close()
         }
         publishSelfTestSnapshot()
+        selfTest.markExecuted(seq: seq)
+        // Settle republish: quality/playing state backed
+        // by @AppStorage can read stale synchronously.
+        DispatchQueue.main.async { [self] in
+            publishSelfTestSnapshot()
+        }
     }
     private func togglePlay() {
         setPlaying(nil)

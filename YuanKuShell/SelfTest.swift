@@ -5,7 +5,7 @@ import WebKit
 import Photos
 import AVKit
 
-// Build 96/97: in-app automated self-test (Scott 2026-12-26).
+// Build 96/97/99: in-app automated self-test (Scott 2026-12-26).
 // Build 97 actually plays the server self-test fixture
 // (GET /api/selftest/manifest) through the real player:
 // first cue/badge/HLS, long-sentence provisional, steady
@@ -74,6 +74,13 @@ final class SelfTestRunner: ObservableObject {
     private var playbackAttempted = false
     private var cleanupDetail = ""
     private var playbackLogLines: [String] = []
+    /// Build 99: this run's session + phase boundaries,
+    /// so the evidence items judge the same events the
+    /// playback phases judged (by expected-cue identity),
+    /// with the source phase of the worst sentence.
+    private var evidenceSession: SelfTestPlaybackSession?
+    private var phaseMarks: [(name: String, at: Date)] = []
+    private var autoJudgement: (ok: Bool, detail: String)?
 
     func notePresentationDismissed() { presentation = nil }
 
@@ -137,6 +144,9 @@ final class SelfTestRunner: ObservableObject {
         playbackAttempted = false
         cleanupDetail = ""
         playbackLogLines = []
+        evidenceSession = nil
+        phaseMarks = []
+        autoJudgement = nil
         // Crash recovery: a previous run that died
         // mid-playback left its settings backup behind.
         if SelfTestSettingsBackup.restoreIfNeeded() {
@@ -560,15 +570,88 @@ final class SelfTestRunner: ObservableObject {
 
     private func waitUntil(
         timeout: Double,
+        pollMs: UInt64 = 200,
         _ condition: () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return true }
             if Task.isCancelled { return false }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try? await Task.sleep(
+                nanoseconds: pollMs * 1_000_000)
         }
         return condition()
+    }
+
+    // MARK: First-display samples by cue identity (build 99)
+
+    struct FirstDisplaySample {
+        var cueId: String
+        var cueStart: Double
+        var kind: String
+        var event: SelfTestPlaybackEvent
+        /// Pacing lag from the later of estimated/expected
+        /// onset, so head silence swallowed into the first
+        /// estimate is not counted as subtitle lag.
+        var lag: Double
+        var phase: String
+    }
+
+    func phaseName(at date: Date) -> String {
+        phaseMarks.last { $0.at <= date }?.name ?? "pre"
+    }
+
+    /// The one first-display rule for first/long/steady
+    /// and evidence: aligned, inPlace=false only (final
+    /// in-place/cumulative updates never count), first
+    /// display per expected-cue identity only -- the same
+    /// sentence replayed across a seek/reopen is not
+    /// counted twice. Unmatched estimates fall back to a
+    /// start bucket so they still count once.
+    func firstDisplaySamples(
+        events: [SelfTestPlaybackEvent],
+        manifest: SelfTestManifest
+    ) -> [FirstDisplaySample] {
+        var seen = Set<String>()
+        var samples: [FirstDisplaySample] = []
+        for event in events.sorted(by: { $0.at < $1.at }) {
+            guard event.kind == .aligned, !event.inPlace,
+                  event.start >= 0 else { continue }
+            let cue = manifest.cueIdentity(
+                start: event.start, end: event.end)
+            let identity = cue?.id
+                ?? "start-\(Int((event.start / 2).rounded()))"
+            guard seen.insert(identity).inserted else {
+                continue
+            }
+            let lag = cue.map {
+                event.current - max(event.start, $0.start)
+            } ?? event.lagSec
+            samples.append(FirstDisplaySample(
+                cueId: identity,
+                cueStart: cue?.start ?? event.start,
+                kind: cue?.kind ?? "unmatched",
+                event: event, lag: lag,
+                phase: phaseName(at: event.at)))
+        }
+        return samples
+    }
+
+    /// Distinct cue identities with a final aligned event
+    /// (in-place finals complete a sentence; they just
+    /// never count as a first display above).
+    func finalCueIds(
+        events: [SelfTestPlaybackEvent],
+        manifest: SelfTestManifest,
+        since: Date = .distantPast
+    ) -> Set<String> {
+        Set(events.filter {
+            $0.kind == .aligned && $0.final && $0.at >= since
+                && $0.start >= 0
+        }.map {
+            manifest.cueIdentity(start: $0.start, end: $0.end)?.id
+                ?? "start-\(Int(($0.start / 2).rounded()))"
+        })
     }
 
     private static func tierIndex(_ tier: String) -> Int {
@@ -602,6 +685,7 @@ final class SelfTestRunner: ObservableObject {
         }
         playbackAttempted = true
         let session = SelfTestPlaybackSession()
+        evidenceSession = session
         session.begin()
         session.onCancel = { [weak self] in self?.cancel() }
         let seed: (mbps: Double, latencyMs: Double)? =
@@ -635,23 +719,111 @@ final class SelfTestRunner: ObservableObject {
                     startedAt: startedAt)
             return true
         }
-        func firstSubtitleEvent(
-            since: Date, minStart: Double
-        ) -> SelfTestPlaybackEvent? {
-            session.events
-                .filter {
-                    $0.at >= since
-                        && ($0.kind == .aligned
-                            || $0.kind == .provisionalDisplayed)
-                        && $0.start >= minStart
+        // Build 99: phase marks attribute every subtitle
+        // sample to its source phase in the evidence item.
+        func markPhase(_ name: String) {
+            phaseMarks.append((name, Date()))
+            AppLog.write("selftest", "phase \(name) start")
+        }
+        // Serialized commands: wait for the player's ack
+        // before sending the next, so SwiftUI onChange
+        // coalescing cannot drop a seek/pause/switch
+        // sent in the same runloop turn (build-98 root
+        // cause: setPlaying+seek+pause collapsed to pause).
+        @discardableResult
+        func sendCmd(_ command: SelfTestPlaybackCommand)
+            async -> Date {
+            let sentAt = Date()
+            let seq = session.send(command)
+            let acked = await waitUntil(timeout: 5, pollMs: 50) {
+                session.executedSeq >= seq
+            }
+            if !acked, !Task.isCancelled {
+                AppLog.write("selftest",
+                    "command ack timeout seq=\(seq) command=\(command) executedSeq=\(session.executedSeq)")
+            }
+            return sentAt
+        }
+        /// Land at a valid playing position before the
+        /// pause/quality phases. If steady ran to the end
+        /// (ended/stopped/at tail), reopen/reload at the
+        /// target instead of seeking a stopped player and
+        /// waiting at the tail; then confirm landed +
+        /// playing + advancing before judging anything.
+        func ensurePlayingAt(
+            target: Double, phase: String
+        ) async -> (ok: Bool, detail: String) {
+            let startedAt = Date()
+            let snap0 = session.snapshot
+            let tail = manifest.durationSec - 3
+            let needsReopen = !snap0.playbackOpen
+                || snap0.ended
+                || snap0.current >= tail
+                || (snap0.duration > 0
+                    && snap0.current >= snap0.duration - 3)
+            var action = "already-landed"
+            if needsReopen {
+                action = "reopen"
+                AppLog.write("selftest",
+                    "phase \(phase) reopen reason=ended-or-tail current=\(String(format: "%.1f", snap0.current)) duration=\(String(format: "%.1f", snap0.duration)) ended=\(snap0.ended) open=\(snap0.playbackOpen) target=\(String(format: "%.1f", target))")
+                await sendCmd(.reopen(target))
+            } else if abs(snap0.current - target) > 2
+                        || !snap0.isPlaying {
+                action = "seek"
+                AppLog.write("selftest",
+                    "phase \(phase) seek current=\(String(format: "%.1f", snap0.current)) playing=\(snap0.isPlaying) target=\(String(format: "%.1f", target))")
+                await sendCmd(.setPlaying(true))
+                await sendCmd(.seek(target))
+            }
+            let landed = await waitUntil(timeout: 30) {
+                let snap = session.snapshot
+                return snap.playbackOpen && snap.isPlaying
+                    && !snap.ended
+                    && snap.current >= target - 1.5
+                    && snap.current <= target + 8
+                    && snap.publishedAt >= startedAt
+            }
+            var advancing = false
+            if landed {
+                let base = session.snapshot.current
+                advancing = await waitUntil(timeout: 10) {
+                    session.snapshot.isPlaying
+                        && session.snapshot.current >= base + 0.5
                 }
-                .min(by: { $0.at < $1.at })
+            }
+            let snap = session.snapshot
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let detail = String(
+                format: "%@ target=%.1f landed=%@ advancing=%@ current=%.1f playing=%@ ended=%@ elapsed=%.1fs",
+                action, target,
+                landed ? "true" : "false",
+                advancing ? "true" : "false",
+                snap.current,
+                snap.isPlaying ? "true" : "false",
+                snap.ended ? "true" : "false", elapsed)
+            AppLog.write("selftest",
+                "phase \(phase) ensure-playing \(detail)")
+            return (landed && advancing, detail)
         }
 
         // -- First cue + badge 720P + HLS proxy --
         var t0 = Date()
         if !cancelled("playback-first", t0) {
+            markPhase("first")
             session.phaseText = "自动化自测 1/6：首句 / 720P badge / HLS 代理…"
+            // Build 99: judge the expected cue by identity
+            // (expectCueId when declared), same first-display
+            // rule as steady/evidence.
+            let expected = seek.expectCueIds["firstCueSeek"]
+                .flatMap { manifest.cue(id: $0) }
+                ?? manifest.expectedCue(
+                    nearSeek: seek.firstCueSeek, preferLong: false)
+            func firstSample() -> FirstDisplaySample? {
+                guard let expected else { return nil }
+                return firstDisplaySamples(
+                    events: session.events, manifest: manifest)
+                    .first { $0.cueId == expected.id }
+            }
             let opened = await waitUntil(timeout: 30) {
                 let snap = session.snapshot
                 return snap.playbackOpen
@@ -660,29 +832,26 @@ final class SelfTestRunner: ObservableObject {
                         $0.kind == .badgeShow
                             && $0.detail.contains("720")
                     }
-                    && firstSubtitleEvent(
-                        since: .distantPast,
-                        minStart: seek.firstCueSeek - 3) != nil
+                    && firstSample() != nil
             }
             noteManual("first")
             let snap = session.snapshot
             let badge = session.events.last {
                 $0.kind == .badgeShow
             }
-            let first = firstSubtitleEvent(
-                since: .distantPast,
-                minStart: seek.firstCueSeek - 3)
-            let expected = manifest.expectedCue(
-                nearSeek: seek.firstCueSeek, preferLong: false)
-            var latencyText = "首字幕延迟无样本"
+            let sample = firstSample()
+            var latencyText = "首字幕无 expected cue 身份样本"
             var latencyOK = false
-            if let first, let expected {
+            if let sample, let expected {
+                let first = sample.event
                 let latency = first.current - expected.start
                 latencyOK = latency <= 3
                 latencyText = String(
-                    format: "首字幕 provisional=%@，距 expected speech onset %.1fs（目标≤3s），start 对齐差 %.1fs",
+                    format: "首字幕 cue=%@ provisional=%@，距 expected speech onset %.1fs（目标≤3s），first-display lag=%.2fs，start 对齐差 %.1fs",
+                    expected.id,
                     first.provisional ? "true" : "false",
-                    latency, first.start - expected.start)
+                    latency, sample.lag,
+                    first.start - expected.start)
             }
             let detail = "playbackOpen=\(snap.playbackOpen) "
                 + "kind=\(snap.mediaKind) quality=\(snap.playerQuality) "
@@ -690,6 +859,8 @@ final class SelfTestRunner: ObservableObject {
                 + "badge=\(badge?.detail ?? "none") "
                 + "videoSize=\(snap.videoWidth)x\(snap.videoHeight)；"
                 + latencyText
+            AppLog.write("selftest",
+                "phase first end opened=\(opened) \(latencyText)")
             if opened, latencyOK, manualViolations.isEmpty {
                 setItem("playback-first", .pass, detail,
                         startedAt: t0)
@@ -700,41 +871,50 @@ final class SelfTestRunner: ObservableObject {
                         detail + "；未满足：打开/HLS/badge720/首字幕≤3s/手动720",
                         startedAt: t0)
             }
-            _ = opened
         }
 
         // -- Long sentence provisional --
         t0 = Date()
         if !cancelled("playback-long", t0) {
+            markPhase("long")
             session.phaseText = "自动化自测 2/6：seek 长句，测 provisional…"
-            session.send(.setPlaying(true))
-            let seekAt = Date()
-            session.send(.seek(seek.longSentenceSeek))
-            let expected = manifest.expectedCue(
-                nearSeek: seek.longSentenceSeek, preferLong: true)
+            await sendCmd(.setPlaying(true))
+            let seekAt = await sendCmd(.seek(seek.longSentenceSeek))
+            let expected = seek.expectCueIds["longSentenceSeek"]
+                .flatMap { manifest.cue(id: $0) }
+                ?? manifest.expectedCue(
+                    nearSeek: seek.longSentenceSeek, preferLong: true)
+            func longSample() -> FirstDisplaySample? {
+                guard let expected else { return nil }
+                return firstDisplaySamples(
+                    events: session.events, manifest: manifest)
+                    .first {
+                        $0.cueId == expected.id
+                            && $0.event.at >= seekAt
+                    }
+            }
             let arrived = await waitUntil(timeout: 25) {
-                firstSubtitleEvent(
-                    since: seekAt,
-                    minStart: seek.longSentenceSeek - 3) != nil
+                longSample() != nil
             }
             noteManual("long")
-            let first = firstSubtitleEvent(
-                since: seekAt,
-                minStart: seek.longSentenceSeek - 3)
-            var detail = "seek 长句后首字幕无样本"
+            let sample = longSample()
+            var detail = "seek 长句后无 expected cue 身份首显样本"
             var ok = false
-            if let first, let expected {
+            if let sample, let expected {
+                let first = sample.event
                 let latency = first.current - expected.start
                 ok = arrived && latency <= 3
                 detail = String(
-                    format: "长句 expected 时长 %.1fs；首字幕 provisional=%@%@，距 speech onset %.1fs（目标≤3s），seek 后墙钟 %.1fs，start 对齐差 %.1fs",
-                    expected.duration,
+                    format: "长句 cue=%@ expected 时长 %.1fs；首字幕 provisional=%@%@，距 speech onset %.1fs（目标≤3s），first-display lag=%.2fs，seek 后墙钟 %.1fs，start 对齐差 %.1fs",
+                    expected.id, expected.duration,
                     first.provisional ? "true" : "false",
                     first.provisional ? "" : "（final 先到，provisional 未验证）",
-                    latency,
+                    latency, sample.lag,
                     first.at.timeIntervalSince(seekAt),
                     first.start - expected.start)
             }
+            AppLog.write("selftest",
+                "phase long end arrived=\(arrived) \(detail)")
             if ok {
                 setItem("playback-long", .pass, detail,
                         startedAt: t0)
@@ -749,38 +929,32 @@ final class SelfTestRunner: ObservableObject {
         // -- Steady: first-display lag, final dedupe --
         t0 = Date()
         if !cancelled("playback-steady", t0) {
-            AppLog.write("selftest", "phase steady start")
-            session.send(.setPlaying(true))
-            let seekAt = Date()
-            session.send(.seek(seek.steadyStart))
-            func sentenceKey(_ event: SelfTestPlaybackEvent) -> String {
-                if let cue = manifest.expectedCues.min(by: {
-                    abs($0.start - event.start) < abs($1.start - event.start)
-                }), abs(cue.start - event.start) <= 1.6 {
-                    return cue.id
-                }
-                return "start-\(Int((event.start / 2).rounded()))"
+            markPhase("steady")
+            await sendCmd(.setPlaying(true))
+            let seekAt = await sendCmd(.seek(seek.steadyStart))
+            // Build 99: same identity first-display rule as
+            // first/long/evidence; steady samples are the
+            // steady-kind cues first shown in this phase.
+            func steadySamples() -> [FirstDisplaySample] {
+                firstDisplaySamples(
+                    events: session.events, manifest: manifest)
+                    .filter {
+                        $0.kind == "steady"
+                            && $0.event.at >= seekAt
+                    }
             }
-            func steadyEvents() -> [SelfTestPlaybackEvent] {
-                session.events.filter {
-                    $0.kind == .aligned && $0.at >= seekAt
-                        && $0.start >= seek.steadyStart - 2
-                }
-            }
-            func firstDisplays() -> [SelfTestPlaybackEvent] {
-                var seen = Set<String>()
-                return steadyEvents().filter {
-                    seen.insert(sentenceKey($0)).inserted
-                }
-            }
-            func finalSentences() -> Set<String> {
-                Set(steadyEvents().filter(\.final).map(sentenceKey))
+            func steadyFinals() -> Set<String> {
+                finalCueIds(events: session.events,
+                            manifest: manifest, since: seekAt)
+                    .filter {
+                        manifest.cue(id: $0)?.kind == "steady"
+                    }
             }
             let remaining = max(10, manifest.durationSec - seek.steadyStart)
             let deadline = Date().addingTimeInterval(remaining + 15)
             while Date() < deadline, !Task.isCancelled {
-                let firstCount = firstDisplays().count
-                let finalCount = finalSentences().count
+                let firstCount = steadySamples().count
+                let finalCount = steadyFinals().count
                 session.phaseText = "自动化自测 3/6：steady 首显 \(firstCount)/20 · final \(finalCount)/20…"
                 let snap = session.snapshot
                 if finalCount >= 20 { break }
@@ -791,25 +965,36 @@ final class SelfTestRunner: ObservableObject {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
             noteManual("steady")
-            let firsts = firstDisplays()
-            let finals = finalSentences()
-            let lags = firsts.map(\.lagSec).filter { $0 >= -1 }
-            let droppedFinal = session.events.filter {
+            let samples = steadySamples()
+            let finals = steadyFinals()
+            let lags = samples.map(\.lag)
+            let droppedFinal = Set(session.events.filter {
                 $0.kind == .dropped && $0.final && $0.at >= seekAt
-            }.count
+            }.map {
+                manifest.cueIdentity(
+                    start: $0.start, end: $0.end)?.id
+                    ?? "start-\(Int(($0.start / 2).rounded()))"
+            }).count
             let staleProvisional = session.events.filter {
                 $0.kind == .dropped && !$0.final && $0.at >= seekAt
                     && $0.detail.contains("stale-provisional")
             }.count
             let med = Self.median(lags)
-            let maxLag = lags.max() ?? 0
+            let worst = samples.max { $0.lag < $1.lag }
+            let maxLag = worst?.lag ?? 0
             let ended = session.snapshot.ended
                 || session.snapshot.current >= manifest.durationSec - 0.75
-            let detail = String(
+            var detail = String(
                 format: "first-display n=%d median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；final n=%d（目标≥20）；dropped final=%d（目标0）；stale provisional=%d（单独统计，不计失败）；ended=%@",
-                firsts.count, med, maxLag, finals.count,
+                samples.count, med, maxLag, finals.count,
                 droppedFinal, staleProvisional,
                 ended ? "true" : "false")
+            if let worst {
+                detail += String(
+                    format: "；worst cue=%@ start=%.1f lag=%.2fs phase=%@",
+                    worst.cueId, worst.cueStart, worst.lag,
+                    worst.phase)
+            }
             AppLog.write("selftest", "phase steady end \(detail)")
             if finals.count >= 20, med <= 0.5, maxLag <= 1.5,
                droppedFinal == 0 {
@@ -820,37 +1005,52 @@ final class SelfTestRunner: ObservableObject {
                 setItem("playback-steady", .fail, detail, startedAt: t0)
             } else {
                 setItem("playback-steady", .warn,
-                        detail + "；视频已结束/超时，final 样本不足，后续阶段继续",
+                        detail + "；视频已结束/超时，final 样本不足，后续阶段 reopen 继续",
                         startedAt: t0)
             }
         }
 
         // -- Pause 5s / resume --
+        // Build 99: steady may have ended the fixture.
+        // Reopen/reload at the pause point and confirm
+        // landed/playing/advancing first; never pause or
+        // wait for resume at the tail.
         t0 = Date()
         if !cancelled("playback-pause", t0) {
-            session.phaseText = "自动化自测 4/6：暂停 5 秒后恢复…"
-            session.send(.setPlaying(true))
-            session.send(.seek(seek.pausePoint))
-            let playing = await waitUntil(timeout: 30) {
-                session.snapshot.isPlaying
-                    && session.snapshot.current
-                        > seek.pausePoint + 0.5
-            }
+            markPhase("pause")
+            session.phaseText = "自动化自测 4/6：定位暂停点，暂停 5 秒后恢复…"
+            let pauseTarget = min(
+                seek.pausePoint,
+                max(5, manifest.durationSec - 15))
+            let ensured = await ensurePlayingAt(
+                target: pauseTarget, phase: "pause")
             playbackLogLines += session.drainNewLogLines()
             let logMark = playbackLogLines.count
-            session.send(.setPlaying(false))
-            let paused = await waitUntil(timeout: 5) {
-                !session.snapshot.isPlaying
-            }
-            let pausedAt = session.snapshot.current
-            _ = await waitUntil(timeout: 5) { false }
-            let drift = abs(session.snapshot.current - pausedAt)
-            session.send(.setPlaying(true))
-            let resumed = await waitUntil(timeout: 20) {
-                session.snapshot.isPlaying
-                    && session.snapshot.current > pausedAt + 1
+            var paused = false
+            var drift = 0.0
+            var resumed = false
+            if ensured.ok, !Task.isCancelled {
+                await sendCmd(.setPlaying(false))
+                paused = await waitUntil(timeout: 5) {
+                    !session.snapshot.isPlaying
+                }
+                let pausedAt = session.snapshot.current
+                _ = await waitUntil(timeout: 5) { false }
+                drift = abs(session.snapshot.current - pausedAt)
+                await sendCmd(.setPlaying(true))
+                resumed = await waitUntil(timeout: 15) {
+                    session.snapshot.isPlaying
+                        && !session.snapshot.ended
+                        && session.snapshot.current > pausedAt + 1
+                }
+                AppLog.write("selftest",
+                    "phase pause end paused=\(paused) drift=\(String(format: "%.2f", drift)) resumed=\(resumed) current=\(String(format: "%.1f", session.snapshot.current))")
+            } else {
+                AppLog.write("selftest",
+                    "phase pause skipped pause/resume: not landed (\(ensured.detail))")
             }
             noteManual("pause")
+            playbackLogLines += session.drainNewLogLines()
             let newLines = Array(
                 playbackLogLines.dropFirst(logMark))
             func count(_ needle: String) -> Int {
@@ -860,13 +1060,13 @@ final class SelfTestRunner: ObservableObject {
             let downgrades = count("stall auto-downgrade")
             let recovers = count("auto-recover reason=")
             let detail = String(
-                format: "seek 后播放=%@，暂停确认=%@，暂停 5s 位置漂移 %.2fs，恢复推进=%@，effective=%@；暂停/恢复日志 trueFreeze=%d autoDowngrade=%d autoRecover=%d（目标全 0）",
-                playing ? "true" : "false",
+                format: "定位 %@；暂停确认=%@，暂停 5s 位置漂移 %.2fs，恢复推进=%@，effective=%@；暂停/恢复日志 trueFreeze=%d autoDowngrade=%d autoRecover=%d（目标全 0）",
+                ensured.detail,
                 paused ? "true" : "false", drift,
                 resumed ? "true" : "false",
                 session.snapshot.effectiveQuality,
                 freezes, downgrades, recovers)
-            if playing, paused, drift <= 0.6, resumed,
+            if ensured.ok, paused, drift <= 0.6, resumed,
                freezes == 0, downgrades == 0, recovers == 0 {
                 setItem("playback-pause", .pass, detail,
                         startedAt: t0)
@@ -879,8 +1079,16 @@ final class SelfTestRunner: ObservableObject {
         }
 
         // -- Manual sticky / auto / original / back 720 --
+        // Build 99: reopen to a valid mid-fixture point
+        // first if ended/near tail (switching quality at
+        // t=duration reload-seeks the tail and stalls);
+        // judge auto only from evidence published after
+        // the switch -- fresh snapshot or the quality
+        // switch event/log -- never a stale manual-720
+        // snapshot. Confirm landed/playing at each tier.
         t0 = Date()
         if !cancelled("playback-quality", t0) {
+            markPhase("quality")
             session.phaseText = "自动化自测 5/6：auto / 原画代理 / 回 720…"
             playbackLogLines += session.drainNewLogLines()
             let manualDowngrades = playbackLogLines.filter {
@@ -889,54 +1097,190 @@ final class SelfTestRunner: ObservableObject {
                     || $0.contains("seek preview upgrade")
                     || $0.contains("original remote seek480 first")
             }.count
-            session.send(.setPlaying(true))
-            session.send(.switchQuality("auto"))
-            _ = await waitUntil(timeout: 10) {
-                session.snapshot.playerQuality == "auto"
+            let qualityTarget = min(
+                seek.pausePoint,
+                max(5, manifest.durationSec - 25))
+            let ensured = await ensurePlayingAt(
+                target: qualityTarget, phase: "quality")
+            noteManual("quality-ensure")
+            var autoOK = false
+            var autoDetail = "auto 未测（未定位到有效播放点）"
+            var originalOK = false
+            var originalAdvancing = false
+            var originalDetail = "original 未测"
+            var backOK = false
+            var backDetail = "回 720 未测"
+            if ensured.ok, !Task.isCancelled {
+                // -- auto: fresh evidence only --
+                let switchAt = await sendCmd(.switchQuality("auto"))
+                func freshSnapshot() -> SelfTestPlaybackSnapshot? {
+                    let snap = session.snapshot
+                    guard snap.publishedAt >= switchAt,
+                          snap.playerQuality == "auto"
+                    else { return nil }
+                    return snap
+                }
+                func switchEvent() -> SelfTestPlaybackEvent? {
+                    session.events.last {
+                        $0.kind == .qualitySwitch
+                            && $0.at >= switchAt
+                            && $0.detail.contains("quality=auto")
+                    }
+                }
+                _ = await waitUntil(timeout: 20) {
+                    freshSnapshot() != nil || switchEvent() != nil
+                }
+                // Short grace for the snapshot to catch up
+                // with the switch event, then take the
+                // latest of the two as the judgement source.
+                if freshSnapshot() == nil, switchEvent() != nil {
+                    _ = await waitUntil(timeout: 3) {
+                        freshSnapshot() != nil
+                    }
+                }
+                // Let the reload land before reading the
+                // final effective tier from a fresh snapshot.
+                _ = await waitUntil(timeout: 15) {
+                    let snap = session.snapshot
+                    let landed = snap.publishedAt >= switchAt
+                        && snap.playerQuality == "auto"
+                        && snap.isPlaying && !snap.ended
+                        && snap.current >= qualityTarget - 1.5
+                    // Snapshot never caught up but the switch
+                    // event is in: judge from the event
+                    // instead of waiting out the timeout.
+                    let eventOnly = switchEvent() != nil
+                        && Date().timeIntervalSince(switchAt) > 4
+                    return landed || eventOnly
+                }
+                let snap = freshSnapshot()
+                let event = switchEvent()
+                let useSnapshot = snap != nil
+                    && (event == nil
+                        || snap!.publishedAt >= event!.at)
+                var effective = ""
+                var supported = ""
+                var mbps = 0.0
+                var recommended = ""
+                var source = "none"
+                var sourceAt = switchAt
+                if useSnapshot, let snap {
+                    effective = snap.effectiveQuality
+                    supported = snap.supportedQuality
+                    mbps = snap.mbps
+                    recommended = snap.recommendedQuality
+                    source = "snapshot"
+                    sourceAt = snap.publishedAt
+                } else if let event {
+                    effective = Self.token(
+                        in: event.detail, key: "effective") ?? ""
+                    supported = Self.token(
+                        in: event.detail, key: "supported") ?? ""
+                    mbps = Self.number(
+                        in: event.detail, key: "mbps") ?? 0
+                    recommended = Self.token(
+                        in: event.detail, key: "recommended") ?? ""
+                    source = "quality-log"
+                    sourceAt = event.at
+                }
+                autoOK = !effective.isEmpty
+                    && Self.tierIndex(effective) >= 0
+                    && Self.tierIndex(supported) >= 0
+                    && Self.tierIndex(effective)
+                        >= Self.tierIndex(supported)
+                autoDetail = String(
+                    format: "auto effective=%@ supported=%@ mbps=%.2f recommended=%@ 不超 supported=%@（来源 %@，switch 后 %.1fs，phase=quality-auto，current=%.1f playing=%@）",
+                    effective.isEmpty ? "none" : effective,
+                    supported.isEmpty ? "none" : supported,
+                    mbps,
+                    recommended.isEmpty ? "none" : recommended,
+                    autoOK ? "true" : "false", source,
+                    sourceAt.timeIntervalSince(switchAt),
+                    session.snapshot.current,
+                    session.snapshot.isPlaying ? "true" : "false")
+                if source == "none" {
+                    autoDetail += "；switch 后无新鲜 snapshot/quality 日志，旧 snapshot effective=\(session.snapshot.effectiveQuality) 不作判定"
+                }
+                autoJudgement = (autoOK, autoDetail)
+                AppLog.write("selftest",
+                    "phase quality-auto end \(autoDetail)")
+                // -- original: landed + advancing --
+                if !Task.isCancelled {
+                    let at = await sendCmd(
+                        .switchQuality("original"))
+                    originalOK = await waitUntil(timeout: 30) {
+                        let s2 = session.snapshot
+                        return s2.publishedAt >= at
+                            && s2.effectiveQuality == "original"
+                            && s2.mediaKind == "origproxy"
+                            && s2.isPlaying && !s2.ended
+                    }
+                    if originalOK {
+                        let base = session.snapshot.current
+                        originalAdvancing = await waitUntil(
+                            timeout: 15) {
+                            session.snapshot.current > base + 0.5
+                        }
+                    }
+                    originalDetail = String(
+                        format: "original kind=%@ landed=%@ 推进=%@ current=%.1f elapsed=%.1fs",
+                        session.snapshot.mediaKind,
+                        originalOK ? "true" : "false",
+                        originalAdvancing ? "true" : "false",
+                        session.snapshot.current,
+                        Date().timeIntervalSince(at))
+                    AppLog.write("selftest",
+                        "phase quality-original end \(originalDetail)")
+                }
+                // -- back to manual 720: fresh snapshot --
+                if !Task.isCancelled {
+                    let at = await sendCmd(.switchQuality("720"))
+                    backOK = await waitUntil(timeout: 30) {
+                        let s2 = session.snapshot
+                        return s2.publishedAt >= at
+                            && s2.playerQuality == "720"
+                            && s2.effectiveQuality == "720"
+                            && s2.mediaKind == "hlsproxy"
+                            && s2.badge.contains("720")
+                            && s2.isPlaying && !s2.ended
+                    }
+                    var backAdvancing = false
+                    if backOK {
+                        let base = session.snapshot.current
+                        backAdvancing = await waitUntil(
+                            timeout: 10) {
+                            session.snapshot.current > base + 0.5
+                        }
+                    }
+                    backDetail = String(
+                        format: "回 720 hlsproxy+badge=%@ 推进=%@ current=%.1f elapsed=%.1fs",
+                        backOK ? "true" : "false",
+                        backAdvancing ? "true" : "false",
+                        session.snapshot.current,
+                        Date().timeIntervalSince(at))
+                    AppLog.write("selftest",
+                        "phase quality-back720 end \(backDetail)")
+                }
+            } else {
+                AppLog.write("selftest",
+                    "phase quality skipped switches: not landed (\(ensured.detail))")
             }
-            // Let ABR / reload settle before judging.
-            _ = await waitUntil(timeout: 6) { false }
-            let autoSnap = session.snapshot
-            let autoOK = Self.tierIndex(autoSnap.effectiveQuality)
-                >= Self.tierIndex(autoSnap.supportedQuality)
-                && Self.tierIndex(autoSnap.effectiveQuality) >= 0
             let hasSample = lastNettestMbps > 0
                 || !(UserDefaults.standard.string(
                     forKey: "netTestRecommendedQuality") ?? "")
                     .isEmpty
-            if !Task.isCancelled {
-                session.send(.switchQuality("original"))
-            }
-            let originalOK = await waitUntil(timeout: 40) {
-                session.snapshot.effectiveQuality == "original"
-                    && session.snapshot.mediaKind == "origproxy"
-            }
-            let originalAt = session.snapshot.current
-            let originalAdvancing = await waitUntil(timeout: 15) {
-                session.snapshot.current > originalAt + 0.5
-            }
-            if !Task.isCancelled {
-                session.send(.switchQuality("720"))
-            }
-            let backOK = await waitUntil(timeout: 40) {
-                session.snapshot.playerQuality == "720"
-                    && session.snapshot.effectiveQuality == "720"
-                    && session.snapshot.mediaKind == "hlsproxy"
-                    && session.snapshot.badge.contains("720")
-            }
-            let detail = "手动 720 全程 sticky 违规="
+            let detail = "定位 " + ensured.detail + "；"
+                + "手动 720 全程 sticky 违规="
                 + "\(manualViolations.count)"
                 + (manualViolations.isEmpty
                    ? "" : "（" + manualViolations
                         .joined(separator: "；") + "）")
                 + "，手动期自动降档/preview 日志=\(manualDowngrades)；"
-                + "auto effective=\(autoSnap.effectiveQuality) "
-                + "supported=\(autoSnap.supportedQuality) "
-                + "不超 supported=\(autoOK)；"
-                + "original kind=\(originalOK ? "origproxy" : session.snapshot.mediaKind) "
-                + "推进=\(originalAdvancing)；"
-                + "回 720 hlsproxy+badge=\(backOK)"
-            if manualViolations.isEmpty, manualDowngrades == 0,
+                + autoDetail + "；"
+                + originalDetail + "；"
+                + backDetail
+            if ensured.ok, manualViolations.isEmpty,
+               manualDowngrades == 0,
                autoOK, originalOK, backOK {
                 setItem("playback-quality",
                         originalAdvancing ? .pass : .warn,
@@ -945,7 +1289,7 @@ final class SelfTestRunner: ObservableObject {
                         startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-quality", t0)
-            } else if !autoOK, !hasSample,
+            } else if ensured.ok, !autoOK, !hasSample,
                       manualViolations.isEmpty,
                       manualDowngrades == 0,
                       originalOK, backOK {
@@ -961,6 +1305,7 @@ final class SelfTestRunner: ObservableObject {
         // -- PiP ready only --
         t0 = Date()
         if !cancelled("pip", t0) {
+            markPhase("pip")
             session.phaseText = "自动化自测 6/6：PiP ready…"
             let ready = await waitUntil(timeout: 10) {
                 session.snapshot.pipReady
@@ -975,7 +1320,7 @@ final class SelfTestRunner: ObservableObject {
 
         // -- Cleanup: always close + restore + clear --
         session.phaseText = "自动化自测：关闭播放器并恢复设置…"
-        session.send(.close)
+        await sendCmd(.close)
         _ = await waitUntil(timeout: 5) {
             presentation == nil
                 || !session.snapshot.playbackOpen
@@ -1251,17 +1596,103 @@ final class SelfTestRunner: ObservableObject {
     }
 
     private func subtitleEvidenceCheck() -> (SelfTestStatus, String) {
+        // Build 99: when this run actually played the
+        // fixture, judge the session events by expected-
+        // cue identity -- first display per sentence only,
+        // across seeks/reopens; final in-place/cumulative
+        // updates never count as first displays (build 98
+        // evidence counted 23 inPlace=false updates incl.
+        // cumulative restarts at lag 4.0s and failed a run
+        // whose steady first-displays were median -0.16 /
+        // max 0.44). Worst sentence reports cue/start/lag/
+        // source phase.
+        if playbackAttempted, let session = evidenceSession,
+           let manifest = manifest {
+            let samples = firstDisplaySamples(
+                events: session.events, manifest: manifest)
+            let lags = samples.map(\.lag)
+            let med = Self.median(lags)
+            let worst = samples.max { $0.lag < $1.lag }
+            let finals = finalCueIds(
+                events: session.events, manifest: manifest)
+            let droppedFinal = Set(session.events.filter {
+                $0.kind == .dropped && $0.final
+            }.map {
+                manifest.cueIdentity(
+                    start: $0.start, end: $0.end)?.id
+                    ?? "start-\(Int(($0.start / 2).rounded()))"
+            }).count
+            let staleProvisional = session.events.filter {
+                $0.kind == .dropped && !$0.final
+                    && $0.detail.contains("stale-provisional")
+            }.count
+            let queues = session.events.filter {
+                $0.kind == .aligned
+            }.compactMap {
+                Self.number(in: $0.detail, key: "queueDepth")
+            }
+            let recoveries = session.events.filter {
+                $0.kind == .seekRecovery
+            }.map(\.recoveryMs)
+            var detail = String(
+                format: "first-display n=%d（按 expected cue 身份去重，跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）；final n=%d；lag median=%.2fs max=%.2fs（目标 median≤0.5 max≤1.5）；queueDepth max=%d；dropped final=%d；stale provisional=%d（单独统计）；seek 首字幕恢复 max=%dms n=%d",
+                samples.count, finals.count, med,
+                worst?.lag ?? 0, Int(queues.max() ?? 0),
+                droppedFinal, staleProvisional,
+                recoveries.max() ?? 0, recoveries.count)
+            if let worst {
+                detail += String(
+                    format: "；worst cue=%@ start=%.1f lag=%.2fs phase=%@ provisional=%@",
+                    worst.cueId, worst.cueStart, worst.lag,
+                    worst.phase,
+                    worst.event.provisional ? "true" : "false")
+            }
+            if samples.isEmpty {
+                return (.fail, detail + "；实际播放但无 first-display 样本")
+            }
+            if med > 0.5 || (worst?.lag ?? 0) > 1.5
+                || (recoveries.max() ?? 0) > 3000 {
+                return (.fail,
+                        detail + "；字幕指标超目标：lag median≤0.5 max≤1.5 seek recovery≤3000ms")
+            }
+            if droppedFinal > 0 {
+                return (.warn, detail + "；有 dropped final")
+            }
+            if samples.count < 20 {
+                return (.warn,
+                        detail + "；first-display 样本不足 20（steady 样本不足时同步警告）")
+            }
+            return (.pass, detail)
+        }
+        // Degraded evidence mode (manifest unavailable):
+        // log lines only, but the same dedupe spirit --
+        // inPlace=false, first per estimated-start
+        // identity (within 1.6s of a counted start is the
+        // same sentence's cumulative restart).
         let lines = recentPlaybackLines
         let aligned = lines.filter { $0.contains("subtitle aligned") }
-        let firstDisplays = aligned.filter {
-            $0.contains("inPlace=false")
+        var countedStarts: [Double] = []
+        var samples: [(start: Double, lag: Double)] = []
+        for line in aligned where line.contains("inPlace=false") {
+            guard let start = Self.number(
+                    in: line, key: "estimatedStart"),
+                  let lag = Self.number(in: line, key: "lagSec")
+            else { continue }
+            if countedStarts.contains(where: {
+                abs($0 - start) <= 1.6
+            }) { continue }
+            countedStarts.append(start)
+            samples.append((start, lag))
         }
-        let lags = firstDisplays.compactMap {
-            Self.number(in: $0, key: "lagSec")
-        }
-        let finalCount = aligned.filter {
+        let lags = samples.map(\.lag)
+        let med = Self.median(lags)
+        let worst = samples.max { $0.lag < $1.lag }
+        let finalCount = Set(aligned.filter {
             $0.contains("provisional=false")
-        }.count
+        }.compactMap {
+            Self.number(in: $0, key: "estimatedStart")
+                .map { Int(($0 / 2).rounded()) }
+        }).count
         let queues = aligned.compactMap {
             Self.number(in: $0, key: "queueDepth")
         }
@@ -1301,36 +1732,29 @@ final class SelfTestRunner: ObservableObject {
         let hasPlayback = lines.contains {
             $0.contains("playback open version=")
         }
-
-        let lagText: String
-        if lags.isEmpty {
-            lagText = "lag 无样本"
-        } else {
-            let sorted = lags.sorted()
-            lagText = String(
-                format: "first-display lag median=%.1fs max=%.1fs",
-                sorted[sorted.count / 2], sorted.last ?? 0)
-        }
-        let firstText: String
-        if firstResults.isEmpty {
-            firstText = "first result 无样本"
-        } else {
-            firstText = "first result n=\(firstResults.count) "
+        let lagText = lags.isEmpty
+            ? "lag 无样本"
+            : String(format: "first-display lag median=%.2fs max=%.2fs",
+                     med, worst?.lag ?? 0)
+        let firstText = firstResults.isEmpty
+            ? "first result 无样本"
+            : "first result n=\(firstResults.count) "
                 + "empty=\(emptyFirst) "
                 + "latencyMs max=\(Int(firstLatencies.max() ?? 0))"
-        }
         let recoveryText = recoveries.isEmpty
             ? "seek 首字幕恢复 无样本"
             : "seek 首字幕恢复 max=\(Int(recoveries.max() ?? 0))ms n=\(recoveries.count)"
-        let sampleText = aligned.count < 20
-            ? "样本不足 aligned<20；" : ""
-        let detail = sampleText
-            + "first-display n=\(firstDisplays.count)；final n=\(finalCount)；\(lagText)；"
+        var detail = "降级证据模式（无 manifest 身份，按 estimatedStart 去重）；"
+            + "first-display n=\(samples.count)；final n=\(finalCount)；\(lagText)；"
             + "queueDepth max=\(Int(queues.max() ?? 0))；dropped final=\(droppedFinal)；stale provisional=\(staleProvisional)；"
             + "\(firstText)；speech true=\(speechTrue) false=\(speechFalse)；"
             + "pacing discontinuity=\(discontinuities)；"
             + "auto-recover=\(autoRecovers)；\(recoveryText)"
-
+        if let worst {
+            detail += String(
+                format: "；worst start=%.1f lag=%.2fs phase=evidence-log",
+                worst.start, worst.lag)
+        }
         if !hasPlayback {
             return (.warn, detail + "；最近日志无播放样本，未测")
         }
@@ -1342,12 +1766,10 @@ final class SelfTestRunner: ObservableObject {
         if aligned.isEmpty {
             return (.warn, detail + "；有播放但 aligned=0，证据不足")
         }
-        let sorted = lags.sorted()
-        let median = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
         let hasSpeechSample = !aligned.isEmpty || speechTrue > 0
             || firstChars.contains { $0 > 0 }
         if hasSpeechSample,
-           median > 0.5 || (lags.max() ?? 0) > 1.5
+           med > 0.5 || (worst?.lag ?? 0) > 1.5
             || (recoveries.max() ?? 0) > 3000 {
             return (.fail,
                     detail + "；字幕指标超目标：lag median≤0.5 max≤1.5 seek recovery≤3000ms")
@@ -1355,8 +1777,8 @@ final class SelfTestRunner: ObservableObject {
         if droppedFinal > 0 || discontinuities > 0 {
             return (.warn, detail + "；有 dropped final/discontinuity")
         }
-        if aligned.count < 20 {
-            return (.warn, detail + "；样本不足，未达20条 aligned")
+        if samples.count < 20 {
+            return (.warn, detail + "；样本不足，未达20条 first-display")
         }
         return (.pass, detail)
     }
@@ -1412,6 +1834,18 @@ final class SelfTestRunner: ObservableObject {
                 openText += isManual
                     ? "；判定：手动档 sticky，effective 与选择一致"
                     : "；判定：effective 未超过 supported"
+            }
+        }
+        // Build 99: the manual-720 preset sitting above
+        // supported is expected; the auto cap is judged
+        // from switch-after evidence in the quality phase,
+        // not from this stale playback-open line.
+        if let auto = autoJudgement {
+            openText += "；本轮 auto 判定：" + auto.detail
+            if auto.ok, status == .warn {
+                status = .pass
+            } else if !auto.ok {
+                status = .fail
             }
         }
         func httpCount(_ code: Int) -> Int {
@@ -1570,7 +2004,7 @@ final class SelfTestRunner: ObservableObject {
             lines.append("  \(item.detail)")
         }
         lines.append("")
-        lines.append("判定说明：实际播放以 manifest fixture 为准：首句/长句首字幕距 expected speech onset≤3s，steady final 去重≥20，lag 按每句首次上屏 median≤0.5s/max≤1.5s，dropped final=0，stale provisional 单独统计，暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto effective 不超 supported，原画 kind=origproxy、回 720 kind=hlsproxy，PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
+        lines.append("判定说明：实际播放以 manifest fixture（v1/v2 兼容解析 id/version/cues/seekPoints）为准：首句/长句按 expected cue 身份首显、距 expected speech onset≤3s，steady final 按身份去重≥20，first-display lag 按每句首次上屏（跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）median≤0.5s/max≤1.5s 并报告最差句 cue/start/lag/来源阶段，dropped final=0，stale provisional 单独统计；steady 播到片尾后暂停/码率阶段先 reopen/reload 到有效点并确认 landed/playing/advancing 再测，不在片尾空等；暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto 按 switch 后最新实时 snapshot/quality 日志判定 effective 不超 supported（报告 mbps/supported/effective 来源与时间），原画 kind=origproxy、回 720 kind=hlsproxy 且均确认推进，PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
         lines.append("")
         lines.append("—— 本轮 App 日志段（已脱敏）——")
         var cursor = runLogCursor
@@ -1579,6 +2013,7 @@ final class SelfTestRunner: ObservableObject {
         let thisRun = thisRunAll.filter { line in
             ["[selftest]", "playback open", "info badge", "seek ",
              "toggle play", "quality switch", "manual quality",
+             "reopen", "abr ", "vlc reload picture",
              "subtitle aligned", "first-after-seek",
              "provisional displayed", "provisional extension",
              "dropped subtitle", "stall auto-downgrade",
