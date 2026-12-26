@@ -1044,6 +1044,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pendingPlaying = playing
         isHoldingAV = false
         if playing {
+            // Build 95: paused duration is not picture
+            // freeze. A/B/C resume instantly downgraded with
+            // rawFrozenSec equal to the pause length.
+            lastRawAdvanceAt = Date()
+            lastClockAdvanceAt = Date()
+            lastVlcAdvanceAt = Date()
+            stallNudgeCount = 0
             subtitleAudioBox.setPictureHeld(false)
             // Re-arm a seek interrupted by pause; watchdog
             // clock starts at resume, not at the seek.
@@ -1067,6 +1074,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // restart, hold pacing/subtitle clock, and
             // never let tick nudge play while paused.
             pauseCount += 1
+            lastRawAdvanceAt = Date()
+            lastClockAdvanceAt = Date()
+            lastVlcAdvanceAt = Date()
             if let target = seekTarget { pausedSeekTarget = target }
             seekTarget = nil; seekStage = 0
             audioStreamRestartWork?.cancel()
@@ -1442,8 +1452,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // build-86 loop is still prevented by the 8s
         // threshold + seek grace (not 2.5s reloads).
         if userPlaying, !alignmentSuspended, rawBounded,
-           player.state == .playing
-            || player.state == .opening,
+           (player.state == .playing
+            || player.state == .opening),
            tickNow0.timeIntervalSince(lastRawAdvanceAt) > 8,
            tickNow0.timeIntervalSince(loadedAt) > 8,
            tickNow0 >= seekGraceUntil.addingTimeInterval(-0.5) {
@@ -1508,8 +1518,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             let rawAtAnchor = abs(rawNow - pictureCoverAnchor) <= 2
             let rawFrozenSec = ladderNow
                 .timeIntervalSince(lastRawAdvanceAt)
+            // After a seek/cover, subtitle audio advancing
+            // does not prove the picture moved. Raw clock
+            // frozen >2.5s enters the recovery ladder
+            // instead of waiting for the 8s true-freeze
+            // downgrade (B log: 8.2s frozen at 1080p).
             let healthyPlaying = player.state == .playing
-                && rawFrozenSec <= 8
+                && rawFrozenSec <= 2.5
                 && (audioAdvancing || rawAtAnchor)
             let ladderAge = ladderNow.timeIntervalSince(
                 max(pictureCoverSince, seekGraceUntil))

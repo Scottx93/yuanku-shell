@@ -250,6 +250,15 @@ final class LiveTranslateController: ObservableObject {
     /// Hint shows briefly, then auto-hides via ready/first-result.
     private func autoRecover(reason: String) {
         guard enabled, externalMode || lastPlayer != nil else { return }
+        // Held PCM (pause/background/stall) cannot produce
+        // results; restarting the recognizer then only
+        // clears cues. Hard errors still recover.
+        if externalBox?.isPictureHeld == true,
+           !reason.contains("error") {
+            AppLog.write("subtitle",
+                "auto-recover suppressed picture-held reason=\(reason)")
+            return
+        }
         let player = lastPlayer
         // Cooldown only: recovery itself is unlimited, but the
         // interval between restarts backs off exponentially while
@@ -620,6 +629,18 @@ final class LiveTranslateController: ObservableObject {
                end - audioStart <= estDur + 2.0 {
                 start = max(start, audioStart) // lower bound only
             }
+            // Build 95 (C log): first segment after a seek /
+            // tier-switch audio restart has no previous
+            // final, and its raw range start is the actual
+            // speech onset (25.8s), while chars/rate stamped
+            // 29.3-30.4s and display landed >5s late. Trust
+            // raw start for that bounded first segment only;
+            // continuous cumulative segments keep build-33
+            // lower-bound behaviour.
+            if prevFinalAudioEnd < 0, audioStart >= 0,
+               end - audioStart <= 12 {
+                start = min(start, audioStart + 0.5)
+            }
             if prevFinalAudioEnd >= 0, prevFinalAudioEnd <= end,
                end - prevFinalAudioEnd <= estDur + 2.5 {
                 start = max(start, prevFinalAudioEnd)
@@ -902,6 +923,34 @@ final class LiveTranslateController: ObservableObject {
         if let externalBox {
             self.externalBox = externalBox
             externalMode = true
+            externalBox.onPictureHeldReleased = { [weak self] duration in
+                Task { @MainActor in
+                    guard let self else { return }
+                    // Pause/background/stall held PCM: that
+                    // wall time produced no recognizer input
+                    // and must not consume no-result budget.
+                    let now = Date()
+                    if self.lastResultAt != .distantPast {
+                        self.lastResultAt = min(
+                            now,
+                            self.lastResultAt
+                                .addingTimeInterval(duration))
+                    }
+                    if let first = self.firstAudioAt {
+                        self.firstAudioAt = min(
+                            now,
+                            first.addingTimeInterval(duration))
+                    }
+                    if self.lastEnergyAt != .distantPast {
+                        self.lastEnergyAt = min(
+                            now,
+                            self.lastEnergyAt
+                                .addingTimeInterval(duration))
+                    }
+                    AppLog.write("subtitle",
+                        "auto-recover clock shifted heldSec=\(String(format: "%.1f", duration))")
+                }
+            }
             // Buffer from now: analyzer preparation must not lose
             // opening speech (same ~12s opening buffer as the tap).
             externalBox.buffering = true
@@ -1838,6 +1887,15 @@ final class TapBox {
     /// stuck picture (build 83). Seek-boost wall-clock
     /// estimate is also gated by this.
     private var pictureHeld = false
+    private var pictureHeldSince: Date?
+    /// Fired on held -> released with held duration so the
+    /// controller can exclude pause/background/stall time
+    /// from no-result auto-recover budgets (build 95).
+    var onPictureHeldReleased: ((TimeInterval) -> Void)?
+    var isPictureHeld: Bool {
+        pacingLock.lock(); defer { pacingLock.unlock() }
+        return pictureHeld
+    }
     /// Last wall-clock moment audio actually advanced:
     /// PCM accepted into pacing, or released to the
     /// recognizer. VLCEngine reads this so a .playing
@@ -1862,13 +1920,24 @@ final class TapBox {
     func setPictureHeld(_ held: Bool) {
         pacingLock.lock()
         let changed = pictureHeld != held
+        var heldDuration: TimeInterval = 0
+        if changed, held {
+            pictureHeldSince = Date()
+        } else if changed, !held {
+            if let since = pictureHeldSince {
+                heldDuration = Date().timeIntervalSince(since)
+            }
+            pictureHeldSince = nil
+        }
         pictureHeld = held
         let releasable = held ? [] : collectReleasableLocked()
         if !held { ensurePacingTimerLocked() }
+        let callback = onPictureHeldReleased
         pacingLock.unlock()
         if changed {
             AppLog.write("subtitle", "pcm pacing picture held=\(held)")
         }
+        if heldDuration > 0.5 { callback?(heldDuration) }
         for item in releasable { deliver(item.buffer, stamp: item.start) }
     }
     private var lastCatchupAt = Date.distantPast
@@ -1973,6 +2042,7 @@ final class TapBox {
         pacingDropped = 0
         catchupDropped = 0
         pictureHeld = false
+        pictureHeldSince = nil
         // Old-position audio must not count as advancing
         // at the new anchor.
         audioAdvanceLock.lock()
@@ -5876,15 +5946,30 @@ struct LivePlayerView: View {
     /// else original (a background speed test then refines
     /// it -- see maybeStartAutoNetTest).
     private var autoQuality: String {
+        let candidate: String
         if let abrQuality,
            Self.qualityTiers.contains(abrQuality) {
-            return abrQuality
+            candidate = abrQuality
+        } else if Self.qualityTiers
+            .contains(recommendedQuality) {
+            candidate = recommendedQuality
+        } else {
+            candidate = RemoteAdaptive.shared
+                .suggestedQualityKey ?? "original"
         }
-        if Self.qualityTiers.contains(recommendedQuality) {
-            return recommendedQuality
-        }
-        return RemoteAdaptive.shared.suggestedQualityKey
-            ?? "original"
+        // Build 95 (B log): stale nettest recommendation
+        // 1080p must not override live 1.55Mbps/supported
+        // 360p at playback start. Auto is capped by the
+        // live latency-discounted supported tier; manual
+        // and locked selections are untouched.
+        guard let supported = RemoteAdaptive.shared
+                .suggestedQualityKey,
+              let candIdx = Self.qualityTiers
+                .firstIndex(of: candidate),
+              let supIdx = Self.qualityTiers
+                .firstIndex(of: supported)
+        else { return candidate }
+        return Self.qualityTiers[max(candIdx, supIdx)]
     }
     private var effectiveQuality: String {
         // Seek-recovery 480p preview overrides even a
@@ -5904,20 +5989,13 @@ struct LivePlayerView: View {
     /// so a repeated stall walks 原画 -> 1080 -> 720 ->
     /// 480 instead of rebuilding the stalled tier.
     private var stallDowngradeQuality: String {
-        let liveMbps = RemoteAdaptive.shared.abrSnapshot.mbps
-        let mbps = liveMbps > 0 ? liveMbps
-            : storedNetTestDownloadMbps
-        let supported: String
-        if mbps >= 3.9 { supported = "1080" }
-        else if mbps >= 2.4 { supported = "720" }
-        else if mbps > 0 { supported = "480" }
-        else if ["original", "1080"].contains(recommendedQuality) {
-            supported = "1080"
-        } else if recommendedQuality == "720" {
-            supported = "720"
-        } else {
-            supported = "480"
-        }
+        // Latency-discounted live tier first: 1.55Mbps at
+        // high RTT supports 360p, not the old raw-threshold
+        // 480p floor that froze repeatedly in A/B/C logs.
+        let supported = RemoteAdaptive.shared
+            .suggestedQualityKey
+            ?? (Self.qualityTiers.contains(recommendedQuality)
+                ? recommendedQuality : "480")
         let tiers = Self.qualityTiers
         guard let curIdx = tiers.firstIndex(of: effectiveQuality),
               let supIdx = tiers.firstIndex(of: supported)
@@ -6561,6 +6639,10 @@ struct LivePlayerView: View {
             startSec: startSec) {
             return local
         }
+        // Never silent: direct HLS is last-resort picture
+        // only after prepare waited for listener readiness.
+        AppLog.write("player",
+            "hls proxy unavailable -> direct playlist quality=\(quality) (logged fallback)")
         return remote
     }
     /// Reload the picture stream for a resolved tier at the
@@ -6612,16 +6694,29 @@ struct LivePlayerView: View {
     /// upgrade back toward. Auto mode uses abrQuality so
     /// the ABR tick owns the upgrade; manual/locked uses
     /// the preview override + scheduled upgrade.
+    /// Seek-recovery picture tier: 480p ceiling, but never
+    /// above what the live link supports (360p on the
+    /// 1.55Mbps chain). Latched until ABR/upgrade checks
+    /// prove a higher tier, instead of stay480 loops.
+    private var seekRecoveryQuality: String {
+        let supported = bandwidthSupportedQuality
+        let tiers = Self.qualityTiers
+        guard let supIdx = tiers.firstIndex(of: supported),
+              let capIdx = tiers.firstIndex(of: "480")
+        else { return "480" }
+        return tiers[max(supIdx, capIdx)]
+    }
     private func enterSeek480Preview(prior: String) {
         if seekPreviewQuality == nil,
            seekPreviewRestoreQuality == nil {
             seekPreviewRestoreQuality = prior
         }
+        let target = seekRecoveryQuality
         if playerQuality == "auto", !qualityLocked {
-            abrQuality = "480"
+            abrQuality = target
             abrLastSwitch = Date()
         } else {
-            seekPreviewQuality = "480"
+            seekPreviewQuality = target
         }
     }
     /// Apply a stall downgrade without fighting the
@@ -6699,8 +6794,9 @@ struct LivePlayerView: View {
         enterSeek480Preview(prior: prior)
         vlcEngine.noteSeekRecovery480(anchor: target)
         AppLog.write("player", "original remote seek480 first anchor=\(String(format: "%.1f", target)) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) tier=\(RemoteAdaptive.shared.currentTier.key) playing=\(playing)")
-        announce("正在恢复画面 · 480p")
-        reloadPictureQuality("480", playing: playing)
+        let targetQuality = seekRecoveryQuality
+        announce("正在恢复画面 · \(targetQuality)p")
+        reloadPictureQuality(targetQuality, playing: playing)
         return true
     }
     /// Switch selection mid-playback: "auto" or a manual
@@ -8335,15 +8431,24 @@ struct LivePlayerView: View {
             while !Task.isCancelled {
                 let done = await MainActor.run { () -> Bool in
                     guard pendingDisplaySeq == seq else { return true }
-                    // Drop cues from a previous generation.
+                    let now = playbackClock()
+                    // Build 95: reload/downgrade/auto-recover
+                    // bumps recognizer generation, but a cue
+                    // already translated for the current
+                    // position must survive and flush when
+                    // picture held releases. Only stale cues
+                    // (>6s behind clock) are dropped.
                     displayQueue.removeAll {
                         $0.gen != controller.generation
+                            && $0.start >= 0
+                            && now > $0.start + 6
                     }
                     if let pending = pendingProvisional,
-                       pending.gen != controller.generation {
+                       pending.gen != controller.generation,
+                       pending.start >= 0,
+                       now > pending.start + 6 {
                         pendingProvisional = nil
                     }
-                    let now = playbackClock()
                     // Candidate = earliest final, unless the
                     // pending provisional starts earlier.
                     var cue: DisplayCue?
@@ -11989,6 +12094,15 @@ struct LivePlayerView: View {
 
     private func start() {
         guard player == nil else { return }
+        let bundle = Bundle.main
+        let version = bundle.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String ?? "?"
+        let build = bundle.object(
+            forInfoDictionaryKey: "CFBundleVersion")
+            as? String ?? "?"
+        AppLog.write("player",
+            "playback open version=\(version) build=\(build) quality=\(playerQuality) effective=\(effectiveQuality) mbps=\(String(format: "%.2f", RemoteAdaptive.shared.abrSnapshot.mbps)) supported=\(bandwidthSupportedQuality) recommended=\(recommendedQuality) locked=\(qualityLocked)")
         index = items.firstIndex(where: { $0.url == url }) ?? 0
         // VLC mode: no AVPlayerItem at all until fallback.
         // Creating one starts its resource loader streaming
@@ -12177,7 +12291,7 @@ struct LivePlayerView: View {
             seekAnchorTarget = current
             let prior = effectiveQuality
             let target = reason == "seek-mismatch"
-                ? "480" : stallDowngradeQuality
+                ? seekRecoveryQuality : stallDowngradeQuality
             let curIdx = Self.qualityTiers
                 .firstIndex(of: prior) ?? 0
             let targetIdx = Self.qualityTiers
@@ -12201,7 +12315,7 @@ struct LivePlayerView: View {
                 // freezes again, allow the next tier down
                 // instead of the once-per-anchor record
                 // trapping playback on a stalled tier.
-                if target != "480" {
+                if target != "360" {
                     vlcEngine.allowNextStallDowngrade()
                 }
             } else {

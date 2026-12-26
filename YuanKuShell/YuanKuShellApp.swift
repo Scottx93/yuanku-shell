@@ -79,6 +79,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Build 50: migrate the saved pre-generation engine to
         // WhisperKit and delete downloaded Whisper.cpp models.
         LegacyWhisperCppCleanup.run()
+        // Build 95: loopback picture proxies listen before
+        // first playback, never race first HLS/original.
+        HLSPrefetchProxy.warmUp()
+        OriginalRangeProxy.warmUp()
         // Build 77 (Scott 默认自动): one-time migration so
         // an earlier manual tier (e.g. 360) becomes 自动;
         // later manual choices are kept.

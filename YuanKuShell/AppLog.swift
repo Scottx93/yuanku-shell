@@ -24,6 +24,7 @@ final class AppLog: ObservableObject {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
     }()
     private var lastBody = ""
+    private var lastSeenAt: [String: Date] = [:]
     func log(_ category: String, _ message: String) {
         // Perf (build89 audit): DateFormatter alloc per line +
         // repeated identical lines (invalid-clock/thumb spam)
@@ -31,6 +32,18 @@ final class AppLog: ObservableObject {
         // from the 500-line cap. Dedupe consecutive repeats.
         let body = "[\(category)] \(message)"
         if body == lastBody { return }
+        // Exact repeats within 2s (pip controller ready,
+        // checkpoint saved) evict evidence without adding
+        // information; later repeats still log.
+        let now = Date()
+        if let seen = lastSeenAt[body],
+           now.timeIntervalSince(seen) < 2 { return }
+        lastSeenAt[body] = now
+        if lastSeenAt.count > 200 {
+            lastSeenAt = lastSeenAt.filter {
+                now.timeIntervalSince($0.value) < 60
+            }
+        }
         lastBody = body
         let line = "\(Self.fmt.string(from: Date())) \(body)"
         entries.append(line)
@@ -55,6 +68,8 @@ final class AppLog: ObservableObject {
     }
     func clear() {
         entries = []
+        lastBody = ""
+        lastSeenAt.removeAll()
         try? FileManager.default.removeItem(at: fileURL)
     }
     /// Export file for the share sheet.
