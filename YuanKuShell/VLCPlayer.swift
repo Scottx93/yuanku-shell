@@ -383,6 +383,21 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// the clock advances past the target playing; stalls nudge
     /// play at 4s, re-seek once at 8s, give up at 16s (logged).
     private var seekTarget: Double?
+    /// Build 101: HTTP reload/load must seek after the
+    /// media opens instead of :start-time. Device log
+    /// build 100: :start-time=46 on the full HLS playlist
+    /// (and origproxy file) made VLC report length=44.5
+    /// (remaining only) and stop at 44.5, so reopen /
+    /// quality switch never advanced. Seek keeps the
+    /// full timeline and duration.
+    private var pendingStartSeek: Double?
+    private var pendingStartSeekAt = Date.distantPast
+    /// Latest quality selection, set by the view on every
+    /// switch/reload. Stall closures captured in onAppear
+    /// read a stale @AppStorage playerQuality (build 100:
+    /// switch to original, seek-mismatch still reloaded
+    /// manual 720), so recovery reloads use this hint.
+    var qualityHint: String = ""
     private var seekArmedAt = Date.distantPast
     private var seekStage = 0
     private var seekStartClock: Double?
@@ -1001,12 +1016,22 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         media.addOption(":file-caching=\(cacheMs)")
         media.addOption(":live-caching=\(cacheMs)")
         media.addOption(":avcodec-hw=any")
-        // Back-to-original reloads the file itself: it needs
-        // :start-time. Transcode URLs carry startSec +
-        // output_ts_offset already -- adding it would seek
-        // twice.
-        if !url.path.contains("/api/transcode"), seconds > 1 {
-            media.addOption(":start-time=\(Int(seconds))")
+        // Build 101: never :start-time on HTTP (HLS
+        // playlist / origproxy / direct file): VLC trims
+        // the reported length to the remainder and stops
+        // there (build-100 reopen/original). Seek after
+        // open via pendingStartSeek instead. Local/SMB
+        // keep :start-time (no server timeline offset).
+        let isHTTP = ["http", "https"].contains(
+            url.scheme?.lowercased() ?? "")
+        if isHTTP, seconds > 1 {
+            pendingStartSeek = seconds
+            pendingStartSeekAt = Date()
+        } else {
+            pendingStartSeek = nil
+            if seconds > 1 {
+                media.addOption(":start-time=\(Int(seconds))")
+            }
         }
         applyDrawableSelection()
         rebindDrawable(reason: "reload")
@@ -1383,6 +1408,23 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             pipController?.invalidatePlaybackState()
         }
         guard let url = currentURL ?? loadingURL else { return }
+        // Build 101: apply the deferred start seek once
+        // the media is opening/playing. The seek watchdog
+        // below (seekTarget) still owns landing/stalls.
+        if let startSeek = pendingStartSeek {
+            let state = player.state
+            let mediaReady = (player.media?.length.intValue ?? 0) > 0
+            if state == .playing || state == .opening
+                || state == .paused || mediaReady {
+                pendingStartSeek = nil
+                player.time = VLCTime(
+                    int: Int32(startSeek * 1000))
+                if userPlaying { player.play() }
+                lastSeekAt = Date()
+                AppLog.write("player",
+                    "vlc pending start seek applied target=\(String(format: "%.1f", startSeek)) state=\(Self.stateName(state)) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(pendingStartSeekAt)))")
+            }
+        }
         // Discontinuity guard first (build 42): an
         // unauthorized jump is seeked back before the UI
         // clock / stall watchdog ever see the jumped
@@ -2110,11 +2152,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if let fifo = soutFIFO {
                     media.addOption(":sout=#duplicate{dst=display,dst=\"transcode{vcodec=none,acodec=s16l,channels=1,samplerate=16000}:std{access=file,mux=raw,dst=\(fifo)}\"}")
                 }
-                // Transcode URLs carry startSec + output_ts_offset
-                // already; :start-time would seek the live TS
-                // pipe a second time (same guard as reloadPicture).
-                if startTime > 1,
-                   !url.path.contains("/api/transcode") {
+                // Build 101: same HTTP rule as reloadPicture
+                // -- seek after open, never :start-time trim.
+                if startTime > 1, !isHTTP {
                     media.addOption(":start-time=\(Int(startTime))")
                 }
                 return media
@@ -2156,6 +2196,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // the sync-time grace); still one application,
             // via :start-time in the media options.
             self.markExpectedSeek(to: startTime, grace: 12)
+            if isHTTP, startTime > 1 {
+                self.pendingStartSeek = startTime
+                self.pendingStartSeekAt = Date()
+            } else {
+                self.pendingStartSeek = nil
+            }
             if self.pendingPlaying { self.player.play() }
             AppLog.write("player", "vlc sync load scheme=\(url.scheme ?? "?") \(url.lastPathComponent) t=\(String(format: "%.1f", startTime)) cookies=\(cookies.count) drawable=\(self.player.drawable != nil) cacheMs=\(cacheMs)")
 
