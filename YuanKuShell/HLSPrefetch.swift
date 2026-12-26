@@ -535,17 +535,17 @@ final class OriginalRangeProxy {
         // prefetch lanes so 32kbps server-audio is not queued
         // behind HLS segments on the same host (build 89 log:
         // recovery 9.736s while 3 lanes saturated 1.7Mbps).
-        if Date() < SubtitleAudioPriority.until { return 1 }
+        if Date() < SubtitleAudioPriority.until { return 2 } // build94: original needs >1 lane even in priority window
         let lat = max(RemoteAdaptive.shared.latencySnapshot,
                       UserDefaults.standard.double(
                         forKey: "netTestLatencyMs"))
         let mbps = RemoteAdaptive.shared.abrSnapshot.mbps
         if lat > 0, lat < 50, mbps >= 25 { return 1 }
         if lat > 0, lat < 120, mbps >= 12 { return 2 }
-        if lat >= 200 { return 3 }  // cap 3: leave host conn + queue headroom for subtitle audio
-        return 3
+        if lat >= 200 { return 4 }  // build94 cap4 high-latency original
+        return 4
     }
-    private var windowChunks: Int { laneCount * 4 }
+    private var windowChunks: Int { laneCount * 3 } // build94 more lanes, bounded window
 
     /// Register (or reuse) the original-file session and
     /// return the loopback URL for VLC, nil = direct URL.

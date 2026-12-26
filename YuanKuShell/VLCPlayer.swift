@@ -80,7 +80,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pipDrawable.engine = self
         plainDrawable.engine = self
         Self.current = self
-        player.drawable = Self.videoPiPEnabled ? pipDrawable : plainDrawable
+        player.drawable = pipDrawable // build94 precreate PiP controller at load
     }
 
     /// Pick the drawable matching the auto-start switch
@@ -92,7 +92,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Settings stopping any floating window immediately.
     private func applyDrawableSelection() {
         Self.current = self
-        let usePiP = Self.videoPiPEnabled || manualPiPArmed
+        let usePiP = true // build94: always precreate; auto-start guard enforces switch
         let wanted: VLCBaseDrawable = usePiP ? pipDrawable : plainDrawable
         if (player.drawable as? VLCBaseDrawable) !== wanted {
             player.drawable = wanted
@@ -1236,6 +1236,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         controller.invalidatePlaybackState()
         AppLog.write("player", "vlc pip controller ready")
+        if manualPiPArmed, !isPiPActive {
+            AppLog.write("player", "vlc pip manual auto-start on controller ready")
+            startPiPManually()
+        }
     }
 
     /// Manual start from 更多选单 -- always allowed,
@@ -1265,13 +1269,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if (player.drawable as? VLCBaseDrawable) !== pipDrawable {
             applyDrawableSelection()
             AppLog.write("player", "vlc pip manual arm: drawable swapped to pip (switch untouched)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, self.manualPiPArmed, !self.isPiPActive else { return }
-                if self.pipController == nil {
-                    AppLog.write("player", "vlc pip manual start pending: controller not ready after drawable swap; arm kept for next load")
-                    return
+            for delay in [0.4, 1.0, 2.0, 4.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.manualPiPArmed, !self.isPiPActive else { return }
+                    if self.pipController != nil { self.startPiPManually() }
+                    else if delay == 4.0 {
+                        AppLog.write("player", "vlc pip manual start pending: controller not ready; arm kept, auto-start on ready")
+                    }
                 }
-                self.startPiPManually()
             }
             return
         }
@@ -1282,7 +1287,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard let pipController else {
             // Controller arrives with the video output; before the
             // first frame there is nothing to float yet.
-            AppLog.write("player", "vlc pip toggle ignored: controller not ready state=\(player.state.rawValue) drawable=\(player.drawable != nil)")
+            AppLog.write("player", "vlc pip manual pending: controller not ready, auto-start on ready state=\(player.state.rawValue) drawable=\(player.drawable != nil)")
             return
         }
         // Manual video PiP wins (build 28): generation PiP
@@ -1610,6 +1615,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             && !inSeekGrace && !playingWithAudio
             && (player.state == .playing || player.state == .opening)
             && tickNow.timeIntervalSince(loadedAt) > 2.5
+        // Build94: subtitle sync hold is independent of stall
+        // recovery suppression. If picture clock frozen >1.5s,
+        // hold PCM even while audio advances / seek grace, so
+        // subtitles cannot run ahead (original lag -8.8s).
+        if userPlaying, !alignmentSuspended, !nearEnd,
+           player.state == .playing || player.state == .opening {
+            subtitleAudioBox.setPictureHeld(frozenSec > 1.5)
+        }
         if stalledNow != pictureStalled {
             pictureStalled = stalledNow
             // During cover/black recovery the server-
@@ -1713,9 +1726,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     }
                 } else if seekStage == 0,
                           abs(vlcNow - target) > 30,
-                          (elapsed > 4 && seekClockMoved
+                          (elapsed > 2.5 && seekClockMoved
                            && abs(vlcNow - (seekStartClock ?? vlcNow)) > 1.5)
-                          || elapsed > 10 {
+                          || elapsed > 6 {
                     // HLS reload ignored :start-time and is
                     // playing from playlist start: seek now
                     // instead of nudging (build 79).
@@ -1726,18 +1739,18 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     player.play()
                     lastSeekAt = now
                     AppLog.write("player", "vlc seek far-from-target re-seek target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
-                } else if elapsed > 4, seekStage == 0 {
+                } else if elapsed > 2.5, seekStage == 0 {
                     seekStage = 1
                     if !player.isPlaying { player.play() }
                     AppLog.write("player", "vlc seek stall nudge play target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state)) elapsedSec=\(String(format: "%.1f", elapsed))")
-                } else if elapsed > 8, seekStage == 1 {
+                } else if elapsed > 5, seekStage == 1 {
                     seekStage = 2
                     markExpectedSeek(to: target, grace: 10)
                     player.time = VLCTime(int: Int32(target * 1000))
                     player.play()
                     lastSeekAt = now
                     AppLog.write("player", "vlc seek stall re-seek target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) state=\(Self.stateName(player.state))")
-                } else if elapsed > 16, seekStage == 2 {
+                } else if elapsed > 10, seekStage == 2 {
                     // Timeout recovery, once per seek: a
                     // far/original seek still not landed
                     // reloads the picture at the target
