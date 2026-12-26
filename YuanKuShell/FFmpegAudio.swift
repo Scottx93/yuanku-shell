@@ -37,9 +37,34 @@ import Darwin
 protocol MediaByteSource: AnyObject {
     /// Total length, -1 when unknown.
     var length: Int64 { get }
+    /// Build 103: last HTTP status seen by this source
+    /// (nil for file/SMB or before any response), so the
+    /// pipeline can propagate it to the ready/failure log
+    /// instead of an opaque open_input error (build-102
+    /// log: server-audio http=500 only visible in a
+    /// separate stream line, retry logic could not see it).
+    var lastHTTPStatus: Int? { get }
+    /// Sanitized failure token (http-500 / network-<code>),
+    /// never a URL, host or localized error string.
+    var lastFailureReason: String? { get }
     /// Synchronous read; nil/empty at EOF or on failure.
     func readAt(offset: Int64, count: Int) -> Data?
     func cancel()
+}
+
+extension MediaByteSource {
+    var lastHTTPStatus: Int? { nil }
+    var lastFailureReason: String? { nil }
+}
+
+/// Build 103: open outcome propagated to the caller --
+/// ok plus the HTTP status / sanitized reason behind a
+/// failure, so retry-vs-fallback is decided on evidence
+/// (deterministic 4xx/5xx vs transient network error).
+struct FFmpegAudioOpenResult {
+    var ok: Bool
+    var httpStatus: Int?
+    var reason: String
 }
 
 final class FileByteSource: MediaByteSource {
@@ -157,6 +182,29 @@ final class HTTPByteSource: MediaByteSource {
     /// downloading the same bytes twice.
     private var prefetching: Set<Int64> = []
     private let prefetchCond = NSCondition()
+    private var _lastHTTPStatus: Int?
+    private var _lastFailureReason: String?
+    var lastHTTPStatus: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastHTTPStatus
+    }
+    var lastFailureReason: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastFailureReason
+    }
+    private func recordHTTP(status: Int?, error: Error?) {
+        lock.lock()
+        if let status { _lastHTTPStatus = status }
+        if let status, status >= 400 {
+            _lastFailureReason = "http-\(status)"
+        } else if let error {
+            _lastFailureReason =
+                "network-\((error as NSError).code)"
+        } else if status != nil {
+            _lastFailureReason = nil
+        }
+        lock.unlock()
+    }
 
     init(url: URL, headers: [String: String]) {
         self.url = url
@@ -227,7 +275,11 @@ final class HTTPByteSource: MediaByteSource {
         let sem = DispatchSemaphore(value: 0)
         var result: (Data, URLResponse)?
         let t0 = Date()
-        let task = session.dataTask(with: req) { data, response, _ in
+        let task = session.dataTask(with: req) {
+            [weak self] data, response, error in
+            self?.recordHTTP(
+                status: (response as? HTTPURLResponse)?.statusCode,
+                error: error)
             if let data, let response { result = (data, response) }
             sem.signal()
         }
@@ -523,7 +575,17 @@ final class StreamByteSource: NSObject, MediaByteSource,
     private var task: URLSessionDataTask?
     private var session: URLSession?
     private var suspended = false
+    private var _lastHTTPStatus: Int?
+    private var _lastFailureReason: String?
     var length: Int64 { -1 }
+    var lastHTTPStatus: Int? {
+        cond.lock(); defer { cond.unlock() }
+        return _lastHTTPStatus
+    }
+    var lastFailureReason: String? {
+        cond.lock(); defer { cond.unlock() }
+        return _lastFailureReason
+    }
 
     init(url: URL, headers: [String: String]) {
         super.init()
@@ -548,9 +610,16 @@ final class StreamByteSource: NSObject, MediaByteSource,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        cond.lock()
+        _lastHTTPStatus = code
         if code != 200 {
-            AppLog.write("player", "ffmpeg audio stream http=\(code)")
-            cond.lock(); finished = true; cond.broadcast(); cond.unlock()
+            _lastFailureReason = "http-\(code)"
+            finished = true
+        }
+        cond.broadcast(); cond.unlock()
+        if code != 200 {
+            AppLog.write("player",
+                "ffmpeg audio stream http=\(code) reason=http-\(code)")
             completionHandler(.cancel)
             return
         }
@@ -576,7 +645,15 @@ final class StreamByteSource: NSObject, MediaByteSource,
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        cond.lock(); finished = true; cond.broadcast(); cond.unlock()
+        cond.lock()
+        if let error, _lastFailureReason == nil,
+           !cancelledFlag {
+            // Transient network failure (timeout / connection
+            // lost): sanitized code only, retryable upstream.
+            _lastFailureReason =
+                "network-\((error as NSError).code)"
+        }
+        finished = true; cond.broadcast(); cond.unlock()
     }
 
     func readAt(offset: Int64, count: Int) -> Data? {
@@ -653,12 +730,12 @@ final class FFmpegAudioPipeline {
     }
 
     /// Open + decode on the pipeline queue. `ready` fires once
-    /// with true when the audio stream is decoding, false when
+    /// with ok=true when the audio stream is decoding, ok=false when
     /// the caller should use the sout fallback instead.
     func start(url: URL, headers: [String: String],
                startTime: Double, smb: SMBMediaDescriptor? = nil,
                streamStartSec: Double? = nil,
-               ready: @escaping (Bool) -> Void) {
+               ready: @escaping (FFmpegAudioOpenResult) -> Void) {
         stateLock.lock()
         generation += 1
         let gen = generation
@@ -738,12 +815,13 @@ final class FFmpegAudioPipeline {
     private func run(url: URL, headers: [String: String], gen: Int,
                      smb: SMBMediaDescriptor? = nil,
                      streamStartSec: Double? = nil,
-                     ready: @escaping (Bool) -> Void) {
+                     ready: @escaping (FFmpegAudioOpenResult) -> Void) {
         guard let source = makeSource(url: url, headers: headers,
                                       smb: smb,
                                       streamStartSec: streamStartSec) else {
-            AppLog.write("player", "ffmpeg audio open failed no-source scheme=\(url.scheme ?? "?") file=\(url.lastPathComponent)")
-            ready(false)
+            AppLog.write("player", "ffmpeg audio open failed reason=no-source http=none scheme=\(url.scheme ?? "?") file=\(url.lastPathComponent)")
+            ready(FFmpegAudioOpenResult(
+                ok: false, httpStatus: nil, reason: "no-source"))
             return
         }
         stateLock.lock()
@@ -753,12 +831,12 @@ final class FFmpegAudioPipeline {
         let io = AVIOBridge(source: source, pipeline: self, gen: gen)
         var fmtCtx: UnsafeMutablePointer<AVFormatContext>? =
             avformat_alloc_context()
-        guard let ctx = fmtCtx else { ready(false); return }
+        guard let ctx = fmtCtx else { ready(FFmpegAudioOpenResult(ok: false, httpStatus: source.lastHTTPStatus, reason: source.lastFailureReason ?? "alloc")); return }
         let bufferSize: Int32 = 256 * 1024
         guard let ioBuffer = av_malloc(Int(bufferSize))?
             .assumingMemoryBound(to: UInt8.self) else {
             avformat_free_context(ctx)
-            ready(false)
+            ready(FFmpegAudioOpenResult(ok: false, httpStatus: source.lastHTTPStatus, reason: source.lastFailureReason ?? "alloc"))
             return
         }
         let opaque = Unmanaged.passRetained(io).toOpaque()
@@ -780,7 +858,7 @@ final class FFmpegAudioPipeline {
             av_free(ioBuffer)
             avformat_free_context(ctx)
             Unmanaged<AVIOBridge>.fromOpaque(opaque).release()
-            ready(false)
+            ready(FFmpegAudioOpenResult(ok: false, httpStatus: source.lastHTTPStatus, reason: source.lastFailureReason ?? "alloc"))
             return
         }
         ctx.pointee.pb = avio
@@ -802,10 +880,17 @@ final class FFmpegAudioPipeline {
                 AppLog.write("player", "ffmpeg audio stale open dropped gen=\(gen) file=\(url.lastPathComponent)")
                 return
             }
+            // Build 103: HTTP status/reason from the byte
+            // source wins over the opaque FFmpeg error, so
+            // the caller can tell http-500 (deterministic,
+            // fallback fast) from a transient network drop.
+            let reason = source.lastFailureReason ?? why
             AppLog.write("player",
-                "ffmpeg audio open failed \(why) file=\(url.lastPathComponent)")
-            ready(false)
-            onFailure?(why)
+                "ffmpeg audio open failed reason=\(reason) http=\(source.lastHTTPStatus.map(String.init) ?? "none") detail=\(why) file=\(url.lastPathComponent)")
+            ready(FFmpegAudioOpenResult(
+                ok: false, httpStatus: source.lastHTTPStatus,
+                reason: reason))
+            onFailure?(reason)
         }
 
         var openResult = avformat_open_input(&fmtCtx, nil, nil, nil)
@@ -854,7 +939,7 @@ final class FFmpegAudioPipeline {
         let startOffset = stream.pointee.start_time != Int64.min
             ? Double(stream.pointee.start_time) * tb : 0
         AppLog.write("player",
-            "ffmpeg audio open ok codec=\(codecpar.pointee.codec_id.rawValue) rate=\(codecCtx.pointee.sample_rate) channels=\(codecCtx.pointee.ch_layout.nb_channels) file=\(url.lastPathComponent)\(streamStartSec.map { " streamStartSec=\(String(format: "%.1f", $0))" } ?? "")")
+            "ffmpeg audio open ok codec=\(codecpar.pointee.codec_id.rawValue) rate=\(codecCtx.pointee.sample_rate) channels=\(codecCtx.pointee.ch_layout.nb_channels) http=\(source.lastHTTPStatus.map(String.init) ?? "none") file=\(url.lastPathComponent)\(streamStartSec.map { " streamStartSec=\(String(format: "%.1f", $0))" } ?? "")")
         if isStopped(gen: gen) {
             AppLog.write("player", "ffmpeg audio stale open dropped gen=\(gen) file=\(url.lastPathComponent)")
             var c: UnsafeMutablePointer<AVCodecContext>? = codecCtx
@@ -862,7 +947,9 @@ final class FFmpegAudioPipeline {
             cleanup(ctx: ctx2, avio: avio, opaque: opaque, source: source)
             return
         }
-        ready(true)
+        ready(FFmpegAudioOpenResult(
+            ok: true, httpStatus: source.lastHTTPStatus,
+            reason: "ok"))
 
         var packet: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
         var frame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()

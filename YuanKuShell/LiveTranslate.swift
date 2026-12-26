@@ -2015,6 +2015,7 @@ final class TapBox {
                     + max(2, clockDuration * 0.005))
     }
     private var catchupDropped = 0
+    private var preAnchorDropped = 0
     /// Picture frozen (stall) or user-paused: hold PCM
     /// release so subtitles cannot walk ahead of a
     /// stuck picture (build 83). Seek-boost wall-clock
@@ -2174,6 +2175,7 @@ final class TapBox {
         pacingReceived = 0
         pacingDropped = 0
         catchupDropped = 0
+        preAnchorDropped = 0
         pictureHeld = false
         pictureHeldSince = nil
         // Old-position audio must not count as advancing
@@ -2213,6 +2215,28 @@ final class TapBox {
         onBuffer = nil; teeOnBuffer = nil; onFirstBuffer = nil; onSpeechEnergy = nil
         pendingLock.unlock()
         deliveryLock.unlock()
+    }
+    /// Build 103: drop queued PCM (pacing queue + opening
+    /// buffer) WITHOUT detaching the recognizer handlers --
+    /// clearPending() nils onBuffer/tee, which would starve
+    /// a live recognizer. Used when subtitle-audio retry /
+    /// original-file fallback re-anchors at the current
+    /// picture clock: old-position PCM must never enter the
+    /// recognizer behind the fresh stream.
+    func dropQueuedPCM(reason: String) {
+        pacingLock.lock()
+        let pacingCount = pacingQueue.count
+        pacingQueue = []
+        pacingTimer?.cancel(); pacingTimer = nil
+        pacingLock.unlock()
+        pendingLock.lock()
+        let pendingCount = pending.count
+        pending = []; pendingStamps = []; pendingFrames = 0
+        pendingLock.unlock()
+        if pacingCount > 0 || pendingCount > 0 {
+            AppLog.write("subtitle",
+                "pcm queue dropped reason=\(reason) pacing=\(pacingCount) pending=\(pendingCount)")
+        }
     }
     func setOnBuffer(_ handler: @escaping (AVAudioPCMBuffer, Double) -> Void) {
         deliveryLock.lock()
@@ -2558,6 +2582,25 @@ final class TapBox {
         let rate = buffer.format.sampleRate
         let duration = rate > 0 ? Double(buffer.frameLength) / rate : 0.2
         pacingLock.lock()
+        // Build 103: pre-anchor PCM inside the seek-boost
+        // window is stale (old pipeline still emitting after
+        // a scrub / retry / fallback re-anchor, or keyframe
+        // audio before the target). Server-audio starts at
+        // the target and original-file seek discards before
+        // it, so pts < base-0.5 can only be old-position
+        // speech; feeding it re-poisons the recognizer
+        // behind the fresh stream.
+        if let pts, let base = pacingBase,
+           pts < base - 0.5, Date() < seekBoostUntil {
+            preAnchorDropped += 1
+            let dropped = preAnchorDropped
+            pacingLock.unlock()
+            if dropped == 1 || dropped % 25 == 0 {
+                AppLog.write("subtitle",
+                    "pcm pacing pre-anchor drop pts=\(String(format: "%.1f", pts)) base=\(String(format: "%.1f", base)) dropped=\(dropped)")
+            }
+            return
+        }
         if let pts, let next = pacingNextContent,
            abs(pts - next) > 20 {
             // Build 79: stale-position PCM (FFmpeg opened
@@ -6650,6 +6693,29 @@ struct LivePlayerView: View {
     @State private var displayQueue: [DisplayCue] = []
     @State private var displayedCue: DisplayCue? = nil
     @State private var pendingProvisional: DisplayCue? = nil
+    /// Build 103: scrub display generation. Bumped at
+    /// scrub begin/end (when isolation actually runs);
+    /// deferred/in-flight translations captured under an
+    /// older generation are dropped, so an old-position
+    /// cue can never land after the drag. Queued/displayed
+    /// cues are cleared outright by
+    /// clearSubtitleDisplayState -- build 102 cleared only
+    /// the controller + deferred list, leaving displayQueue
+    /// / displayedCue / pendingProvisional to resurface.
+    @State private var subtitleDisplayGeneration = 0
+    /// Build 103 subtitle-health window: aggregated every
+    /// 20 aligned cues or 60s (whichever first), grouped
+    /// by source/quality/lang, so real-playback logs can
+    /// attribute a late-2s complaint without per-cue spam.
+    /// No text/filename/rel ever enters the summary.
+    @State private var healthKey = ""
+    @State private var healthWindowStart = Date()
+    @State private var healthLags: [Double] = []
+    @State private var healthDropped = 0
+    @State private var healthQueueBuckets = [0, 0, 0, 0]
+    @State private var healthQueueMax = 0
+    @State private var healthFallbackBase = 0
+    @State private var healthHTTPErrorBase = 0
     @State private var displayShownAt = Date.distantPast
     @State private var displayMinSec: Double = 0
     @State private var pendingTranslationStart: Double = -1
@@ -6676,8 +6742,11 @@ struct LivePlayerView: View {
         /// pending slot, never dropped as superseded in
         /// the deferred drain before it has displayed.
         var firstCue: Bool = false
+        /// Build 103: scrub display generation at send time.
+        var displayGen: Int = 0
     }
     @State private var pendingTranslationFirstCue = false
+    @State private var pendingTranslationDisplayGen = 0
     @State private var translationSendSeq = 0
     @State private var pendingTranslationSeq = 0
     @State private var consumedTranslationSeq = 0
@@ -8658,7 +8727,7 @@ struct LivePlayerView: View {
                 }
                 checkSubtitleReady()
             }
-            let (text, gen, revision, isFinal, sentAt, tStart, tEnd, tRaw, tSeq) = await MainActor.run { () -> (String, Int, Int, Bool, Date, Double, Double, Double, Int) in
+            let (text, gen, revision, isFinal, sentAt, tStart, tEnd, tRaw, tSeq, tDisplayGen) = await MainActor.run { () -> (String, Int, Int, Bool, Date, Double, Double, Double, Int, Int) in
                 // Mark the pending slot consumed: sends after
                 // this may overwrite it; sends before it queue
                 // behind an unconsumed final instead.
@@ -8668,7 +8737,8 @@ struct LivePlayerView: View {
                  pendingTranslationRevision, pendingTranslationFinal,
                  pendingTranslationSentAt, pendingTranslationStart,
                  pendingTranslationEnd, pendingTranslationRawStart,
-                 pendingTranslationSeq)
+                 pendingTranslationSeq,
+                 pendingTranslationDisplayGen)
             }
             guard !text.isEmpty else {
                 await MainActor.run { drainDeferredTranslations() }
@@ -8708,6 +8778,18 @@ struct LivePlayerView: View {
                     // silently discarded provisionals whose
                     // volatile text was revised in flight
                     // (long-sentence provisional never landed).
+                    // Build 103: scrub display generation --
+                    // a translation sent before the drag must
+                    // never land at the new position, even
+                    // when the recognizer generation survived
+                    // (AV path / deduped re-begin).
+                    if tDisplayGen
+                        != subtitleDisplayGeneration {
+                        AppLog.write("translate",
+                            "translation dropped stale-display-gen chars=\(text.count) final=\(isFinal) gen=\(tDisplayGen) current=\(subtitleDisplayGeneration)")
+                        drainDeferredTranslations()
+                        return
+                    }
                     guard controller.generation == gen,
                           isFinal || controller.original == text
                             || controller.original.hasPrefix(text)
@@ -8783,9 +8865,100 @@ struct LivePlayerView: View {
     private var displayQueueDepth: Int {
         displayQueue.count + (pendingProvisional == nil ? 0 : 1)
     }
+    /// Build 103: dimension fields appended to aligned /
+    /// dropped / first-cue logs so a late cue is
+    /// attributable from the log alone: audio source,
+    /// quality, language, clock offset (display-estimated),
+    /// streamStart, raw vs display clock, estimatedStart,
+    /// queueDepth. Sanitized tokens/numbers only.
+    private func subtitleDiagFields(_ cue: DisplayCue,
+                                    now: Double) -> String {
+        let raw = useVLC
+            ? Double(vlcEngine.player.time.intValue) / 1000 : -1
+        return "source=\(vlcEngine.lastSubtitleAudioSource)"
+            + " quality=\(effectiveQuality)"
+            + " lang=\(controller.sourceLang)"
+            + " clockOffsetSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1))"
+            + " streamStart=\(String(format: "%.1f", vlcEngine.lastSubtitleAudioStartSec))"
+            + " http=\(vlcEngine.lastSubtitleAudioHTTP.map(String.init) ?? "none")"
+            + " vlcRaw=\(String(format: "%.1f", raw))"
+            + " displayVlc=\(String(format: "%.1f", now))"
+            + " estimatedStart=\(String(format: "%.1f", cue.start))"
+            + " queueDepth=\(displayQueueDepth)"
+    }
+    private func healthPercentile(_ sorted: [Double],
+                                  _ fraction: Double) -> Double {
+        guard !sorted.isEmpty else { return -1 }
+        let idx = min(sorted.count - 1,
+                      max(0, Int((fraction
+                          * Double(sorted.count)).rounded(.up)) - 1))
+        return sorted[idx]
+    }
+    private func flushSubtitleHealth(reason: String) {
+        guard !healthLags.isEmpty || healthDropped > 0
+        else { return }
+        let sorted = healthLags.sorted()
+        let early = sorted.filter { $0 < -0.5 }.count
+        let late = sorted.filter { $0 > 0.5 }.count
+        AppLog.write("subtitle",
+            "subtitle health reason=\(reason) group=\(healthKey) cues=\(sorted.count) dropped=\(healthDropped) lagP50=\(String(format: "%.1f", healthPercentile(sorted, 0.5))) lagP90=\(String(format: "%.1f", healthPercentile(sorted, 0.9))) lagMax=\(String(format: "%.1f", sorted.max() ?? -1)) early=\(early) late=\(late) fallback=\(vlcEngine.subtitleAudioFallbackCount - healthFallbackBase) httpErrors=\(vlcEngine.subtitleAudioHTTPErrorCount - healthHTTPErrorBase) queueDepthMax=\(healthQueueMax) queueDepthDist=0:\(healthQueueBuckets[0]),1:\(healthQueueBuckets[1]),2:\(healthQueueBuckets[2]),3+:\(healthQueueBuckets[3]) windowSec=\(Int(Date().timeIntervalSince(healthWindowStart)))")
+        healthLags = []
+        healthDropped = 0
+        healthQueueBuckets = [0, 0, 0, 0]
+        healthQueueMax = 0
+        healthWindowStart = Date()
+        healthFallbackBase =
+            vlcEngine.subtitleAudioFallbackCount
+        healthHTTPErrorBase =
+            vlcEngine.subtitleAudioHTTPErrorCount
+    }
+    private func noteSubtitleHealth(_ cue: DisplayCue,
+                                    now: Double,
+                                    dropped: Bool) {
+        let key = "\(vlcEngine.lastSubtitleAudioSource)"
+            + "/\(effectiveQuality)/\(controller.sourceLang)"
+        if key != healthKey {
+            flushSubtitleHealth(reason: "group-change")
+            healthKey = key
+            healthWindowStart = Date()
+            healthFallbackBase =
+                vlcEngine.subtitleAudioFallbackCount
+            healthHTTPErrorBase =
+                vlcEngine.subtitleAudioHTTPErrorCount
+        }
+        if dropped {
+            healthDropped += 1
+        } else if cue.start >= 0 {
+            healthLags.append(now - cue.start)
+        }
+        let depth = displayQueueDepth
+        healthQueueMax = max(healthQueueMax, depth)
+        healthQueueBuckets[min(depth, 3)] += 1
+        if healthLags.count >= 20 {
+            flushSubtitleHealth(reason: "20-cues")
+        } else if Date().timeIntervalSince(
+                    healthWindowStart) >= 60,
+                  !healthLags.isEmpty {
+            flushSubtitleHealth(reason: "60s")
+        }
+    }
     private func logAligned(_ cue: DisplayCue, now: Double,
                             inPlace: Bool) {
-        AppLog.write("subtitle", "subtitle aligned rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) dropped=false provisional=\(!cue.final) inPlace=\(inPlace) queueDepth=\(displayQueueDepth) chars=\(cue.source.count) seq=\(cue.seq)")
+        AppLog.write("subtitle", "subtitle aligned rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) dropped=false provisional=\(!cue.final) inPlace=\(inPlace) queueDepth=\(displayQueueDepth) chars=\(cue.source.count) seq=\(cue.seq) \(subtitleDiagFields(cue, now: now))")
+        if !inPlace {
+            noteSubtitleHealth(cue, now: now, dropped: false)
+        }
+        // Build 103 original-tier diagnostics only (no
+        // timing change: no global advance, HLS/JA pacing
+        // 2.5 untouched). Attributes a late original cue
+        // to clock offset vs audio streamStart vs source.
+        if effectiveQuality == "original" {
+            let raw = useVLC
+                ? Double(vlcEngine.player.time.intValue) / 1000
+                : -1
+            AppLog.write("subtitle",
+                "original subtitle diag quality=original kind=\(mediaKind(for: expectedPictureURL)) source=\(vlcEngine.lastSubtitleAudioSource) streamStart=\(String(format: "%.1f", vlcEngine.lastSubtitleAudioStartSec)) http=\(vlcEngine.lastSubtitleAudioHTTP.map(String.init) ?? "none") reason=\(vlcEngine.lastSubtitleAudioReason) vlcRaw=\(String(format: "%.1f", raw)) displayVlc=\(String(format: "%.1f", now)) rawDisplayDelta=\(String(format: "%.1f", raw - now)) estimatedStart=\(String(format: "%.1f", cue.start)) clockOffsetSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) offset=\(String(format: "%.2f", cue.offset)) provisional=\(!cue.final) queueDepth=\(displayQueueDepth)")
+        }
     }
     private func logDropped(_ cue: DisplayCue, reason: String,
                             now: Double) {
@@ -8794,8 +8967,13 @@ struct LivePlayerView: View {
             end: cue.end, rawStart: cue.rawStart,
             lagSec: cue.start >= 0 ? now - cue.start : -1,
             provisional: !cue.final, final: cue.final,
-            chars: cue.source.count, detail: "reason=\(reason)"))
-        AppLog.write("subtitle", "dropped subtitle reason=\(reason) rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) provisional=\(!cue.final) queueDepth=\(displayQueueDepth)")
+            chars: cue.source.count, detail: "reason=\(reason)",
+            source: vlcEngine.lastSubtitleAudioSource,
+            quality: effectiveQuality,
+            lang: controller.sourceLang,
+            queueDepth: displayQueueDepth))
+        AppLog.write("subtitle", "dropped subtitle reason=\(reason) rawRangeStart=\(String(format: "%.1f", cue.rawStart)) estimatedStart=\(String(format: "%.1f", cue.start)) sentenceEnd=\(String(format: "%.1f", cue.end)) offset=\(String(format: "%.2f", cue.offset)) displayVlc=\(String(format: "%.1f", now)) lagSec=\(String(format: "%.1f", cue.start >= 0 ? now - cue.start : -1)) provisional=\(!cue.final) queueDepth=\(displayQueueDepth) \(subtitleDiagFields(cue, now: now))")
+        noteSubtitleHealth(cue, now: now, dropped: true)
     }
     /// Put a cue on screen now. Behind cues (clock past
     /// start+0.5) get no minimum display time and can be
@@ -8822,7 +9000,7 @@ struct LivePlayerView: View {
                 Int(Date().timeIntervalSince($0) * 1000)
             } ?? -1
             AppLog.write("subtitle",
-                "first-after-seek cue displayed provisional=\(!cue.final) latencyMs=\(latencyMs) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+                "first-after-seek cue displayed provisional=\(!cue.final) latencyMs=\(latencyMs) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) seekTarget=\(String(format: "%.1f", seekFirstCueTarget)) \(subtitleDiagFields(cue, now: now))")
         }
         if !cue.final {
             if !inPlace || (firstCueWindow && !seekFirstCueShown) {
@@ -8836,7 +9014,11 @@ struct LivePlayerView: View {
                 lagSec: cue.start >= 0 ? now - cue.start : -1,
                 provisional: true, final: false,
                 inPlace: inPlace, chars: cue.source.count,
-                detail: "firstAfterSeek=\(firstCueWindow && belongsToSeek) inPlace=\(inPlace)"))
+                detail: "firstAfterSeek=\(firstCueWindow && belongsToSeek) inPlace=\(inPlace)",
+                source: vlcEngine.lastSubtitleAudioSource,
+                quality: effectiveQuality,
+                lang: controller.sourceLang,
+                queueDepth: displayQueueDepth))
         }
         selfTest?.record(SelfTestPlaybackEvent(
             kind: .aligned, current: now, start: cue.start,
@@ -8844,7 +9026,11 @@ struct LivePlayerView: View {
             lagSec: cue.start >= 0 ? now - cue.start : -1,
             provisional: !cue.final, final: cue.final,
             inPlace: inPlace, chars: cue.source.count,
-            detail: "inPlace=\(inPlace) queueDepth=\(displayQueueDepth)"))
+            detail: "inPlace=\(inPlace) queueDepth=\(displayQueueDepth)",
+            source: vlcEngine.lastSubtitleAudioSource,
+            quality: effectiveQuality,
+            lang: controller.sourceLang,
+            queueDepth: displayQueueDepth))
         logAligned(cue, now: now, inPlace: inPlace)
     }
 
@@ -9238,6 +9424,29 @@ struct LivePlayerView: View {
         displayMinSec = 0
     }
 
+    /// Build 103 scrub isolation for the display layer:
+    /// clear EVERY cue container (queue, on-screen,
+    /// pending provisional, deferred translations), cancel
+    /// the display task, invalidate the pending translation
+    /// slot, and bump the display generation so in-flight
+    /// translations from the old position are dropped on
+    /// landing. Counts are logged so the clear is provable
+    /// in the exported log.
+    private func clearSubtitleDisplayState(reason: String) {
+        let queued = displayQueue.count
+        let shown = displayedCue == nil ? 0 : 1
+        let provisional = pendingProvisional == nil ? 0 : 1
+        let deferred = deferredTranslations.count
+        subtitleDisplayGeneration += 1
+        clearDisplayQueue()
+        lastSent = ""
+        pendingTranslationText = ""
+        pendingTranslationFirstCue = false
+        consumedTranslationSeq = pendingTranslationSeq
+        AppLog.write("subtitle",
+            "subtitle display clear reason=\(reason) gen=\(subtitleDisplayGeneration) queued=\(queued) shown=\(shown) provisional=\(provisional) deferred=\(deferred)")
+    }
+
     private func sendForTranslation(
         _ text: String, final: Bool,
         startOverride: Double? = nil,
@@ -9261,7 +9470,8 @@ struct LivePlayerView: View {
             rawStart: rawOverride
                 ?? controller.originalRawRangeStart,
             seq: translationSendSeq,
-            firstCue: isFirstCueProvisional)
+            firstCue: isFirstCueProvisional,
+            displayGen: subtitleDisplayGeneration)
         // Build 101: never overwrite an unconsumed final in
         // the session's single pending slot. Queue behind it
         // (finals FIFO; one deferred provisional, latest
@@ -9300,6 +9510,7 @@ struct LivePlayerView: View {
         pendingTranslationFinal = item.final
         pendingTranslationSeq = item.seq
         pendingTranslationFirstCue = item.firstCue
+        pendingTranslationDisplayGen = item.displayGen
         if !needsTranslation(controller.sourceLang) {
             // Same script: show original (中文原声→简体 / 粤语→繁体).
             consumedTranslationSeq = max(
@@ -9344,6 +9555,11 @@ struct LivePlayerView: View {
     private func drainDeferredTranslations() {
         while let next = deferredTranslations.first {
             deferredTranslations.removeFirst()
+            if next.displayGen != subtitleDisplayGeneration {
+                AppLog.write("translate",
+                    "deferred dropped stale-display-gen chars=\(next.text.count) seq=\(next.seq) gen=\(next.displayGen) current=\(subtitleDisplayGeneration)")
+                continue
+            }
             if !next.final, !next.firstCue,
                controller.originalIsFinal
                 || !isRelatedSource(controller.original,
@@ -13661,7 +13877,10 @@ struct LivePlayerView: View {
         if !scrubSkipIsolation {
             translateSeq += 1; translateDebounce?.cancel()
             controller.clearSubtitles()
-            lastSent = ""; pendingTranslationText = ""; deferredTranslations = []; consumedTranslationSeq = pendingTranslationSeq
+            // Build 103: clear displayQueue / displayedCue /
+            // pendingProvisional too, not only controller +
+            // deferred -- old cues resurfaced after release.
+            clearSubtitleDisplayState(reason: "scrub-begin")
         }
     }
     /// One throttled VLC preview seek (build 33): picture only,
@@ -13767,8 +13986,19 @@ struct LivePlayerView: View {
             seekSubtitleTarget = scrubValue
             seekBaselineAt = Date()
             translateSeq += 1; translateDebounce?.cancel()
-            controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""; deferredTranslations = []; consumedTranslationSeq = pendingTranslationSeq
+            controller.clearSubtitles()
+            clearSubtitleDisplayState(reason: "scrub-end")
             AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) wasPlaying=\(wasPlayingBeforeScrub) previewSeeks=\(previewSeekCount)")
+            // Build 103 first-cue timing contract, logged so
+            // a late first cue is attributable: server-audio
+            // restarts at the release target (engine seek /
+            // reload schedule), pacing seek-boosts, the
+            // first-cue window (20s) gives provisional gate
+            // 0.35s + 250ms throttle + translation priority,
+            // and the display queue starts empty so no
+            // min-duration hold can delay the first cue.
+            AppLog.write("subtitle",
+                "seek end subtitle restart target=\(String(format: "%.1f", scrubValue)) firstCueWindowSec=20 provisionalGateSec=0.35 seekBoost=true quality=\(effectiveQuality) kind=\(mediaKind(for: expectedPictureURL)) displayGen=\(subtitleDisplayGeneration)")
             // Engine seek re-anchors PCM pacing at the target and
             // arms the seek-stall watchdog; recognition restarts
             // immediately and pacing holds its audio until the
@@ -13803,7 +14033,8 @@ struct LivePlayerView: View {
         seekBaselineAt = Date()
         AppLog.write("subtitle", "seek end target=\(String(format: "%.1f", scrubValue)) waiting first translated subtitle")
         translateSeq += 1; translateDebounce?.cancel()
-        controller.clearSubtitles(); lastSent = ""; pendingTranslationText = ""; deferredTranslations = []; consumedTranslationSeq = pendingTranslationSeq
+        controller.clearSubtitles()
+        clearSubtitleDisplayState(reason: "scrub-end-av")
         seekGeneration += 1
         let gen = seekGeneration
         let target = scrubValue

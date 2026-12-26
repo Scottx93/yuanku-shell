@@ -570,6 +570,12 @@ struct SelfTestPlaybackEvent {
     var recoveryMs: Int = -1
     /// Sanitized tokens only (quality/kind/badge/reason).
     var detail: String = ""
+    /// Build 103 grouping dimensions for the report
+    /// evidence section (source/quality/lang/queueDepth).
+    var source: String = ""
+    var quality: String = ""
+    var lang: String = ""
+    var queueDepth: Int = -1
 }
 
 /// Log cursor over the capped AppLog ring: remembers the

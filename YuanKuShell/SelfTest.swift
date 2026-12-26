@@ -1432,6 +1432,7 @@ final class SelfTestRunner: ObservableObject {
                 name: String, to target: Double,
                 steps: Int = 6, stepMs: UInt64 = 120,
                 expectPlaying: Bool = true,
+                expectedQuality: String = "720",
                 midAction: (() async -> Void)? = nil
             ) async -> DragResult {
                 let from = session.snapshot.current
@@ -1479,8 +1480,8 @@ final class SelfTestRunner: ObservableObject {
                     && obs.coverSec <= 2
                     && thumbMaxMs <= 500
                     && playingOK
-                    && snap.playerQuality == "720"
-                    && snap.effectiveQuality == "720"
+                    && snap.playerQuality == expectedQuality
+                    && snap.effectiveQuality == expectedQuality
                 let detail = String(
                     format: "%@ %.1f->%.1f thumbMax=%.0fms previewSeeks=%d landed=%.2fs rebound=%.2fs cover=%.2fs black=%.2fs firstFrame=%.2fs raw=%.1f playing=%@ quality=%@/%@",
                     name, from, target, thumbMaxMs,
@@ -1673,6 +1674,126 @@ final class SelfTestRunner: ObservableObject {
                         detail: dragResult.detail
                             + "；" + cueDetail))
                 }
+                // 6) Build 103: drag into dialogue under
+                // ORIGINAL quality -- the build-102 late-
+                // subtitle report was original-tier, and the
+                // 720 scrub above cannot prove it. First cue
+                // must land <=2s from expected onset; no
+                // sample is an explicit fail, never a pass.
+                let originalCue = manifest.expectedCues
+                    .filter {
+                        $0.kind == "steady"
+                            && !shownIds.contains($0.id)
+                            && $0.id != dialogueCue?.id
+                            && $0.start >= 12
+                    }.first
+                    ?? manifest.expectedCues
+                        .filter {
+                            $0.kind == "steady"
+                                && $0.id != dialogueCue?.id
+                        }.dropFirst(24).first
+                if let cue = originalCue, !Task.isCancelled {
+                    let switchAt = await sendCmd(
+                        .switchQuality("original"))
+                    let switched = await waitUntil(
+                        timeout: 12) {
+                        let snap = session.snapshot
+                        return snap.publishedAt >= switchAt
+                            && snap.playerQuality == "original"
+                            && snap.effectiveQuality
+                                == "original"
+                            && snap.mediaKind == "origproxy"
+                            && snap.isPlaying && !snap.ended
+                    }
+                    if switched {
+                        let target = max(0.5, cue.start - 2.0)
+                        let dragAt = Date()
+                        let dragResult = await drag(
+                            name: "原画拖到对白", to: target,
+                            steps: 8,
+                            expectedQuality: "original")
+                        func originalEvent()
+                            -> SelfTestPlaybackEvent? {
+                            session.events.first {
+                                $0.kind == .aligned
+                                    && !$0.inPlace
+                                    && $0.at >= dragAt
+                                    && manifest.cueIdentity(
+                                        start: $0.start,
+                                        end: $0.end)?.id
+                                        == cue.id
+                            }
+                        }
+                        let arrived = await waitUntil(
+                            timeout: 12) {
+                            originalEvent() != nil
+                        }
+                        let anyAligned = session.events.first {
+                            $0.kind == .aligned && !$0.inPlace
+                                && $0.at >= dragAt
+                        }
+                        let droppedReasons = session.events
+                            .filter {
+                                $0.kind == .dropped
+                                    && $0.at >= dragAt
+                            }.map(\.detail)
+                        var cueOK = false
+                        var cueDetail =
+                            "原画首字幕无样本 cue=\(cue.id)（fail）"
+                        if let event = originalEvent() {
+                            let latency =
+                                event.current - cue.start
+                            cueOK = arrived && latency <= 2
+                            cueDetail = String(
+                                format: "原画首字幕 cue=%@ provisional=%@ 距onset=%.2fs（目标≤2s）",
+                                cue.id,
+                                event.provisional
+                                    ? "true" : "false",
+                                latency)
+                        }
+                        let anyId = anyAligned.flatMap {
+                            manifest.cueIdentity(
+                                start: $0.start,
+                                end: $0.end)?.id
+                        } ?? "none"
+                        cueDetail +=
+                            "；首个任意aligned cue=\(anyId)"
+                            + "；dropped=["
+                            + droppedReasons
+                                .joined(separator: ",") + "]"
+                        results.append(DragResult(
+                            name: "原画对白首字幕",
+                            ok: dragResult.ok && cueOK,
+                            detail: dragResult.detail
+                                + "；" + cueDetail))
+                    } else {
+                        results.append(DragResult(
+                            name: "原画对白首字幕", ok: false,
+                            detail: "原画拖到对白无样本：switch original 未 landed/origproxy（fail）quality="
+                                + session.snapshot.playerQuality
+                                + "/"
+                                + session.snapshot
+                                    .effectiveQuality
+                                + " kind="
+                                + session.snapshot.mediaKind))
+                    }
+                    // Restore manual 720 for the rest of the
+                    // run (sticky judgement + quality phase).
+                    let backAt = await sendCmd(
+                        .switchQuality("720"))
+                    _ = await waitUntil(timeout: 12) {
+                        let snap = session.snapshot
+                        return snap.publishedAt >= backAt
+                            && snap.playerQuality == "720"
+                            && snap.effectiveQuality == "720"
+                            && snap.mediaKind == "hlsproxy"
+                            && snap.isPlaying && !snap.ended
+                    }
+                } else if !Task.isCancelled {
+                    results.append(DragResult(
+                        name: "原画对白首字幕", ok: false,
+                        detail: "原画拖到对白无样本：无可用 steady cue（fail，不伪造通过）"))
+                }
             }
             noteManual("scrub")
             playbackLogLines += session.drainNewLogLines()
@@ -1690,7 +1811,7 @@ final class SelfTestRunner: ObservableObject {
                 + results.map { $0.detail }
                     .joined(separator: "；")
                 + "；stallDowngrade=\(scrubDowngrades)"
-                + "（阈值 landed≤2s rebound≤0.5s cover≤2s 首字幕≤3s thumb≤500ms）"
+                + "（阈值 landed≤2s rebound≤0.5s cover≤2s 首字幕≤3s 原画首字幕≤2s thumb≤500ms）"
             AppLog.write("selftest",
                 "phase scrub end ok=\(allOK) results=\(results.count)")
             if allOK {
@@ -1958,6 +2079,7 @@ final class SelfTestRunner: ObservableObject {
             var autoDetail = "auto 未测（未定位到有效播放点）"
             var originalOK = false
             var originalAdvancing = false
+            var originalSubtitleOK = false
             var originalDetail = "original 未测"
             var backOK = false
             var backDetail = "回 720 未测"
@@ -2074,6 +2196,10 @@ final class SelfTestRunner: ObservableObject {
                         + String(format: "%.1f", autoBase)
                 }
                 if !Task.isCancelled {
+                    playbackLogLines
+                        += session.drainNewLogLines()
+                    let originalLogMark =
+                        playbackLogLines.count
                     let at = await sendCmd(
                         .switchQuality("original"))
                     originalOK = await waitUntil(timeout: 12) {
@@ -2094,6 +2220,85 @@ final class SelfTestRunner: ObservableObject {
                                 && s2.rawCurrent > base + 0.5
                         }
                     }
+                    // Build 103: original-tier subtitle
+                    // judgement (build-102 report was
+                    // original subtitles ~2s late, yet this
+                    // phase only judged picture advancing).
+                    // Wait for aligned samples, then judge:
+                    // server-audio ok, or fallback whose
+                    // freshTarget tracks the picture clock;
+                    // at most 2 server-audio starts (1 + 1
+                    // fast retry); aligned median lag <=1s,
+                    // max <=2s. No sample = explicit fail.
+                    if originalOK, originalAdvancing {
+                        _ = await waitUntil(timeout: 15) {
+                            session.events.filter {
+                                $0.kind == .aligned
+                                    && !$0.inPlace
+                                    && $0.at >= at
+                            }.count >= 3
+                        }
+                    }
+                    playbackLogLines
+                        += session.drainNewLogLines()
+                    let originalLines = Array(
+                        playbackLogLines
+                            .dropFirst(originalLogMark))
+                    let serverStarts = originalLines.filter {
+                        $0.contains(
+                            "subtitle audio start source=server-audio")
+                    }.count
+                    let serverOK = originalLines.contains {
+                        $0.contains(
+                            "subtitle audio source=server-audio")
+                            && $0.contains("ok=true")
+                    }
+                    let fallbackLines = originalLines.filter {
+                        $0.contains("action=fallback-original-file")
+                    }
+                    let fallbackOK = fallbackLines.allSatisfy {
+                        line in
+                        guard let fresh = Self.number(
+                                in: line, key: "freshTarget"),
+                              let clock = Self.number(
+                                in: line, key: "clock")
+                        else { return false }
+                        // Paused seek-target fallback may
+                        // legitimately differ from clock.
+                        return line.contains(
+                                "targetSource=paused-seek-target")
+                            || abs(fresh - clock) <= 1.5
+                    }
+                    let originalAligned = session.events
+                        .filter {
+                            $0.kind == .aligned && !$0.inPlace
+                                && $0.at >= at
+                                && $0.lagSec > -0.5
+                        }
+                    let lags = originalAligned
+                        .map(\.lagSec).sorted()
+                    let lagMedian = lags.isEmpty ? -1
+                        : lags[lags.count / 2]
+                    let lagMax = lags.max() ?? -1
+                    originalSubtitleOK = originalOK
+                        && originalAdvancing
+                        && serverStarts <= 2
+                        && (serverOK
+                            || (!fallbackLines.isEmpty
+                                && fallbackOK))
+                        && lags.count >= 2
+                        && lagMedian <= 1.0 && lagMax <= 2.0
+                    let subtitleDetail = String(
+                        format: "原画字幕 serverStarts=%d serverOK=%@ fallback=%d fallback时序=%@ aligned=%d lagMedian=%.1fs lagMax=%.1fs ok=%@%@",
+                        serverStarts,
+                        serverOK ? "true" : "false",
+                        fallbackLines.count,
+                        fallbackOK ? "true" : "false",
+                        lags.count, lagMedian, lagMax,
+                        originalSubtitleOK
+                            ? "true" : "false",
+                        lags.count < 2
+                            ? "（无足够aligned样本，fail）" : "")
                     originalDetail = String(
                         format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs",
                         session.snapshot.mediaKind,
@@ -2102,6 +2307,7 @@ final class SelfTestRunner: ObservableObject {
                         session.snapshot.current,
                         session.snapshot.rawCurrent,
                         Date().timeIntervalSince(at))
+                        + "；" + subtitleDetail
                     AppLog.write("selftest",
                         "phase quality-original end \(originalDetail)")
                 }
@@ -2156,18 +2362,17 @@ final class SelfTestRunner: ObservableObject {
                 + backDetail
             if ensured.ok, manualViolations.isEmpty,
                manualDowngrades == 0,
-               autoOK, originalOK, backOK {
-                setItem("playback-quality",
-                        originalAdvancing ? .pass : .warn,
-                        detail + (originalAdvancing
-                            ? "" : "；原画已走 origproxy 但 12s 内未见 raw 推进"),
+               autoOK, originalOK, backOK,
+               originalSubtitleOK {
+                setItem("playback-quality", .pass, detail,
                         startedAt: t0)
             } else if Task.isCancelled {
                 _ = cancelled("playback-quality", t0)
             } else if ensured.ok, !autoOK, !hasSample,
                       manualViolations.isEmpty,
                       manualDowngrades == 0,
-                      originalOK, backOK {
+                      originalOK, backOK,
+                      originalSubtitleOK {
                 setItem("playback-quality", .warn,
                         detail + "；无测速样本，auto 超 supported 只警告（开快速下载或先完整测速）",
                         startedAt: t0)
@@ -2909,19 +3114,19 @@ final class SelfTestRunner: ObservableObject {
         ("播放", "锁屏/控制中心", "手动", "需锁屏操作验证"),
         ("画质", "auto不超supported", "自动", "switch后新鲜snapshot判定"),
         ("画质", "manual sticky", "自动", "全程720违规计数"),
-        ("画质", "original/HLS各档", "自动", "origproxy+HLS 1080/480/360/720扫档"),
+        ("画质", "original/HLS各档", "自动", "origproxy+HLS 1080/480/360/720扫档；原画字幕server-audio/fallback时序/aligned lag"),
         ("画质", "弱网supported", "自动(逻辑)", "nettest+档位逻辑；真弱网手动"),
         ("画质", "stall recovery", "自动(证据)", "downgrade/freeze日志计数；真卡顿手动"),
         ("画质", "badge", "自动", "720P/像素尺寸/kind"),
         ("画质", "画面适配/旋转/横竖屏", "手动", "需目视构图与旋转"),
         ("字幕", "英文首句/长句/steady", "自动", "fixture v2 cue身份首显"),
         ("字幕", "日语", "手动", "ja语言资源已查；日语fixture未建"),
-        ("字幕", "seek/拖动后恢复", "自动", "长句provisional+拖到对白首字幕"),
+        ("字幕", "seek/拖动后恢复", "自动", "长句provisional+拖到对白首字幕≤3s+原画拖到对白首字幕≤2s"),
         ("字幕", "暂停后同步", "自动(证据)", "暂停恢复无auto-recover；听感手动"),
         ("字幕", "手动语言", "手动", "菜单切换后识别语言目视/日志"),
         ("字幕", "关闭/开启翻译", "自动", "菜单同路径 enabled状态"),
         ("字幕", "AI面板滚动不切集", "手动", "需手势滚动验证"),
-        ("来源", "服务器原画/HLS/audio", "自动", "origproxy/hlsproxy/server-audio"),
+        ("来源", "服务器原画/HLS/audio", "自动", "origproxy/hlsproxy/server-audio http/reason/重试≤1/fallback freshTarget"),
         ("来源", "SMB/local/album可用性权限", "自动(权限)", "相册权限项；SMB/local真文件手动"),
         ("来源", "相册添加不自动播放", "手动", "PhotosPicker添加后目视"),
         ("来源", "长按菜单/移动到隐藏/隐藏区不存在", "手动", "只用可丢弃测试视频"),
@@ -2973,6 +3178,174 @@ final class SelfTestRunner: ObservableObject {
         return counts
     }
 
+    /// Build 103: subtitle evidence grouped by
+    /// source/quality/lang for the report -- server-audio
+    /// HTTP status/reason, fallback/retry counts, lag
+    /// p50/p90/max, early/late direction, queueDepth
+    /// max/distribution, uncovered expected cues, and
+    /// original/scrub samples judged separately. No
+    /// sample is stated as fail/warn, never hidden.
+    private func subtitleEvidenceGroupLines() -> [String] {
+        if let evidenceSession {
+            playbackLogLines
+                += evidenceSession.drainNewLogLines()
+        }
+        let events = evidenceSession?.events ?? []
+        let aligned = events.filter {
+            $0.kind == .aligned && !$0.inPlace
+                && $0.lagSec > -0.5
+        }
+        func percentile(_ sorted: [Double],
+                        _ fraction: Double) -> Double {
+            guard !sorted.isEmpty else { return -1 }
+            let idx = min(sorted.count - 1, max(0,
+                Int((fraction * Double(sorted.count))
+                    .rounded(.up)) - 1))
+            return sorted[idx]
+        }
+        func statsLine(_ label: String,
+                       _ samples: [SelfTestPlaybackEvent])
+            -> String {
+            let lags = samples.map(\.lagSec).sorted()
+            let depths = samples.map(\.queueDepth)
+                .filter { $0 >= 0 }
+            let buckets = [0, 1, 2, 3].map { bucket in
+                depths.filter {
+                    min($0, 3) == bucket
+                }.count
+            }
+            return String(
+                format: "%@: aligned=%d lagP50=%.1fs lagP90=%.1fs lagMax=%.1fs early=%d late=%d queueDepthMax=%d queueDepthDist=0:%d,1:%d,2:%d,3+:%d",
+                label, lags.count,
+                percentile(lags, 0.5),
+                percentile(lags, 0.9), lags.max() ?? -1,
+                lags.filter { $0 < -0.5 }.count,
+                lags.filter { $0 > 0.5 }.count,
+                depths.max() ?? -1,
+                buckets[0], buckets[1], buckets[2],
+                buckets[3])
+        }
+        var lines: [String] = []
+        lines.append(
+            "—— 字幕证据分组（source/quality/lang）——")
+        // HTTP status/reason + fallback/retry from logs.
+        var httpCounts: [String: Int] = [:]
+        var fallbackCount = 0
+        var retryCount = 0
+        var staleReadyCount = 0
+        for line in playbackLogLines {
+            if line.contains("subtitle audio source="),
+               line.contains("ok=false") {
+                let http = Self.token(in: line, key: "http")
+                    ?? "none"
+                let reason = Self.token(
+                    in: line, key: "reason") ?? "unknown"
+                httpCounts["http=\(http)/\(reason)",
+                           default: 0] += 1
+            }
+            if line.contains(
+                "action=fallback-original-file") {
+                fallbackCount += 1
+            }
+            if line.contains("action=retry-fast") {
+                retryCount += 1
+            }
+            if line.contains("stale-ready") {
+                staleReadyCount += 1
+            }
+        }
+        let httpText = httpCounts.isEmpty
+            ? "无失败样本"
+            : httpCounts.sorted { $0.key < $1.key }
+                .map { "\($0.key)×\($0.value)" }
+                .joined(separator: "，")
+        lines.append(
+            "server-audio/original-file 失败：\(httpText)；fallback次数=\(fallbackCount)，快速重试次数=\(retryCount)，stale-ready处理=\(staleReadyCount)")
+        if aligned.isEmpty {
+            lines.append(
+                "aligned 样本=0（无样本，字幕证据判定 fail，不伪造通过）")
+        } else {
+            lines.append(statsLine("全部", aligned))
+            var groups: [String: [SelfTestPlaybackEvent]]
+                = [:]
+            for event in aligned {
+                let key = "\(event.source.isEmpty ? "unknown" : event.source)"
+                    + "/\(event.quality.isEmpty ? "unknown" : event.quality)"
+                    + "/\(event.lang.isEmpty ? "unknown" : event.lang)"
+                groups[key, default: []].append(event)
+            }
+            for key in groups.keys.sorted() {
+                lines.append(
+                    statsLine(key, groups[key] ?? []))
+            }
+        }
+        // Original + scrub judged separately.
+        let original = aligned.filter {
+            $0.quality == "original"
+        }
+        if original.count >= 2 {
+            let lags = original.map(\.lagSec).sorted()
+            let ok = percentile(lags, 0.5) <= 1.0
+                && (lags.max() ?? 99) <= 2.0
+            lines.append(
+                statsLine("原画单独", original)
+                + "；判定=\(ok ? "pass" : "fail")（median≤1s/max≤2s）")
+        } else {
+            lines.append(
+                "原画单独：aligned=\(original.count)（无足够样本，判定 fail）")
+        }
+        let scrub = aligned.filter {
+            phaseName(at: $0.at) == "scrub"
+        }
+        let scrubRecovery = events.filter {
+            $0.kind == .seekRecovery
+                && phaseName(at: $0.at) == "scrub"
+        }.map(\.recoveryMs)
+        if scrub.isEmpty {
+            lines.append(
+                "scrub 单独：aligned=0（无样本，判定 fail；首字幕判定见 playback-scrub 项）")
+        } else {
+            lines.append(
+                statsLine("scrub单独", scrub)
+                + "；seekRecovery样本=\(scrubRecovery.count)"
+                + " recoveryMsMax=\(scrubRecovery.max() ?? -1)"
+                + "（拖到对白/原画首字幕判定见 playback-scrub 项）")
+        }
+        // Uncovered expected steady cues.
+        if let manifest {
+            let covered = Set(events
+                .filter { $0.kind == .aligned }
+                .compactMap {
+                    manifest.cueIdentity(
+                        start: $0.start, end: $0.end,
+                        final: $0.final)?.id
+                })
+            let uncovered = manifest.expectedCues
+                .filter {
+                    $0.kind == "steady"
+                        && !covered.contains($0.id)
+                }.map(\.id)
+            lines.append(
+                "未覆盖 steady cue=\(uncovered.count)"
+                + (uncovered.isEmpty ? ""
+                    : "："
+                        + uncovered.prefix(20)
+                            .joined(separator: ",")
+                        + (uncovered.count > 20
+                            ? "…" : "")))
+        } else {
+            lines.append(
+                "未覆盖 cue：manifest 未取得（warn，无样本）")
+        }
+        let healthLines = playbackLogLines.filter {
+            $0.contains("subtitle health")
+        }
+        lines.append(
+            "subtitle health 汇总行=\(healthLines.count)（每20 cue/60s，见日志段）")
+        lines.append("")
+        return lines
+    }
+
     private func makeReport(elapsed: TimeInterval) -> String {
         let counts = statusCounts()
         let fmt = DateFormatter()
@@ -3006,7 +3379,9 @@ final class SelfTestRunner: ObservableObject {
             lines.append("[\(row.mode)] \(row.area)/\(row.name)：\(row.note)")
         }
         lines.append("")
-        lines.append("判定说明：实际播放以 manifest fixture（v1/v2 兼容解析 id/version/cues/seekPoints）为准：首句/长句按 expected cue 身份首显、距 expected speech onset≤3s，steady final 按身份去重≥20，first-display lag 按每句首次上屏（跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）median≤0.5s/max≤1.5s 并报告最差句 cue/start/lag/来源阶段，dropped final=0，stale provisional 单独统计；steady 播到片尾后暂停/码率阶段先 reopen/reload 到有效点并确认 landed/playing/advancing 再测，不在片尾空等；暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto 按 switch 后最新实时 snapshot/quality 日志判定 effective 不超 supported（报告 mbps/supported/effective 来源与时间），原画 kind=origproxy、回 720 kind=hlsproxy 且均确认推进，拖动时间线走真实 scrub begin/update/end 五场景（小拖+10/大拖75%/快速来回/拖中暂停恢复+暂停拖动/拖到对白），landed/rebound 以 raw VLC 时钟判定≤2s/≤0.5s，cover≤2s，首字幕≤3s；场景项覆盖双击±10/快速连seek/片头片尾/倍速1.5x/切集(fixture双份路径)/翻译开关/HLS各档/退出重进(initialPosition)。PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
+        lines.append(contentsOf:
+            subtitleEvidenceGroupLines())
+        lines.append("判定说明：实际播放以 manifest fixture（v1/v2 兼容解析 id/version/cues/seekPoints）为准：首句/长句按 expected cue 身份首显、距 expected speech onset≤3s，steady final 按身份去重≥20，first-display lag 按每句首次上屏（跨 seek/reopen 同句不重复，final inPlace/cumulative 不计）median≤0.5s/max≤1.5s 并报告最差句 cue/start/lag/来源阶段，dropped final=0，stale provisional 单独统计；steady 播到片尾后暂停/码率阶段先 reopen/reload 到有效点并确认 landed/playing/advancing 再测，不在片尾空等；暂停 5s 恢复无 true freeze/自动降档/auto-recover，手动 720 全程 sticky，auto 按 switch 后最新实时 snapshot/quality 日志判定 effective 不超 supported（报告 mbps/supported/effective 来源与时间），原画 kind=origproxy、回 720 kind=hlsproxy 且均确认推进，原画字幕判定 server-audio ok 或 fallback freshTarget 跟随画面时钟、server-audio 启动≤2 次（1+1 快速重试）、aligned 样本≥2 且 lag median≤1s/max≤2s（无样本明确 fail），拖动时间线走真实 scrub begin/update/end 场景（小拖+10/大拖75%/快速来回/拖中暂停恢复+暂停拖动/拖到对白/原画拖到对白），landed/rebound 以 raw VLC 时钟判定≤2s/≤0.5s，cover≤2s，首字幕≤3s、原画首字幕距 onset≤2s（无样本明确 fail）；场景项覆盖双击±10/快速连seek/片头片尾/倍速1.5x/切集(fixture双份路径)/翻译开关/HLS各档/退出重进(initialPosition)。PiP 只测 ready。manifest 失败降级证据模式并明确标记，不伪造通过。手动项只剩听感同步、双击遮罩、长按位置、PiP 退后台 30s、隐藏区。")
         lines.append("")
         lines.append("—— 本轮 App 日志段（已脱敏）——")
         var cursor = runLogCursor
@@ -3027,7 +3402,9 @@ final class SelfTestRunner: ObservableObject {
              "display gate", "subtitle audio",
              "completed sentence", "deferred",
              "pending start seek", "vlc seek landed",
-             "backlog-first-cue"]
+             "backlog-first-cue", "original subtitle diag",
+             "ffmpeg audio", "subtitle display clear",
+             "pcm queue dropped", "subtitle health"]
                 .contains { line.contains($0) }
         }
         if !thisRun.isEmpty {
