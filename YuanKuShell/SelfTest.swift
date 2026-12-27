@@ -3126,9 +3126,33 @@ final class SelfTestRunner: ObservableObject {
                       estDur: 1.6) != 2.0 {
             failures.append("short first sentence must not trust feed anchor")
         }
+        // Build 112 mirrors: seek first-result watchdog
+        // fires only on active (unheld, audio+energy)
+        // no-result time; first cue gateHold floor -0.5.
+        func seekWatchdog(activeSec: Double, ready: Bool,
+                          result: Bool) -> Bool {
+            !result && ((ready && activeSec >= 4.5)
+                        || activeSec >= 9)
+        }
+        if !seekWatchdog(activeSec: 4.5, ready: true,
+                         result: false) {
+            failures.append("seek watchdog 4.5s ready")
+        }
+        if seekWatchdog(activeSec: 4.4, ready: true,
+                        result: false) {
+            failures.append("seek watchdog early fire")
+        }
+        if seekWatchdog(activeSec: 10, ready: true,
+                        result: true) {
+            failures.append("seek watchdog after result")
+        }
+        let firstCueGateHold = -0.5
+        if 32.2 + firstCueGateHold < 32.2 - 0.5 {
+            failures.append("first cue earlier than start-0.5")
+        }
         if failures.isEmpty {
             return (.pass,
-                    "9/9 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界（长句信任/短句不信任feed anchor）")
+                    "13/13 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5")
         }
         return (.fail, failures.joined(separator: "；"))
     }

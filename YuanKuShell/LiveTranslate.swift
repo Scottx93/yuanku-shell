@@ -116,6 +116,7 @@ final class LiveTranslateController: ObservableObject {
         return Date().timeIntervalSince(firstAudioAt)
     }
     private var stallWatchdogTask: Task<Void, Never>?
+    private var seekFirstResultWatchdogTask: Task<Void, Never>?
     @Published var audioEnergyDetected = false
     private weak var lastPlayer: AVPlayer?
     /// Single-engine VLC mode (v1.0.4): audio comes from the VLC
@@ -343,6 +344,82 @@ final class LiveTranslateController: ObservableObject {
             }
         }
     }
+    /// Build 112 seek first-result watchdog (real log
+    /// 2026-12-27 10:33: rapid double seek while paused,
+    /// analyzer restarted at 20.5 but first result took
+    /// 10.4s / recovery 11.9s; startup 20s speech grace
+    /// and the 12s stall watchdog both stood down).
+    /// After a seek restart, 4.5s of ACTIVE time (audio
+    /// received, energy recent, picture not held) with
+    /// no result at all means the fresh analyzer session
+    /// is not producing -- recover once (autoRecover
+    /// cooldown/backoff still paces repeats; the recovery
+    /// restart does not re-arm this watchdog, so a truly
+    /// speechless stretch cannot loop). Paused/held time
+    /// does not count: seek-while-paused then play gets
+    /// its full budget from resume. Wall cap 25s.
+    private func armSeekFirstResultWatchdog() {
+        seekFirstResultWatchdogTask?.cancel()
+        let gen = generation
+        AppLog.write("subtitle",
+            "seek first-result watchdog armed gen=\(gen) budgetActiveSec=4.5")
+        seekFirstResultWatchdogTask = Task { [weak self] in
+            var activeSec = 0.0
+            var wallSec = 0.0
+            while !Task.isCancelled, wallSec < 25 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                wallSec += 0.5
+                // Snapshot on the main actor; mutate the
+                // counters here so no captured var crosses
+                // into concurrently-executing code.
+                let snap = await MainActor.run {
+                    () -> (done: Bool, countActive: Bool,
+                           ready: Bool, audio: Bool) in
+                    guard let self, self.enabled,
+                          self.generation == gen,
+                          !self.probingLanguage else {
+                        return (true, false, false, false)
+                    }
+                    if self.speechDetected
+                        || self.lastResultAt != .distantPast {
+                        return (true, false, self.isReady,
+                                self.audioReceived)
+                    }
+                    let energyRecent = Date()
+                        .timeIntervalSince(self.lastEnergyAt) < 6
+                    let held = self.externalBox?
+                        .isPictureHeld == true
+                    return (false,
+                            self.audioReceived && energyRecent
+                                && !held,
+                            self.isReady, self.audioReceived)
+                }
+                if snap.done { return }
+                if snap.countActive { activeSec += 0.5 }
+                // Ready analyzer + 4.5s active silence
+                // from the recognizer = dead session.
+                // Not-ready past 9s active = stuck
+                // prepare; recover either way.
+                let fire = (snap.ready && activeSec >= 4.5)
+                    || activeSec >= 9
+                if fire {
+                    await MainActor.run {
+                        guard let self, self.enabled,
+                              self.generation == gen,
+                              !self.speechDetected,
+                              self.lastResultAt == .distantPast
+                        else { return }
+                        AppLog.write("subtitle",
+                            "seek first-result watchdog fire gen=\(gen) activeSec=\(String(format: "%.1f", activeSec)) ready=\(snap.ready) audio=\(snap.audio)")
+                        self.autoRecover(
+                            reason: "seek-first-result-timeout")
+                    }
+                    return
+                }
+            }
+        }
+    }
     /// Mid-stream stall watchdog: energy flowing but no result
     /// for >12s (initial startup is also covered by the 8s check,
     /// but its recovery is cooldown-paced like this one).
@@ -524,7 +601,7 @@ final class LiveTranslateController: ObservableObject {
         }
         if !speechDetected {
             let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
-            AppLog.write("subtitle", "first result chars=\(original.count) latencyMs=\(ms)")
+            AppLog.write("subtitle", "first result chars=\(original.count) latencyMs=\(ms) gen=\(generation)")
         }
         speechDetected = true
         autoRetried = false
@@ -1081,7 +1158,8 @@ final class LiveTranslateController: ObservableObject {
     }
 
     func start(player: AVPlayer?, externalBox: TapBox? = nil,
-               autoRecoverRestart: Bool = false) {
+               autoRecoverRestart: Bool = false,
+               seekRestart: Bool = false) {
         if let externalBox {
             self.externalBox = externalBox
             externalMode = true
@@ -1137,7 +1215,7 @@ final class LiveTranslateController: ObservableObject {
         audioReceived = false
         speechDetected = false
         startupStage = "启动端侧识别…"
-        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) source=\(externalMode ? "vlc-single" : "avplayer-tap") model=\(WhisperModel.selected.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue)")
+        AppLog.write("subtitle", "start engine=\(AISubtitleEngine.current.rawValue) lang=\(sourceLang) source=\(externalMode ? "vlc-single" : "avplayer-tap") model=\(WhisperModel.selected.rawValue) auth=\(SFSpeechRecognizer.authorizationStatus().rawValue) gen=\(generation) seekRestart=\(seekRestart)")
         clearSubtitles()
         // Single recognizer: any remnant from a previous session
         // (stream not yet cancelled) is cleaned before claiming
@@ -1149,6 +1227,7 @@ final class LiveTranslateController: ObservableObject {
         enabled = true
         beginStartupWait()
         armStallWatchdog()
+        if seekRestart { armSeekFirstResultWatchdog() }
         status = "正在启动本地语音翻译…"
         // Capture generation + language: a swipe/language change while
         // authorization is pending must not start the old session.
@@ -1189,6 +1268,8 @@ final class LiveTranslateController: ObservableObject {
         probeGuessLang = nil
         deferredRecoverTask?.cancel(); deferredRecoverTask = nil
         stallWatchdogTask?.cancel(); stallWatchdogTask = nil
+        seekFirstResultWatchdogTask?.cancel()
+        seekFirstResultWatchdogTask = nil
         pauseFinalizeTask?.cancel(); pauseFinalizeTask = nil
         startupTimeoutTask?.cancel(); startupTimeoutTask = nil
         hintHideTask?.cancel(); hintHideTask = nil
@@ -1775,7 +1856,7 @@ final class LiveTranslateController: ObservableObject {
                 Task { await finalAnalyzer.cancelAndFinishNow() }
             }
             self.status = ""
-            AppLog.write("subtitle", "analyzer ready lang=\(lang)")
+            AppLog.write("subtitle", "analyzer ready lang=\(lang) gen=\(gen)")
             self.isReady = true
             self.noteReadyWaitingForSpeech()
             do {
@@ -2146,7 +2227,14 @@ final class TapBox {
     private var seekBoostUntil = Date.distantPast
     /// Hard bound on held audio; beyond it the oldest is dropped
     /// (picture stalled far longer than any cache).
-    private let pacingCapSec = 15.0
+    // Build 112: held-queue span cap 15 -> 10s. With the
+    // FFmpeg ahead limit at 8s (build 112) the queue span
+    // stays ~5.5s steady / ~8s paused-seek, so 10 never
+    // drop-newests in normal flow; it only bounds the
+    // sout-fallback path. Content ahead of the picture
+    // clock is bounded by the producer ahead limit, not
+    // by dropping queued audio (a drop is a content gap).
+    private let pacingCapSec = 10.0
     /// Clock-discontinuity clamp (build 42, log 2026-12-23
     /// 01:49: VLC picture clock jumped 22.8 -> 1478 with no
     /// seek; pacing instantly released the whole held queue
@@ -6735,6 +6823,9 @@ struct LivePlayerView: View {
     /// are throttled harder so complete sentences get priority.
     @State private var translationCache: [String: String] = [:]
     @State private var lastProvisionalSentText = ""
+    /// Build 112: first-after-seek translation failures
+    /// this seek (original-fallback + bounded retry).
+    @State private var firstCueTranslationFailures = 0
     @State private var lastProvisionalSentAt = Date.distantPast
     @State private var provisionalScheduled = false
     @State private var pendingTranslationSentAt = Date.distantPast
@@ -8899,22 +8990,52 @@ struct LivePlayerView: View {
                 await MainActor.run {
                     AppLog.write("translate",
                         "translation failed chars=\(text.count) final=\(isFinal)")
-                    // Build 111: a failed first-after-seek
-                    // provisional (chars=3 in the real log)
-                    // left the overlay blank until a much
-                    // longer cue landed. Retry once with the
-                    // latest provisional text immediately.
+                    // Build 111/112: failed first-after-seek
+                    // provisionals (chars=3, then 24, in the
+                    // real log) left the overlay blank until
+                    // a much longer cue translated. A
+                    // translation failure must not block the
+                    // first cue: show the ORIGINAL text now
+                    // (same presentTranslated path as
+                    // same-script), then retry translation
+                    // with the latest text -- including the
+                    // same text, which build 111 skipped --
+                    // and the translation replaces the
+                    // original in place when it lands.
                     let firstPending111 = seekFirstCueStartedAt
                         .map { Date().timeIntervalSince($0) < 20 }
                         ?? false
-                    if firstPending111, !seekFirstCueShown,
-                       !controller.original.isEmpty,
-                       !controller.originalIsFinal,
-                       controller.original != text {
-                        lastProvisionalSentText = controller.original
-                        lastProvisionalSentAt = Date()
-                        sendForTranslation(controller.original,
-                                           final: false)
+                    if firstPending111, !seekFirstCueShown {
+                        firstCueTranslationFailures += 1
+                        let fallbackText = controller.original
+                            .isEmpty ? text : controller.original
+                        let fallbackStart = controller.original
+                            .isEmpty ? tStart
+                            : controller.originalAudioStart
+                        let fallbackEnd = controller.original
+                            .isEmpty ? tEnd
+                            : controller.originalAudioEnd
+                        let fallbackRaw = controller.original
+                            .isEmpty ? tRaw
+                            : controller.originalRawRangeStart
+                        AppLog.write("translate",
+                            "translation failed first-cue original fallback chars=\(fallbackText.count) failures=\(firstCueTranslationFailures)")
+                        presentTranslated(
+                            fallbackText, source: fallbackText,
+                            start: fallbackStart,
+                            end: fallbackEnd,
+                            rawStart: fallbackRaw,
+                            final: isFinal, seq: tSeq)
+                        if firstCueTranslationFailures <= 2,
+                           !fallbackText.isEmpty {
+                            // Clear the send dedupe so even
+                            // the identical text retries.
+                            lastSent = ""
+                            lastProvisionalSentText = fallbackText
+                            lastProvisionalSentAt = Date()
+                            sendForTranslation(fallbackText,
+                                               final: isFinal)
+                        }
                     }
                     drainDeferredTranslations()
                 }
@@ -9155,12 +9276,15 @@ struct LivePlayerView: View {
                                    seq: Int = 0) {
         let cueIsCJK = ["ja", "zh", "yue", "ko"]
             .contains(controller.sourceLang)
-        // Build 111 (real EN seek log): first cue after
-        // seek was held by the future gate while pacing
-        // had already fed future audio (recovery 7.7s).
-        // The seek target is the baseline: show the first
-        // belonging cue immediately, up to 2.5s before its
-        // estimated start; steady cues keep their hold.
+        // Build 111/112 (real EN seek logs): first cue
+        // after seek was held by the future gate while
+        // pacing had already fed future audio (recovery
+        // 7.7s), but gateHold -2.5 then showed it 1.3s
+        // BEFORE the voice (estimatedStart 32.2, display
+        // 30.9; Scott: first subtitle ahead of sound).
+        // Show the first belonging cue at most 0.5s
+        // before its estimated start; steady cues keep
+        // their hold.
         let firstCueWindow111 = seekFirstCueStartedAt.map {
             Date().timeIntervalSince($0) < 20
         } ?? false
@@ -9171,7 +9295,7 @@ struct LivePlayerView: View {
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final,
                              seq: seq,
-                             gateHold: firstCue111 ? -2.5
+                             gateHold: firstCue111 ? -0.5
                                  : (cueIsCJK ? -0.1 : 0.05))
         let now = playbackClock()
         // (1) Same sentence as on screen: replace in place,
@@ -9628,6 +9752,7 @@ struct LivePlayerView: View {
         let deferred = deferredTranslations.count
         subtitleDisplayGeneration += 1
         clearDisplayQueue()
+        firstCueTranslationFailures = 0
         lastSent = ""
         pendingTranslationText = ""
         pendingTranslationFirstCue = false
@@ -13108,7 +13233,8 @@ struct LivePlayerView: View {
     }
     /// (Re)start translation for the current video unless the user
     /// turned it off this session or disabled the default in Settings.
-    private func applyTranslation(force: Bool = false) {
+    private func applyTranslation(force: Bool = false,
+                                  seekRestart: Bool = false) {
         // v1.0.4 single-engine: even VLC-only formats (WMV/TS/...)
         // get realtime subtitles now -- VLC's own decoded PCM
         // feeds the recognizer, no AVPlayer tap and no background
@@ -13120,6 +13246,13 @@ struct LivePlayerView: View {
             return
         }
         translateGeneration += 1
+        // Build 112 rapid-seek: was the pipeline live?
+        // Restarting it must not also prewarm a second
+        // analyzer (warmUp below): prewarm + fresh start
+        // raced for recognizer slots on every seek and
+        // the second seek 1.6s later inherited the
+        // contention (first result 10.4s).
+        let wasLivePipeline = controller.enabled
         controller.clearSubtitles()
         lastSent = ""; pendingTranslationText = ""; deferredTranslations = []; consumedTranslationSeq = pendingTranslationSeq
         guard defaultTranslateEnabled || force, !manualOff,
@@ -13210,14 +13343,21 @@ struct LivePlayerView: View {
         } else {
             controller.probeGuessLang = nil
             controller.onProbeLocked = nil
-            controller.warmUp(lang: lang) // prewarm recognizer first (kept)
+            // Prewarm only a cold start; a seek/language
+            // restart builds its analyzer immediately and
+            // a parallel prewarm only burns a slot.
+            if !wasLivePipeline {
+                controller.warmUp(lang: lang)
+            }
         }
         if useVLC {
             // VLC decoded PCM -> recognizer; AVPlayer stays paused.
             controller.start(player: nil,
-                             externalBox: vlcEngine.subtitleAudioBox)
+                             externalBox: vlcEngine.subtitleAudioBox,
+                             seekRestart: seekRestart)
         } else {
-            controller.start(player: player)
+            controller.start(player: player,
+                             seekRestart: seekRestart)
         }
         prewarmTranslation(lang: lang)
         if probe {
@@ -14252,7 +14392,8 @@ struct LivePlayerView: View {
             if pregenCues.isEmpty,
                !manualOff,
                wasSubtitleEnabledBeforeScrub || defaultTranslateEnabled {
-                applyTranslation(force: wasSubtitleEnabledBeforeScrub)
+                applyTranslation(force: wasSubtitleEnabledBeforeScrub,
+                                 seekRestart: true)
             }
             if wasPlayingBeforeScrub { vlcEngine.setUserPlaying(true) }
             isPlaying = wasPlayingBeforeScrub
@@ -14307,7 +14448,8 @@ struct LivePlayerView: View {
                     waitingForSubtitles = true; isPlaying = false; player?.pause()
                 }
                 if wantSubtitles {
-                    applyTranslation(force: wasSubtitleEnabledBeforeScrub)
+                    applyTranslation(force: wasSubtitleEnabledBeforeScrub,
+                                     seekRestart: true)
                 }
                 if holdForSubtitles && waitingForSubtitles {
                     // Re-check the (timeout-free) wait for the

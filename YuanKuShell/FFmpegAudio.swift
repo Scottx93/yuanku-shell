@@ -718,7 +718,13 @@ final class FFmpegAudioPipeline {
     /// video's ffmpeg open finished 2.5min later, twice,
     /// competing for saturated bandwidth).
     private var activeSource: MediaByteSource?
-    private let aheadLeadSec = 12.0
+    // Build 112: 12 -> 8s. Real log pacing nextContent
+    // ran 12.1s ahead of the picture clock (queueSec
+    // 9.8): recognition/display gating only needs the
+    // 2.5s pacing lead (4s seek boost), and 8s still
+    // leaves ~4-5.5s held buffer. Steady release lead
+    // unchanged, so steady lag is untouched.
+    private let aheadLeadSec = 8.0
 
     private func currentGeneration() -> Int {
         stateLock.lock(); defer { stateLock.unlock() }
