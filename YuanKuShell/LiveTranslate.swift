@@ -6166,6 +6166,13 @@ struct LivePlayerView: View {
     /// the user's selection -- "auto" or a manual tier --
     /// persisted, default original.
     @AppStorage("playerQuality") private var playerQuality = "auto"
+    // Build 108: @AppStorage can read stale inside closures
+    // after switchQuality (scrub-original fell back to 720);
+    // this in-memory mirror is the current selection truth.
+    @State private var selectedQualityOverride: String? = nil
+    private var selectedQuality: String {
+        selectedQualityOverride ?? playerQuality
+    }
     /// Build 76 锁定推荐码率 (Scott 2026-12-25): a lock
     /// OVERLAY, highest priority -- while on, playback is
     /// pinned to the latest network-test recommendation and
@@ -6231,18 +6238,18 @@ struct LivePlayerView: View {
     /// that tier, but must never auto-change it. Only an
     /// explicit user tap (quality menu / 切480p) changes it.
     private var isManualQuality: Bool {
-        playerQuality != "auto" && !qualityLocked
-            && Self.qualityTiers.contains(playerQuality)
+        selectedQuality != "auto" && !qualityLocked
+            && Self.qualityTiers.contains(selectedQuality)
     }
     private var effectiveQuality: String {
-        if isManualQuality { return playerQuality }
+        if isManualQuality { return selectedQuality }
         // Seek-recovery 480p preview overrides even a
         // locked original tier until picture lands and
         // bandwidth supports upgrading again.
         if let seekPreviewQuality { return seekPreviewQuality }
         if qualityLocked { return recommendedQuality }
-        return playerQuality == "auto" ? autoQuality
-            : playerQuality
+        return selectedQuality == "auto" ? autoQuality
+            : selectedQuality
     }
     /// Stall auto-downgrade target by measured bandwidth:
     /// >=3.9Mbps -> 1080p (so the 9.7Mbps link leaves
@@ -7183,7 +7190,7 @@ struct LivePlayerView: View {
                 "quality switch blocked: locked -> \(effectiveQuality)")
             return
         }
-        guard quality != playerQuality else {
+        guard quality != selectedQuality else {
             if quality == "auto" { maybeStartAutoNetTest() }
             closeOptionPanel(); return
         }
@@ -7192,6 +7199,7 @@ struct LivePlayerView: View {
         seekPreviewUpgradeWork = nil
         seekPreviewQuality = nil
         seekPreviewRestoreQuality = nil
+        selectedQualityOverride = quality
         playerQuality = quality
         vlcEngine.qualityHint = quality
         if quality == "auto" { maybeStartAutoNetTest() }
@@ -7558,6 +7566,7 @@ struct LivePlayerView: View {
                                         seekAnchorFrom = current
                                         seekAnchorTarget = current
                                         if isServerItem(item) {
+                                            selectedQualityOverride = "480"
                                             playerQuality = "480"
                                             announce("已切 480p 恢复画面")
                                             reloadPictureQuality("480")
@@ -14478,7 +14487,7 @@ struct LivePlayerView: View {
         selfTest.updateSnapshot(SelfTestPlaybackSnapshot(
             current: current, duration: duration,
             isPlaying: isPlaying,
-            playerQuality: playerQuality,
+            playerQuality: selectedQuality,
             effectiveQuality: effectiveQuality,
             supportedQuality: bandwidthSupportedQuality,
             locked: qualityLocked,
