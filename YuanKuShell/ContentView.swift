@@ -1721,6 +1721,9 @@ VStack(alignment: .leading, spacing: 0) {
                 // already floating (manual)
                 // is left alone.
                 PiPManager.shared.refreshAutoStartSetting()
+                // Build 112: VLC path source-blocks via
+                // drawable policy; refresh it live too.
+                VLCEngine.current?.refreshPiPAutoStartPolicy()
             }
         Text("关闭后不自动开小窗；更多选单（或顶栏替换为小窗时）仍可手动启动。")
             .font(.footnote).foregroundColor(.secondary)

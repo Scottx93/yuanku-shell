@@ -62,6 +62,29 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// (new playback session).
     private var pipManualCloseSuppressed = false
     private var pipAppStopRequested = false
+    /// Build 112 source prevention: automatic PiP may
+    /// only exist when the switch is on and the user has
+    /// not manually closed PiP this session (or a manual
+    /// start is armed). VLCKit's window-controlling
+    /// protocol exposes no canStart...FromInline switch,
+    /// so the ONLY source-level off is the plain
+    /// drawable: libVLC then never creates an
+    /// AVPictureInPictureController and nothing can
+    /// float on backgrounding -- no start-then-stop
+    /// flash (real log 2026-12-27 10:33: auto-start
+    /// blocked/stopping after it had already started,
+    /// because build 94 always precreated the PiP
+    /// drawable). Manual start arms + swaps drawable.
+    var pipAutoStartAllowed: Bool {
+        manualPiPArmed
+            || (Self.videoPiPEnabled
+                && !pipManualCloseSuppressed)
+    }
+    private var pipAutoBlockReason: String {
+        if pipManualCloseSuppressed { return "manualClose" }
+        if !Self.videoPiPEnabled { return "switch-off" }
+        return "none"
+    }
     @MainActor static func stopActiveVideoPiP() {
         current?.stopPiP()
     }
@@ -90,7 +113,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pipDrawable.engine = self
         plainDrawable.engine = self
         Self.current = self
-        player.drawable = pipDrawable // build94 precreate PiP controller at load
+        // Build 112: drawable per auto-start policy from
+        // the start -- switch off means plain drawable,
+        // no PiP controller is ever created.
+        player.drawable = pipAutoStartAllowed
+            ? pipDrawable : plainDrawable
     }
 
     /// Pick the drawable matching the auto-start switch
@@ -102,17 +129,41 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// Settings stopping any floating window immediately.
     private func applyDrawableSelection() {
         Self.current = self
-        let usePiP = true // build94: always precreate; auto-start guard enforces switch
+        // Build 112: policy drawable (see
+        // pipAutoStartAllowed). Build 94 always used the
+        // PiP drawable to precreate the controller and
+        // relied on stopping an auto-start after it had
+        // already floated -- the flash Scott reported.
+        let usePiP = pipAutoStartAllowed
         let wanted: VLCBaseDrawable = usePiP ? pipDrawable : plainDrawable
         if (player.drawable as? VLCBaseDrawable) !== wanted {
             player.drawable = wanted
-            AppLog.write("player", "vlc drawable -> \(usePiP ? "pip" : "plain (auto-start switch off)")")
+            if !usePiP {
+                // No controller may survive into the
+                // blocked state: a stale window controller
+                // is exactly what auto-from-inline uses.
+                pipController = nil
+            }
+            AppLog.write("player", "vlc drawable -> \(usePiP ? "pip" : "plain") autoStartAllowed=\(usePiP) reason=\(usePiP ? (manualPiPArmed ? "manual-arm" : "switch-on") : pipAutoBlockReason)")
+        } else if !usePiP, pipController != nil, !isPiPActive {
+            pipController = nil
+            AppLog.write("player", "vlc pip controller cleared autoStartAllowed=false reason=\(pipAutoBlockReason)")
         }
         if let host = pipDrawable.hostView ?? plainDrawable.hostView {
             wanted.hostView = host
         }
     }
 
+    /// Build 112: Settings switch flipped / manual
+    /// close -- re-apply the drawable policy now, before
+    /// the next backgrounding can auto-start anything.
+    /// A manually floating window is left alone; its
+    /// stop handler re-applies policy on the way down.
+    @MainActor func refreshPiPAutoStartPolicy() {
+        guard !isPiPActive else { return }
+        applyDrawableSelection()
+        AppLog.write("player", "vlc pip autoStartAllowed=\(pipAutoStartAllowed) reason=\(pipAutoStartAllowed ? "switch-on" : pipAutoBlockReason) drawable=\((player.drawable as? VLCBaseDrawable) === pipDrawable ? "pip" : "plain")")
+    }
     /// Point the drawable wrapper at the host view currently on
     /// screen (called from VLCDrawableView make/update).
     func attachDrawableHost(_ host: UIView) {
@@ -124,11 +175,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         Self.current = self
         pipDrawable.engine = self
         plainDrawable.engine = self
-        // Before any load, (re)select per the switch; during
-        // playback keep the drawable the vout was built with.
-        if currentURL == nil && loadingURL == nil {
-            applyDrawableSelection()
-        }
+        // Build 112: re-select per policy on every host
+        // attach (identity check inside makes repeats
+        // free): a switch flipped in Settings or a
+        // manual close must source-block auto-start
+        // before the next backgrounding, not at next load.
+        applyDrawableSelection()
         let active = (player.drawable as? VLCBaseDrawable) ?? pipDrawable
         // Always assign: didSet re-attaches the retained video
         // view and re-frames it to the host's current bounds.
@@ -1393,6 +1445,14 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     // controller here. PiP shows the VLC picture (no subtitle
     // overlay, same as AVPlayer PiP).
     func attachPiPController(_ controller: VLCPictureInPictureWindowControlling) {
+        // Build 112: a controller arriving while policy
+        // blocks auto-start (stale vout from before a
+        // manual close / switch flip) is not retained:
+        // no controller, no auto-from-inline, no flash.
+        guard pipAutoStartAllowed else {
+            AppLog.write("player", "vlc pip controller ignored autoStartAllowed=false reason=\(pipAutoBlockReason)")
+            return
+        }
         pipController = controller
         controller.stateChangeEventHandler = { [weak self] started in
             Task { @MainActor in
@@ -1435,6 +1495,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.pipAppStopRequested = false
                     self.manualPiPArmed = false
                     self.pipDrawable.attachPendingVideoView()
+                    // Build 112: PiP is down; if policy now
+                    // blocks auto-start (manualClose /
+                    // switch off), swap to the plain
+                    // drawable + clear the controller so
+                    // backgrounding cannot relaunch it.
+                    self.applyDrawableSelection()
                     // Slot released. Build 42: foreground
                     // reconcile does not pop the task PiP
                     // (it opens on backgrounding); this
@@ -1468,7 +1534,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             pipManualCloseSuppressed = true
             pipAppStopRequested = true
             pipController?.stopPictureInPicture()
-            AppLog.write("player", "vlc pip manualClose suppressed=true reason=toggle")
+            AppLog.write("player", "vlc pip manualClose suppressed=true reason=toggle autoStartAllowed=false drawable=plain-on-stop")
             return
         }
         pipManualCloseSuppressed = false
@@ -1543,6 +1609,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         isPiPActive = false
         manualPiPArmed = false
+        // Build 112: re-apply policy (plain drawable +
+        // no controller while blocked).
+        applyDrawableSelection()
     }
 
     // VLCMediaPlayerDelegate: keep the PiP overlay's time/state
