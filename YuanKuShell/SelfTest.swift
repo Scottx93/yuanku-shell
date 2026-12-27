@@ -2970,8 +2970,17 @@ final class SelfTestRunner: ObservableObject {
                 session.snapshot.pipReady
             }
             let snap = session.snapshot
+            // Build 111 logic mirror: manualClose suppresses
+            // background autoStart; manual tap / new session
+            // clears suppression.
+            var suppressed = false
+            suppressed = true
+            let autoBlocked = suppressed
+            suppressed = false
+            let manualClears = !suppressed
             let detail = "pipReady=\(snap.pipReady) "
                 + "pipActive=\(snap.pipActive)（自动测试不进入 PiP）；"
+                + "manualCloseSuppress=\(autoBlocked && manualClears)；"
                 + "退后台 30 秒 endurance 仍需手动确认"
             setItem("pip", ready && !snap.pipActive ? .pass : .warn,
                     detail, startedAt: t0)

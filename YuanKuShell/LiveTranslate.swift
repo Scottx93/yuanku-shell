@@ -2855,6 +2855,11 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     static let shared = PiPManager()
     @Published var isActive = false
     private var startRequested = false
+    /// Build 111: manual PiP close suppresses background
+    /// auto-start this session; manual tap / stopIfActive
+    /// (session end) clears it.
+    private var pipManualCloseSuppressed = false
+    private var pipAppStopRequested = false
     // Build 37: same silent-drop guard as PregenPiPManager --
     // a startRequested stuck true here would block the
     // generation PiP forever via arbitration.
@@ -2880,7 +2885,8 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     /// Called from attach() and live from Settings onChange.
     func refreshAutoStartSetting() {
         controller?.canStartPictureInPictureAutomaticallyFromInline =
-            UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true
+            (UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true)
+            && !pipManualCloseSuppressed
     }
     func toggle() {
         // Manual start: always allowed, whatever the
@@ -2891,8 +2897,14 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         }
         if controller.isPictureInPictureActive || startRequested {
             startRequested = false
+            pipManualCloseSuppressed = true
+            pipAppStopRequested = true
+            refreshAutoStartSetting()
             controller.stopPictureInPicture()
+            AppLog.write("player", "pip manualClose suppressed=true reason=toggle")
         } else {
+            pipManualCloseSuppressed = false
+            refreshAutoStartSetting()
             // Manual video PiP wins (build 28): if the generation
             // PiP is starting/floating it yields first, then the
             // video PiP starts -- never two PiPs, never -1001.
@@ -2922,6 +2934,9 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
         AppLog.write("player", "pip toggle active=\(controller.isPictureInPictureActive)")
     }
     func stopIfActive() {
+        pipAppStopRequested = true
+        pipManualCloseSuppressed = false
+        refreshAutoStartSetting()
         if controller?.isPictureInPictureActive == true || startRequested {
             startRequested = false
             controller?.stopPictureInPicture()
@@ -2933,6 +2948,13 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
             // Defence in depth: block only an AUTOMATIC
             // start (no manual request in flight) while
             // 退后台启动小窗 is off; manual starts pass.
+            if self.pipManualCloseSuppressed, !self.startRequested {
+                AppLog.write("player", "pip autoStart suppressed reason=manualClose")
+                self.isActive = false
+                self.pipAppStopRequested = true
+                pictureInPictureController.stopPictureInPicture()
+                return
+            }
             guard (UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true)
                     || self.startRequested else {
                 AppLog.write("player", "pip auto-start blocked: auto-start switch off, stopping")
@@ -2960,6 +2982,13 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            if self.isActive, !self.pipAppStopRequested,
+               UIApplication.shared.applicationState != .active {
+                self.pipManualCloseSuppressed = true
+                self.refreshAutoStartSetting()
+                AppLog.write("player", "pip manualClose suppressed=true reason=system-close")
+            }
+            self.pipAppStopRequested = false
             self.isActive = false; self.startRequested = false
             self.startWatchdog?.cancel(); self.startWatchdog = nil
             AppLog.write("player", "pip did stop")

@@ -56,6 +56,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// the PiP drawable / pass the auto-start guard while
     /// the switch stays off; never persisted.
     private var manualPiPArmed = false
+    /// Build 111: user manually closed PiP this playback
+    /// session -- background auto-start must not relaunch
+    /// it. Cleared only by a manual PiP tap or stop()
+    /// (new playback session).
+    private var pipManualCloseSuppressed = false
+    private var pipAppStopRequested = false
     @MainActor static func stopActiveVideoPiP() {
         current?.stopPiP()
     }
@@ -1396,6 +1402,16 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // video while 退后台启动小窗 is off --
                 // unless this start is the manual one the
                 // user just tapped (manualPiPArmed).
+                if started, self.pipManualCloseSuppressed,
+                   !self.manualPiPArmed {
+                    AppLog.write("player", "vlc pip autoStart suppressed reason=manualClose")
+                    self.isPiPActive = false
+                    self.pipStartConfirmed = false
+                    self.pipAppStopRequested = true
+                    self.pipController?.stopPictureInPicture()
+                    self.pipDrawable.attachPendingVideoView()
+                    return
+                }
                 if started, !Self.videoPiPEnabled, !self.manualPiPArmed {
                     AppLog.write("player", "vlc pip auto-start blocked: auto-start switch off, stopping")
                     self.isPiPActive = false
@@ -1408,6 +1424,15 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 self.pipStartConfirmed = started
                 if started { self.pipStartWatchdog?.cancel(); self.pipStartWatchdog = nil }
                 if !started {
+                    // X-close while floating (app not active)
+                    // is a manual close: suppress auto-start
+                    // for the rest of this session.
+                    if self.isPiPActive, !self.pipAppStopRequested,
+                       UIApplication.shared.applicationState != .active {
+                        self.pipManualCloseSuppressed = true
+                        AppLog.write("player", "vlc pip manualClose suppressed=true reason=system-close")
+                    }
+                    self.pipAppStopRequested = false
                     self.manualPiPArmed = false
                     self.pipDrawable.attachPendingVideoView()
                     // Slot released. Build 42: foreground
@@ -1440,10 +1465,13 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// from the switch in PiPManager.attach.
     @MainActor func togglePiP() {
         if isPiPActive {
+            pipManualCloseSuppressed = true
+            pipAppStopRequested = true
             pipController?.stopPictureInPicture()
-            AppLog.write("player", "vlc pip stop requested")
+            AppLog.write("player", "vlc pip manualClose suppressed=true reason=toggle")
             return
         }
+        pipManualCloseSuppressed = false
         // Arm this session and make sure libVLC has the
         // PiP drawable. If playback started on the plain
         // drawable (switch off at load), swapping now is
@@ -1509,7 +1537,10 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func stopPiP() {
-        if isPiPActive { pipController?.stopPictureInPicture() }
+        if isPiPActive {
+            pipAppStopRequested = true
+            pipController?.stopPictureInPicture()
+        }
         isPiPActive = false
         manualPiPArmed = false
     }
@@ -2960,6 +2991,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         expectedSeekIsCorrection = false
         jumpCorrections = []
         stopPiP()
+        pipManualCloseSuppressed = false
         pipController = nil
         timer?.invalidate()
         timer = nil
