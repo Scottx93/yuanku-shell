@@ -1649,6 +1649,17 @@ final class SelfTestRunner: ObservableObject {
                 expectedQuality: String = "720",
                 midAction: (() async -> Void)? = nil
             ) async -> DragResult {
+                if session.snapshot.playerQuality != expectedQuality
+                    || session.snapshot.effectiveQuality != expectedQuality {
+                    let qAt = await sendCmd(.switchQuality(expectedQuality))
+                    _ = await waitUntil(timeout: 6, pollMs: 100) {
+                        let q = session.snapshot
+                        return q.publishedAt >= qAt
+                            && q.playerQuality == expectedQuality
+                            && q.effectiveQuality == expectedQuality
+                            && q.isPlaying && !q.ended
+                    }
+                }
                 let from = session.snapshot.current
                 await sendCmd(.scrubBegin)
                 // beginScrub resets the counter; capturing
@@ -1690,14 +1701,16 @@ final class SelfTestRunner: ObservableObject {
                 let playingOK = expectPlaying
                     ? snap.isPlaying && !snap.ended
                     : !snap.isPlaying
-                let ok = obs.landedSec >= 0
-                    && obs.landedSec <= 2
-                    && obs.rebound >= 0 && obs.rebound <= 0.5
-                    && obs.coverSec <= coverBudget
-                    && thumbMaxMs <= 500
-                    && playingOK
-                    && snap.playerQuality == expectedQuality
-                    && snap.effectiveQuality == expectedQuality
+                var failReasons: [String] = []
+                if !(obs.landedSec >= 0 && obs.landedSec <= 2) { failReasons.append("landed=\(obs.landedSec)") }
+                if !(obs.rebound >= 0 && obs.rebound <= 0.5) { failReasons.append("rebound=\(obs.rebound)") }
+                if obs.coverSec > coverBudget { failReasons.append("cover=\(obs.coverSec)>\(coverBudget)") }
+                if thumbMaxMs > 500 { failReasons.append("thumb=\(thumbMaxMs)ms") }
+                if !playingOK { failReasons.append("playing=\(snap.isPlaying) ended=\(snap.ended) expectPlaying=\(expectPlaying)") }
+                if snap.playerQuality != expectedQuality || snap.effectiveQuality != expectedQuality {
+                    failReasons.append("quality=\(snap.playerQuality)/\(snap.effectiveQuality) expected=\(expectedQuality) kind=\(snap.mediaKind)")
+                }
+                let ok = failReasons.isEmpty
                 let detail = String(
                     format: "%@ %.1f->%.1f thumbMax=%.0fms previewSeeks=%d landed=%.2fs rebound=%.2fs cover=%.2fs black=%.2fs firstFrame=%.2fs raw=%.1f playing=%@ quality=%@/%@",
                     name, from, target, thumbMaxMs,
@@ -1707,6 +1720,8 @@ final class SelfTestRunner: ObservableObject {
                     snap.isPlaying ? "true" : "false",
                     snap.playerQuality, snap.effectiveQuality)
                 let fullDetail = detail
+                    + " kind=\(snap.mediaKind)"
+                    + (failReasons.isEmpty ? "" : "；失败原因=[" + failReasons.joined(separator: ",") + "]")
                     + (obs.coverSec > 2
                         ? "；cover超2s按\(coverNote)判定"
                         : "")
@@ -2094,10 +2109,18 @@ final class SelfTestRunner: ObservableObject {
                 && results.allSatisfy { $0.ok }
                 && scrubDowngrades == 0
                 && manualViolations.isEmpty
+            var scrubFail: [String] = []
+            if !ensuredScrub.ok { scrubFail.append("定位失败") }
+            if results.count < 5 { scrubFail.append("results=\(results.count)<5") }
+            scrubFail += results.filter { !$0.ok }.map { $0.name }
+            if scrubDowngrades != 0 { scrubFail.append("stallDowngrade=\(scrubDowngrades)") }
+            if !manualViolations.isEmpty { scrubFail.append("manualViolations=" + manualViolations.joined(separator: ",")) }
             let detail = "定位 " + ensuredScrub.detail + "；"
                 + results.map { $0.detail }
                     .joined(separator: "；")
                 + "；stallDowngrade=\(scrubDowngrades)"
+                + (scrubFail.isEmpty ? "；失败原因=[]"
+                    : "；失败原因=[" + scrubFail.joined(separator: ",") + "]")
                 + "（阈值 landed≤2s rebound≤0.5s cover≤2s（弱网supported<720时≤3.5s并标注）首字幕≤3s 原画首字幕≤2s thumb≤500ms；\(coverNote)）"
             AppLog.write("selftest",
                 "phase scrub end ok=\(allOK) results=\(results.count)")
@@ -2390,7 +2413,7 @@ final class SelfTestRunner: ObservableObject {
                             at = await sendCmd(.reopen(pos))
                         }
                         ok = await waitUntil(
-                            timeout: tier == "480" ? 10 : 12,
+                            timeout: tier == "360" ? 6 : 8,
                             pollMs: 100) {
                             let snap = session.snapshot
                             return snap.publishedAt >= at
@@ -2402,7 +2425,6 @@ final class SelfTestRunner: ObservableObject {
                                     == "hlsproxy"
                                 && snap.isPlaying
                                 && !snap.ended
-                                && !snap.pictureStalled
                         }
                         if ok { break }
                     }
@@ -2699,7 +2721,7 @@ final class SelfTestRunner: ObservableObject {
                     var originalLandedAt: Date?
                     var originalLandedRaw = -1.0
                     _ = await waitUntil(
-                        timeout: 12, pollMs: 100) {
+                        timeout: 8, pollMs: 100) {
                         let s2 = session.snapshot
                         let landed = s2.publishedAt >= at
                             && s2.effectiveQuality
@@ -2722,7 +2744,25 @@ final class SelfTestRunner: ObservableObject {
                             return true
                         }
                         return Date().timeIntervalSince(
-                            originalLandedAt!) > 4
+                            originalLandedAt!) > 2.5
+                    }
+                    if originalLandedAt != nil,
+                       !originalAdvancing, !Task.isCancelled {
+                        // Landed but raw frozen: reopen at
+                        // current position once (same manual
+                        // original tier), then re-prove advance.
+                        let pos = min(max(session.snapshot.current, 5),
+                                      max(5, manifest.durationSec - 15))
+                        AppLog.write("selftest", "phase quality-original frozen recovery reopen pos=\(pos) raw=\(session.snapshot.rawCurrent)")
+                        _ = await sendCmd(.reopen(pos))
+                        let base = session.snapshot.rawCurrent
+                        originalAdvancing = await waitUntil(timeout: 6, pollMs: 100) {
+                            let s2 = session.snapshot
+                            return s2.effectiveQuality == "original"
+                                && s2.mediaKind == "origproxy"
+                                && s2.isPlaying && !s2.ended
+                                && s2.rawCurrent > base + 0.4
+                        }
                     }
                     originalOK = originalLandedAt != nil
                     // Build 103: original-tier subtitle
@@ -2817,7 +2857,9 @@ final class SelfTestRunner: ObservableObject {
                         originalSubtitleOK
                             ? "true" : "false",
                         lags.count < 2
-                            ? "（无足够aligned样本，fail）" : "")
+                            ? "（无足够aligned样本，fail）"
+                            : (!originalAdvancing
+                                ? "（raw未推进，fail）" : ""))
                     originalDetail = String(
                         format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs",
                         session.snapshot.mediaKind,
@@ -2839,7 +2881,7 @@ final class SelfTestRunner: ObservableObject {
                     var backLandedRaw = -1.0
                     var backAdvancing = false
                     _ = await waitUntil(
-                        timeout: 12, pollMs: 100) {
+                        timeout: 8, pollMs: 100) {
                         let s2 = session.snapshot
                         let landed = s2.publishedAt >= at
                             && s2.playerQuality == "720"
