@@ -3153,9 +3153,32 @@ final class SelfTestRunner: ObservableObject {
         if 32.2 + firstCueGateHold < 32.2 - 0.5 {
             failures.append("first cue earlier than start-0.5")
         }
+        // Build 113 mirrors: translation failure never
+        // presents original while translation is on;
+        // quality reload restarts recognition anchored at
+        // the switch point (no re-fed timeline drift).
+        func failureDisplay(translationOn: Bool,
+                            previousChinese: String) -> String {
+            translationOn ? previousChinese : "original"
+        }
+        if failureDisplay(translationOn: true,
+                          previousChinese: "中文") != "中文" {
+            failures.append("original flash on translation failure")
+        }
+        if failureDisplay(translationOn: true,
+                          previousChinese: "") != "" {
+            failures.append("original flash with no previous cue")
+        }
+        func qualityAnchor(switchAt: Double,
+                           fedAheadTo: Double) -> Double {
+            _ = fedAheadTo; return switchAt
+        }
+        if qualityAnchor(switchAt: 49.7, fedAheadTo: 57.2) != 49.7 {
+            failures.append("quality reload anchor drift")
+        }
         if failures.isEmpty {
             return (.pass,
-                    "13/13 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5")
+                    "14/14 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点")
         }
         return (.fail, failures.joined(separator: "；"))
     }

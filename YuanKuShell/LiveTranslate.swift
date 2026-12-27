@@ -3001,8 +3001,15 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     func toggle() {
         // Manual start: always allowed, whatever the
         // 退后台启动小窗 switch says; never writes it.
+        if controller == nil, let playerView {
+            // Build 113: manual tap must arm now, not fail
+            // silently because attach never ran / layer
+            // changed. Auto switch never blocks manual.
+            attach(view: playerView)
+            AppLog.write("player", "pip manual arm reattached controllerReady=\(controller != nil) supported=\(isSupported)")
+        }
         guard let controller else {
-            AppLog.write("player", "pip toggle ignored: no controller supported=\(isSupported)")
+            AppLog.write("player", "pip manual start result=failed reason=no-controller supported=\(isSupported)")
             return
         }
         if controller.isPictureInPictureActive || startRequested {
@@ -3026,7 +3033,7 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
                 try? AVAudioSession.sharedInstance().setActive(true)
                 self.startRequested = true
                 controller.startPictureInPicture()
-                AppLog.write("player", "pip start requested (manual, priority)")
+                AppLog.write("player", "pip manual start result=requested possible=\(controller.isPictureInPicturePossible) priority=true")
                 self.startWatchdog?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     Task { @MainActor in
@@ -6910,6 +6917,12 @@ struct LivePlayerView: View {
     @State private var healthFallbackBase = 0
     @State private var healthHTTPErrorBase = 0
     @State private var displayShownAt = Date.distantPast
+    /// Build 113: wall time of the last cue actually put
+    /// on screen (in-place updates count); logged as
+    /// lastCueAgeSec so a stuck subtitle is attributable.
+    @State private var lastCueShownAt = Date.distantPast
+    @State private var abandonedTranslationSeq = 0
+    @State private var lastStuckLogAt = Date.distantPast
     @State private var displayMinSec: Double = 0
     @State private var pendingTranslationStart: Double = -1
     @State private var pendingTranslationEnd: Double = -1
@@ -7182,6 +7195,47 @@ struct LivePlayerView: View {
         AppLog.write("player",
             "info badge pending generation=\(infoBadgeGeneration) kind=\(mediaKind(for: url)) label=\(infoToastLabel.isEmpty ? "none" : infoToastLabel) videoSize=\(Int(videoPixelSize.width))x\(Int(videoPixelSize.height)) reason=\(reason)")
     }
+    /// Build 113: picture reload (quality switch / manual
+    /// PiP vout rebuild) restarts subtitle audio at
+    /// `current`; recognition must restart anchored there
+    /// too or re-fed speech is stamped seconds late and
+    /// the previous cue sticks. Shown Chinese is preserved
+    /// until the first new Chinese cue lands.
+    private func restartSubtitlesAnchored(reason: String,
+                                          quality: String = "") {
+        guard controller.enabled, pregenCues.isEmpty,
+              !manualOff else { return }
+        let savedTranslated = controller.translated
+        let savedCue = displayedCue
+        let savedShownAt = displayShownAt
+        seekFirstCueStartedAt = Date()
+        seekFirstCueShown = false
+        seekFirstCueTarget = current
+        seekSubtitleTarget = current
+        seekBaselineAt = Date()
+        translateSeq += 1; translateDebounce?.cancel()
+        clearSubtitleDisplayState(reason: reason)
+        AppLog.write("subtitle",
+            "\(reason) subtitle restart quality=\(quality) anchor=\(String(format: "%.1f", current)) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt))) preservedChinese=\(!savedTranslated.isEmpty)")
+        applyTranslation(force: true, seekRestart: true)
+        if !savedTranslated.isEmpty {
+            controller.translated = savedTranslated
+            displayedCue = savedCue
+            displayShownAt = savedShownAt
+        }
+    }
+    /// Manual PiP tap (both entries): auto switch /
+    /// manualClose never block it. VLC vout rebuild also
+    /// restarts subtitle audio, so re-anchor recognition.
+    private func manualPiPToggle() {
+        if useVLC {
+            if vlcEngine.togglePiP() {
+                restartSubtitlesAnchored(reason: "manual-pip-rebuild")
+            }
+        } else {
+            PiPManager.shared.toggle()
+        }
+    }
     /// Reload the picture stream for a resolved tier at the
     /// current position (transcode restart / back to file);
     /// subtitle pipeline keeps reading the original file.
@@ -7199,6 +7253,17 @@ struct LivePlayerView: View {
             startTime: current, playing: playing,
             audioStreamTemplate: audioStreamTemplate(
                 for: item, quality: quality))
+        // Build 113 (self-test tail stuck): reloadPicture
+        // restarts subtitle audio at `current` and resets
+        // pacing, but the recognizer kept its old timeline
+        // (already fed ~8s ahead). Re-fed speech was stamped
+        // ~3.5s late, the future gate held cue-steady-13
+        // until 56.2 and the previous cue stuck for 6.9s.
+        // Restart recognition anchored at the switch point
+        // exactly like a seek, preserving the Chinese cue
+        // on screen until the first new Chinese cue lands.
+        restartSubtitlesAnchored(reason: "quality-reload",
+                                 quality: quality)
         if quality != "original" {
             fetchTranscodeDuration()
         }
@@ -7888,16 +7953,22 @@ struct LivePlayerView: View {
                 VStack {
                     Spacer()
                     VStack(spacing: 4) {
-                        // Translated empty (translation gave up /
-                        // legacy track): fall back to original so
-                        // the overlay is never blank while a cue
-                        // is active, even with source display off.
-                        let primary = cue.translated.isEmpty ? cue.original : cue.translated
+                        // Build 113 (Scott: 字幕跳英文字幕):
+                        // translation on -> never flash the
+                        // original as primary when the
+                        // translation is missing; blank until
+                        // Chinese exists. Translation off ->
+                        // original is the subtitle.
+                        let translationOn113 = !manualOff
+                            && defaultTranslateEnabled
+                        let primary = cue.translated.isEmpty
+                            ? (translationOn113 ? "" : cue.original)
+                            : cue.translated
                         if !primary.isEmpty {
                             styledSubtitleText(primary, primary: true)
                                 .multilineTextAlignment(.center).lineLimit(2)
                         }
-                        if showOriginalSubtitle && !cue.original.isEmpty && cue.original != primary {
+                        if showOriginalSubtitle && !primary.isEmpty && !cue.original.isEmpty && cue.original != primary {
                             styledSubtitleText(cue.original, primary: false)
                                 .multilineTextAlignment(.center).lineLimit(1)
                         }
@@ -8978,6 +9049,12 @@ struct LivePlayerView: View {
                     // never land at the new position, even
                     // when the recognizer generation survived
                     // (AV path / deduped re-begin).
+                    if tSeq <= abandonedTranslationSeq {
+                        AppLog.write("translate",
+                            "translation dropped abandoned-stuck chars=\(text.count) final=\(isFinal) seq=\(tSeq)")
+                        drainDeferredTranslations()
+                        return
+                    }
                     if tDisplayGen
                         != subtitleDisplayGeneration {
                         AppLog.write("translate",
@@ -9009,50 +9086,31 @@ struct LivePlayerView: View {
                 await MainActor.run {
                     AppLog.write("translate",
                         "translation failed chars=\(text.count) final=\(isFinal)")
-                    // Build 111/112: failed first-after-seek
-                    // provisionals (chars=3, then 24, in the
-                    // real log) left the overlay blank until
-                    // a much longer cue translated. A
-                    // translation failure must not block the
-                    // first cue: show the ORIGINAL text now
-                    // (same presentTranslated path as
-                    // same-script), then retry translation
-                    // with the latest text -- including the
-                    // same text, which build 111 skipped --
-                    // and the translation replaces the
-                    // original in place when it lands.
+                    // Build 113 (Scott: 字幕跳英文字幕):
+                    // build 112 showed the ORIGINAL on
+                    // translation failure and it flashed
+                    // English/Japanese on screen. Never
+                    // present original while translation is
+                    // on: keep the previous Chinese cue (or
+                    // brief blank), retry translation fast
+                    // (latest/same text, dedupe cleared,
+                    // max 2), only Chinese ever lands.
                     let firstPending111 = seekFirstCueStartedAt
                         .map { Date().timeIntervalSince($0) < 20 }
                         ?? false
-                    if firstPending111, !seekFirstCueShown {
+                    if (firstPending111 && !seekFirstCueShown)
+                        || controller.translated.isEmpty {
                         firstCueTranslationFailures += 1
-                        let fallbackText = controller.original
+                        let retryText = controller.original
                             .isEmpty ? text : controller.original
-                        let fallbackStart = controller.original
-                            .isEmpty ? tStart
-                            : controller.originalAudioStart
-                        let fallbackEnd = controller.original
-                            .isEmpty ? tEnd
-                            : controller.originalAudioEnd
-                        let fallbackRaw = controller.original
-                            .isEmpty ? tRaw
-                            : controller.originalRawRangeStart
                         AppLog.write("translate",
-                            "translation failed first-cue original fallback chars=\(fallbackText.count) failures=\(firstCueTranslationFailures)")
-                        presentTranslated(
-                            fallbackText, source: fallbackText,
-                            start: fallbackStart,
-                            end: fallbackEnd,
-                            rawStart: fallbackRaw,
-                            final: isFinal, seq: tSeq)
+                            "translation failed no-original-flash chars=\(retryText.count) failures=\(firstCueTranslationFailures) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
                         if firstCueTranslationFailures <= 2,
-                           !fallbackText.isEmpty {
-                            // Clear the send dedupe so even
-                            // the identical text retries.
+                           !retryText.isEmpty {
                             lastSent = ""
-                            lastProvisionalSentText = fallbackText
+                            lastProvisionalSentText = retryText
                             lastProvisionalSentAt = Date()
-                            sendForTranslation(fallbackText,
+                            sendForTranslation(retryText,
                                                final: isFinal)
                         }
                     }
@@ -9152,7 +9210,7 @@ struct LivePlayerView: View {
         let early = sorted.filter { $0 < -0.5 }.count
         let late = sorted.filter { $0 > 0.5 }.count
         AppLog.write("subtitle",
-            "subtitle health reason=\(reason) group=\(healthKey) cues=\(sorted.count) dropped=\(healthDropped) lagP50=\(String(format: "%.1f", healthPercentile(sorted, 0.5))) lagP90=\(String(format: "%.1f", healthPercentile(sorted, 0.9))) lagMax=\(String(format: "%.1f", sorted.max() ?? -1)) early=\(early) late=\(late) fallback=\(vlcEngine.subtitleAudioFallbackCount - healthFallbackBase) httpErrors=\(vlcEngine.subtitleAudioHTTPErrorCount - healthHTTPErrorBase) queueDepthMax=\(healthQueueMax) queueDepthDist=0:\(healthQueueBuckets[0]),1:\(healthQueueBuckets[1]),2:\(healthQueueBuckets[2]),3+:\(healthQueueBuckets[3]) windowSec=\(Int(Date().timeIntervalSince(healthWindowStart)))")
+            "subtitle health reason=\(reason) group=\(healthKey) cues=\(sorted.count) dropped=\(healthDropped) lagP50=\(String(format: "%.1f", healthPercentile(sorted, 0.5))) lagP90=\(String(format: "%.1f", healthPercentile(sorted, 0.9))) lagMax=\(String(format: "%.1f", sorted.max() ?? -1)) early=\(early) late=\(late) fallback=\(vlcEngine.subtitleAudioFallbackCount - healthFallbackBase) httpErrors=\(vlcEngine.subtitleAudioHTTPErrorCount - healthHTTPErrorBase) queueDepthMax=\(healthQueueMax) queueDepthDist=0:\(healthQueueBuckets[0]),1:\(healthQueueBuckets[1]),2:\(healthQueueBuckets[2]),3+:\(healthQueueBuckets[3]) windowSec=\(Int(Date().timeIntervalSince(healthWindowStart))) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
         healthLags = []
         healthDropped = 0
         healthQueueBuckets = [0, 0, 0, 0]
@@ -9236,6 +9294,7 @@ struct LivePlayerView: View {
                          inPlace: Bool) {
         controller.translated = cue.text
         displayedCue = cue
+        lastCueShownAt = Date()
         if !inPlace { displayShownAt = Date() }
         let behind = cue.start >= 0 && now > cue.start + 0.5
         // Build 104: a cue shown while >=2 more cues are
@@ -9713,7 +9772,7 @@ struct LivePlayerView: View {
                            lastDisplayGateLogKey != "future|\(!cue.final)" {
                             lastDisplayGateLogKey = "future|\(!cue.final)"
                             AppLog.write("subtitle",
-                                "display gate reason=future provisional=\(!cue.final) gateHold=\(String(format: "%.2f", cue.gateHold)) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start)))")
+                                "display gate reason=future provisional=\(!cue.final) gateHold=\(String(format: "%.2f", cue.gateHold)) sentenceDuration=\(String(format: "%.1f", max(0, cue.end - cue.start))) candidateStart=\(String(format: "%.1f", cue.start)) clock=\(String(format: "%.1f", now)) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt))) queueDepth=\(displayQueueDepth) deferred=\(deferredTranslations.count)")
                         }
                         return false // future: wait for its start
                     }
@@ -9904,6 +9963,29 @@ struct LivePlayerView: View {
             translationLang = controller.sourceLang
             translationConfig = makeTranslationConfig(lang: controller.sourceLang)
         } else { translationConfig?.invalidate() }
+        // Build 113: a hung session must not wedge every
+        // deferred final behind it (tail cue stuck).
+        // 4s unconsumed -> retrigger session; 8s -> abandon
+        // this seq and drain deferred finals. Late results
+        // for abandoned seqs are dropped on landing.
+        let watchdogSeq = item.seq
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard pendingTranslationSeq == watchdogSeq,
+                  consumedTranslationSeq < watchdogSeq else { return }
+            AppLog.write("translate",
+                "translation stuck watchdog retrigger seq=\(watchdogSeq) deferred=\(deferredTranslations.count) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
+            translationConfig?.invalidate()
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard pendingTranslationSeq == watchdogSeq,
+                  consumedTranslationSeq < watchdogSeq else { return }
+            abandonedTranslationSeq = max(
+                abandonedTranslationSeq, watchdogSeq)
+            consumedTranslationSeq = watchdogSeq
+            AppLog.write("translate",
+                "translation stuck watchdog abandon seq=\(watchdogSeq) deferred=\(deferredTranslations.count) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
+            drainDeferredTranslations()
+        }
         #else
         // No translation session on this OS: do not wedge
         // the deferred queue behind an unconsumed final.
@@ -10118,8 +10200,7 @@ struct LivePlayerView: View {
                     announce("小窗不支持"); return
                 }
                 closeOptionPanel()
-                if useVLC { vlcEngine.togglePiP() }
-                else { PiPManager.shared.toggle() }
+                manualPiPToggle()
             default:
                 withAnimation(chromeAnimation) {
                     optionPanel = .aspect
@@ -14025,8 +14106,7 @@ struct LivePlayerView: View {
                         announce("小窗不支持")
                         return
                     }
-                    if useVLC { vlcEngine.togglePiP() }
-                    else { PiPManager.shared.toggle() }
+                    manualPiPToggle()
                 } label: {
                     Image(systemName: "pip.enter")
                         .font(.title2.weight(.semibold))

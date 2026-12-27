@@ -1514,7 +1514,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         controller.invalidatePlaybackState()
         AppLog.write("player", "vlc pip controller ready")
         if manualPiPArmed, !isPiPActive {
-            AppLog.write("player", "vlc pip manual auto-start on controller ready")
+            AppLog.write("player", "vlc pip manual arm controller ready startResult=requesting")
             Task { @MainActor in self.startPiPManually() }
         }
     }
@@ -1529,38 +1529,58 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// manual arm bypasses. AVPlayer PiP drives
     /// canStartPictureInPictureAutomaticallyFromInline
     /// from the switch in PiPManager.attach.
-    @MainActor func togglePiP() {
+    /// Returns true when a vout rebuild was issued (manual
+    /// arm from plain drawable / no controller): the view
+    /// must restart the subtitle pipeline anchored at the
+    /// same position, because reloadPicture restarts
+    /// subtitle audio (build 113 tail-stuck root cause).
+    @MainActor @discardableResult func togglePiP() -> Bool {
         if isPiPActive {
             pipManualCloseSuppressed = true
             pipAppStopRequested = true
+            manualPiPArmed = false
             pipController?.stopPictureInPicture()
             AppLog.write("player", "vlc pip manualClose suppressed=true reason=toggle autoStartAllowed=false drawable=plain-on-stop")
-            return
+            return false
         }
+        // Build 113 (Scott: 手动无法开启): switch off /
+        // manualClose block AUTOMATIC start only, never a
+        // manual tap. Arm first, then make libVLC create
+        // the controller NOW: swapping the drawable under
+        // a live vout never creates one (build 112 manual
+        // tap silently did nothing), so rebuild the vout
+        // by reloading the current media at the current
+        // position with the PiP drawable armed.
         pipManualCloseSuppressed = false
-        // Arm this session and make sure libVLC has the
-        // PiP drawable. If playback started on the plain
-        // drawable (switch off at load), swapping now is
-        // the minimal manual path: the controller may
-        // only appear with a vout rebuild, so retry once
-        // after a beat and keep the arm for the next load
-        // if it does not (logged; switch untouched).
         manualPiPArmed = true
-        if (player.drawable as? VLCBaseDrawable) !== pipDrawable {
-            applyDrawableSelection()
-            AppLog.write("player", "vlc pip manual arm: drawable swapped to pip (switch untouched)")
-            for delay in [0.4, 1.0, 2.0, 4.0] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self, self.manualPiPArmed, !self.isPiPActive else { return }
-                    if self.pipController != nil { self.startPiPManually() }
-                    else if delay == 4.0 {
-                        AppLog.write("player", "vlc pip manual start pending: controller not ready; arm kept, auto-start on ready")
-                    }
+        let wasPlain = (player.drawable as? VLCBaseDrawable) !== pipDrawable
+        applyDrawableSelection()
+        AppLog.write("player", "vlc pip manual arm switchOn=\(Self.videoPiPEnabled) wasPlainDrawable=\(wasPlain) controllerReady=\(pipController != nil) drawable=\((player.drawable as? VLCBaseDrawable) === pipDrawable ? "pip" : "plain")")
+        if pipController != nil, !wasPlain {
+            startPiPManually()
+            return false
+        }
+        guard let url = currentURL else {
+            AppLog.write("player", "vlc pip manual start result=failed reason=no-current-url armKept=true")
+            return false
+        }
+        let clock = Double(player.time.intValue) / 1000
+        let anchor = clock > 0 ? clock : pendingTime
+        rebindDrawable(reason: "manual-pip-arm")
+        reloadPicture(url: url, startTime: max(anchor, 0.5),
+                      playing: userPlaying,
+                      audioStreamTemplate: audioStreamTemplate)
+        AppLog.write("player", "vlc pip manual arm vout rebuild anchor=\(String(format: "%.1f", anchor)) playing=\(userPlaying) startOnControllerReady=true")
+        for delay in [0.4, 1.0, 2.0, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.manualPiPArmed, !self.isPiPActive else { return }
+                if self.pipController != nil { self.startPiPManually() }
+                else if delay == 4.0 {
+                    AppLog.write("player", "vlc pip manual start result=pending reason=controller-not-ready-after-rebuild armKept=true")
                 }
             }
-            return
         }
-        startPiPManually()
+        return true
     }
 
     @MainActor private func startPiPManually() {
@@ -1585,12 +1605,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.isPiPActive = true
             self.pipStartConfirmed = false
             pipController.startPictureInPicture()
-            AppLog.write("player", "vlc pip start requested (manual, priority)")
+            AppLog.write("player", "vlc pip manual start result=requested priority=true")
             self.pipStartWatchdog?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor in
                     guard let self, self.isPiPActive, !self.pipStartConfirmed else { return }
-                    AppLog.write("player", "vlc pip start timeout: no state change in 4s, resetting isPiPActive")
+                    AppLog.write("player", "vlc pip manual start result=timeout no-state-change-4s resetting isPiPActive")
                     self.isPiPActive = false
                     self.manualPiPArmed = false
                     self.pipDrawable.attachPendingVideoView()
