@@ -719,7 +719,7 @@ final class LiveTranslateController: ObservableObject {
             let isCJK = ["ja", "zh", "yue", "ko"]
                 .contains(sourceLang)
             if !isCJK, prevFinalAudioEnd >= 0 {
-                start = max(start + 0.15,
+                start = max(start + 0.10,
                             prevFinalAudioEnd + 0.35)
             }
             return max(0, min(start, end - 0.3))
@@ -764,10 +764,10 @@ final class LiveTranslateController: ObservableObject {
                         + 0.3
                 }
                 let chunkEnd = audioEnd - laterDur
-                // Build 102: same non-CJK +0.65 steady offset
+                // Build 110: same non-CJK +0.10 steady offset
                 // as estimatedStart, capped before chunkEnd.
                 let chunkOffset = ["ja", "zh", "yue", "ko"]
-                    .contains(sourceLang) ? 0.0 : 0.15
+                    .contains(sourceLang) ? 0.0 : 0.10
                 let chunkStart = max(0, min(
                     chunkEnd - Double(chunk.count) / charsRate
                         - 0.3 + chunkOffset,
