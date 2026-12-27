@@ -1740,7 +1740,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // After 3s one credible tick is enough;
                 // strict 2-tick + size + near + fresh was
                 // the never-dismiss path.
-                if firstFrameConfirmTicks >= 2 || coverAge > 3 {
+                if firstFrameConfirmTicks >= 2 || coverAge > 2 || (firstFrameConfirmTicks >= 1 && rawAdvancing && sizeOK && nearAnchor) {
                     endPictureCover(reason: "first-frame-confirmed")
                 }
             } else {

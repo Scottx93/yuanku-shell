@@ -1007,10 +1007,20 @@ final class SelfTestRunner: ObservableObject {
             if !landed || !advancing, !Task.isCancelled {
                 AppLog.write("selftest",
                     "phase \(phase) ensure retry landed=\(landed) advancing=\(advancing) current=\(String(format: "%.1f", session.snapshot.current)) raw=\(String(format: "%.1f", session.snapshot.rawCurrent))")
+                // Build 105: raw clock stuck at 0 with UI
+                // current at target (build104 quality):
+                // seek+play first to re-anchor VLC, then
+                // reopen only if raw still invalid.
                 await sendCmd(.setPlaying(true))
-                await sendCmd(.reopen(target))
-                landed = await waitUntil(timeout: 3) {
+                await sendCmd(.seek(target))
+                landed = await waitUntil(timeout: 2) {
                     landedNow()
+                }
+                if !landed {
+                    await sendCmd(.reopen(target))
+                    landed = await waitUntil(timeout: 3) {
+                        landedNow()
+                    }
                 }
                 if landed {
                     let base = session.snapshot.rawCurrent
@@ -1270,7 +1280,7 @@ final class SelfTestRunner: ObservableObject {
                 // Build 101: do not play the whole tail
                 // waiting for finals that identity merging
                 // already lost; cue-steady-20 ends ~76s.
-                if snap.current > seek.steadyStart + 62 {
+                if snap.current > seek.steadyStart + 72 {
                     break
                 }
                 if snap.ended || (snap.duration > 0
@@ -1487,14 +1497,24 @@ final class SelfTestRunner: ObservableObject {
             // supported tier below 720 with real nettest
             // evidence; budget 3.5s and the detail says
             // so. No evidence / strong link: strict 2s.
+            // Build 105: fresh quick-nettest evidence wins
+            // when weaker than the snapshot supported tier
+            // (build104: quick 1.8Mbps supported=360 but
+            // stale snapshot said 1080, cover budget stayed
+            // 2s and a 3.02s weak-net cover failed).
+            let freshSupported = lastNettestMbps > 0
+                ? NetQualityPolicy.key(
+                    forMbps: lastNettestMbps,
+                    latencyMs: lastNettestLatencyMs)
+                : ""
+            let snapSupported =
+                session.snapshot.supportedQuality
             let scrubSupported =
-                !session.snapshot.supportedQuality.isEmpty
-                ? session.snapshot.supportedQuality
-                : (lastNettestMbps > 0
-                    ? NetQualityPolicy.key(
-                        forMbps: lastNettestMbps,
-                        latencyMs: lastNettestLatencyMs)
-                    : "")
+                !freshSupported.isEmpty
+                && (snapSupported.isEmpty
+                    || Self.tierIndex(freshSupported)
+                        > Self.tierIndex(snapSupported))
+                ? freshSupported : snapSupported
             let scrubWeakNet = !scrubSupported.isEmpty
                 && Self.tierIndex(scrubSupported)
                     > Self.tierIndex("720")

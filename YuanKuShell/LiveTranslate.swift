@@ -719,7 +719,7 @@ final class LiveTranslateController: ObservableObject {
             let isCJK = ["ja", "zh", "yue", "ko"]
                 .contains(sourceLang)
             if !isCJK, prevFinalAudioEnd >= 0 {
-                start = max(start + 0.65,
+                start = max(start + 0.30,
                             prevFinalAudioEnd + 0.35)
             }
             return max(0, min(start, end - 0.3))
@@ -767,7 +767,7 @@ final class LiveTranslateController: ObservableObject {
                 // Build 102: same non-CJK +0.65 steady offset
                 // as estimatedStart, capped before chunkEnd.
                 let chunkOffset = ["ja", "zh", "yue", "ko"]
-                    .contains(sourceLang) ? 0.0 : 0.65
+                    .contains(sourceLang) ? 0.0 : 0.30
                 let chunkStart = max(0, min(
                     chunkEnd - Double(chunk.count) / charsRate
                         - 0.3 + chunkOffset,
@@ -9016,7 +9016,7 @@ struct LivePlayerView: View {
         // already queued gets no minimum either -- holding
         // it only serializes the backlog into late display
         // (queueDepth stayed at the cap under weak net).
-        displayMinSec = behind || displayQueueDepth >= 2
+        displayMinSec = behind || displayQueueDepth >= 1
             ? 0 : min(2.0, max(0.8, Double(cue.text.count) / 12.0))
         let firstCueWindow = seekFirstCueStartedAt.map {
             Date().timeIntervalSince($0) < 20
@@ -9074,7 +9074,7 @@ struct LivePlayerView: View {
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final,
                              seq: seq,
-                             gateHold: cueIsCJK ? -0.1 : 0.25)
+                             gateHold: cueIsCJK ? -0.1 : 0.05)
         let now = playbackClock()
         // (1) Same sentence as on screen: replace in place,
         // never queue (the build 32 serial-queue bug). This
