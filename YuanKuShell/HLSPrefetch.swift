@@ -990,7 +990,7 @@ final class OriginalRangeProxy {
             let mbps = Double(fetchedBytes) * 8
                 / fetchSec / 1_000_000
             AppLog.write("origproxy",
-                "cache hit=\(hits) miss=\(misses) lanes=\(laneCount) inFlight=\(inFlight.count) anchor=\(anchorChunk) fetchedMB=\(String(format: \"%.1f\", Double(fetchedBytes) / 1_048_576)) throughputMbps=\(String(format: \"%.2f\", mbps)) latencyMs=\(Int(RemoteAdaptive.shared.latencySnapshot))")
+                "cache hit=\(hits) miss=\(misses) lanes=\(laneCount) inFlight=\(inFlight.count) anchor=\(anchorChunk) fetchedMB=\(String(format: "%.1f", Double(fetchedBytes) / 1_048_576)) throughputMbps=\(String(format: "%.2f", mbps)) latencyMs=\(Int(RemoteAdaptive.shared.latencySnapshot))")
         }
     }
 

@@ -9826,7 +9826,7 @@ struct LivePlayerView: View {
                             pendingProvisional = nil
                         }
                         AppLog.write("subtitle",
-                            "display gate reason=expired-cue-dropped count=\(expiredCount) clock=\(String(format: \"%.1f\", now)) queueDepth=\(displayQueueDepth)")
+                            "display gate reason=expired-cue-dropped count=\(expiredCount) clock=\(String(format: "%.1f", now)) queueDepth=\(displayQueueDepth)")
                         if displayQueue.isEmpty
                             && pendingProvisional == nil {
                             return true
@@ -14054,7 +14054,7 @@ struct LivePlayerView: View {
                 if abs(jumpDelta) > 3, elapsed < 30 {
                     lastClockJumpAt = tickWallNow
                     AppLog.write("player",
-                        "clock jump detected prev=\(String(format: \"%.1f\", prev)) expected=\(String(format: \"%.1f\", expected)) raw=\(String(format: \"%.1f\", vlcTime)) delta=\(String(format: \"%.1f\", jumpDelta)) elapsedSec=\(String(format: \"%.2f\", elapsed)); reanchoring subtitle audio+recognizer, dropping old cues")
+                        "clock jump detected prev=\(String(format: "%.1f", prev)) expected=\(String(format: "%.1f", expected)) raw=\(String(format: "%.1f", vlcTime)) delta=\(String(format: "%.1f", jumpDelta)) elapsedSec=\(String(format: "%.2f", elapsed)); reanchoring subtitle audio+recognizer, dropping old cues")
                     current = max(vlcTime, 0)
                     restartSubtitlesAnchored(
                         reason: "clock-jump",
