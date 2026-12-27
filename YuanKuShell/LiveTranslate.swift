@@ -6921,6 +6921,14 @@ struct LivePlayerView: View {
     /// on screen (in-place updates count); logged as
     /// lastCueAgeSec so a stuck subtitle is attributable.
     @State private var lastCueShownAt = Date.distantPast
+    /// Build 115 clock-jump reanchor: last onClock tick
+    /// value/wall time. A non-seek raw jump >3s beyond
+    /// wall-clock expectation (build114 log raw 40.1->56.9
+    /// while subtitle audio stayed at 35.3, lag 15.9-17s)
+    /// reanchors subtitle audio+recognizer immediately.
+    @State private var lastClockTickValue: Double? = nil
+    @State private var lastClockTickAt = Date.distantPast
+    @State private var lastClockJumpAt = Date.distantPast
     @State private var abandonedTranslationSeq = 0
     @State private var lastStuckLogAt = Date.distantPast
     @State private var displayMinSec: Double = 0
@@ -7202,11 +7210,13 @@ struct LivePlayerView: View {
     /// the previous cue sticks. Shown Chinese is preserved
     /// until the first new Chinese cue lands.
     private func restartSubtitlesAnchored(reason: String,
-                                          quality: String = "") {
+                                          quality: String = "",
+                                          preserveChinese: Bool = true) {
         guard controller.enabled, pregenCues.isEmpty,
               !manualOff else { return }
-        let savedTranslated = controller.translated
-        let savedCue = displayedCue
+        let savedTranslated = preserveChinese
+            ? controller.translated : ""
+        let savedCue = preserveChinese ? displayedCue : nil
         let savedShownAt = displayShownAt
         seekFirstCueStartedAt = Date()
         seekFirstCueShown = false
@@ -7216,7 +7226,7 @@ struct LivePlayerView: View {
         translateSeq += 1; translateDebounce?.cancel()
         clearSubtitleDisplayState(reason: reason)
         AppLog.write("subtitle",
-            "\(reason) subtitle restart quality=\(quality) anchor=\(String(format: "%.1f", current)) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt))) preservedChinese=\(!savedTranslated.isEmpty)")
+            "\(reason) subtitle restart quality=\(quality) anchor=\(String(format: "%.1f", current)) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt))) preservedChinese=\(preserveChinese && !savedTranslated.isEmpty)")
         applyTranslation(force: true, seekRestart: true)
         if !savedTranslated.isEmpty {
             controller.translated = savedTranslated
@@ -9652,6 +9662,30 @@ struct LivePlayerView: View {
                     // falls one per floor instead of staying
                     // pinned at the cap; min-duration and the
                     // future gate do not apply to behind cues.
+                    // Build 115: never display expired cues
+                    // after a clock jump (cue end >3s behind
+                    // picture clock = stale speech).
+                    let expiredCount = displayQueue.filter {
+                        $0.end > 0 && now - $0.end > 3
+                    }.count + ((pendingProvisional.map {
+                        $0.end > 0 && now - $0.end > 3
+                    } ?? false) ? 1 : 0)
+                    if expiredCount > 0 {
+                        displayQueue.removeAll {
+                            $0.end > 0 && now - $0.end > 3
+                        }
+                        if let pending = pendingProvisional,
+                           pending.end > 0,
+                           now - pending.end > 3 {
+                            pendingProvisional = nil
+                        }
+                        AppLog.write("subtitle",
+                            "display gate reason=expired-cue-dropped count=\(expiredCount) clock=\(String(format: \"%.1f\", now)) queueDepth=\(displayQueueDepth)")
+                        if displayQueue.isEmpty
+                            && pendingProvisional == nil {
+                            return true
+                        }
+                    }
                     let behindFinals = displayQueue.filter {
                         $0.start >= 0 && now > $0.start + 0.5
                     }
@@ -13609,6 +13643,41 @@ struct LivePlayerView: View {
         // below illegal in this escaping closure.
         let engine = vlcEngine
         vlcEngine.onClock = { [weak engine] vlcTime, vlcDuration, vlcPlaying in
+            // Build 115 clock jump: raw position moved >3s
+            // beyond wall-clock expectation with no seek /
+            // scrub in flight. Subtitle audio+recognizer
+            // still read the old position, so every cue
+            // lands stale (lag 15.9-17s in build114 log).
+            // Reanchor both to the new raw immediately and
+            // drop old cues (no preserved Chinese).
+            let tickWallNow = Date()
+            if let prev = lastClockTickValue,
+               vlcTime.isFinite, vlcTime >= 0,
+               vlcPlaying, !scrubbing,
+               seekAnchorTarget == nil,
+               tickWallNow.timeIntervalSince(lastClockJumpAt) > 2 {
+                let elapsed = tickWallNow
+                    .timeIntervalSince(lastClockTickAt)
+                let rate = Double(engine?.player.rate ?? 1)
+                let expected = prev + elapsed
+                    * min(max(rate, 0), 2)
+                let jumpDelta = vlcTime - expected
+                if abs(jumpDelta) > 3, elapsed < 30 {
+                    lastClockJumpAt = tickWallNow
+                    AppLog.write("player",
+                        "clock jump detected prev=\(String(format: \"%.1f\", prev)) expected=\(String(format: \"%.1f\", expected)) raw=\(String(format: \"%.1f\", vlcTime)) delta=\(String(format: \"%.1f\", jumpDelta)) elapsedSec=\(String(format: \"%.2f\", elapsed)); reanchoring subtitle audio+recognizer, dropping old cues")
+                    current = max(vlcTime, 0)
+                    restartSubtitlesAnchored(
+                        reason: "clock-jump",
+                        preserveChinese: false)
+                    engine?.restartSubtitleAudioNow(
+                        at: max(vlcTime, 0))
+                }
+            }
+            if vlcTime.isFinite, vlcTime >= 0 {
+                lastClockTickValue = vlcTime
+                lastClockTickAt = tickWallNow
+            }
             // Duration bound for every clock consumer:
             // invalid readings are rejected downstream.
             correctedClock.setDuration(vlcDuration)

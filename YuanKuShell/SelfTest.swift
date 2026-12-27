@@ -3221,9 +3221,27 @@ final class SelfTestRunner: ObservableObject {
             || noFrameAction(recoveryCount: 1) != "explicit-failed" {
             failures.append("no-frame recovery cycle")
         }
+        // Build 115 mirror: non-seek clock jump >3s
+        // beyond wall expectation reanchors; expired
+        // cue (end >3s behind clock) never displays.
+        func clockJump(prev: Double, elapsed: Double,
+                       rate: Double, raw: Double) -> Bool {
+            abs(raw - (prev + elapsed * min(max(rate, 0), 2))) > 3
+        }
+        if !clockJump(prev: 40.1, elapsed: 0.1, rate: 1, raw: 56.9)
+            || clockJump(prev: 40.1, elapsed: 0.1, rate: 1, raw: 40.3) {
+            failures.append("clock jump detection")
+        }
+        func expiredCue(end: Double, now: Double) -> Bool {
+            end > 0 && now - end > 3
+        }
+        if !expiredCue(end: 44.3, now: 56.9)
+            || expiredCue(end: 44.3, now: 46.0) {
+            failures.append("expired cue drop")
+        }
         if failures.isEmpty {
             return (.pass,
-                    "17/17 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点、原画无帧不landed+同档恢复一次")
+                    "19/19 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点、原画无帧不landed+同档恢复一次、时钟跳变重锚、过期cue丢弃")
         }
         return (.fail, failures.joined(separator: "；"))
     }

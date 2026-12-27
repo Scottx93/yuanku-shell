@@ -820,7 +820,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func restartSubtitleAudioNow(at seconds: Double) {
         guard !fallbackStopped else { return }
         scheduleAudioStreamRestart(
-            to: validatedAudioTarget(seconds, why: "restart-now"))
+            to: validatedAudioTarget(seconds, why: "restart-now",
+                                     allowJump: true))
     }
     private var audioStreamRestartWork: DispatchWorkItem?
     private func scheduleAudioStreamRestart(to seconds: Double) {
