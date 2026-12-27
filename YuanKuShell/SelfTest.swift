@@ -2781,21 +2781,22 @@ final class SelfTestRunner: ObservableObject {
                     // by 10s wall / 12s of playback past the
                     // landed reading (was 15s flat).
                     if originalOK {
+                        // Build 110: wait for the 2 aligned
+                        // samples themselves. The old
+                        // raw>landedRaw+12 early exit fired
+                        // immediately when landedRaw held a
+                        // stale pre-switch reading, ending
+                        // the phase at 0.8s with aligned=0.
+                        // Bound only by the 10s timeout;
+                        // total budget stays <150s.
                         _ = await waitUntil(
                             timeout: 10, pollMs: 100) {
-                            let count = session.events
-                                .filter {
-                                    $0.kind == .aligned
-                                        && !$0.inPlace
-                                        && $0.at >= at
-                                }.count
-                            if count >= 2 { return true }
-                            let raw = max(
-                                session.snapshot.rawCurrent,
-                                session.snapshot.current)
-                            return originalLandedRaw >= 0
-                                && raw
-                                    > originalLandedRaw + 12
+                            session.events.filter {
+                                $0.kind == .aligned
+                                    && !$0.inPlace
+                                    && $0.at >= at
+                                    && $0.lagSec > -0.5
+                            }.count >= 2
                         }
                     }
                     playbackLogLines
