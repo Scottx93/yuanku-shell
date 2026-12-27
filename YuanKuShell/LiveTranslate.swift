@@ -813,6 +813,34 @@ final class LiveTranslateController: ObservableObject {
                 originalAudioStart = originalAudioStart >= 0
                     ? min(originalAudioStart, candidate)
                     : candidate
+                // Build 111 (real JA log): CJK recognizers
+                // often emit one unpunctuated cumulative
+                // result for 10s+ (chars 10 -> 43, estimated
+                // start stuck at 23.1, lag 0.6 -> 6.9). That
+                // is several clauses, not one sentence: once
+                // the tail has grown >=8 chars past the
+                // anchor and spans >4s, re-anchor the start
+                // to the recent tail so in-place updates do
+                // not keep displaying against the old start.
+                // Non-CJK steady behaviour is unchanged.
+                let isCJK111 = ["ja", "zh", "yue", "ko"]
+                    .contains(sourceLang)
+                if isCJK111, originalAudioStart >= 0,
+                   audioEnd - originalAudioStart > 4.0,
+                   text.count - sentenceFirstChars >= 8 {
+                    let tailChars = min(18, max(8,
+                        text.count - sentenceFirstChars))
+                    let reanchored = max(originalAudioStart,
+                        audioEnd - Double(tailChars) / charsRate
+                            - 0.15)
+                    if reanchored > originalAudioStart + 0.5 {
+                        AppLog.write("subtitle",
+                            "cjk cumulative reanchor chars=\(text.count) start=\(String(format: "%.1f", originalAudioStart))->\(String(format: "%.1f", reanchored)) audioEnd=\(String(format: "%.1f", audioEnd))")
+                        originalAudioStart = reanchored
+                        sentenceFirstChars = text.count
+                        sentenceFirstAudioEnd = audioEnd
+                    }
+                }
             }
         }
         // Same text re-reported as volatile after pause-finalising:
@@ -8839,6 +8867,23 @@ struct LivePlayerView: View {
                 await MainActor.run {
                     AppLog.write("translate",
                         "translation failed chars=\(text.count) final=\(isFinal)")
+                    // Build 111: a failed first-after-seek
+                    // provisional (chars=3 in the real log)
+                    // left the overlay blank until a much
+                    // longer cue landed. Retry once with the
+                    // latest provisional text immediately.
+                    let firstPending111 = seekFirstCueStartedAt
+                        .map { Date().timeIntervalSince($0) < 20 }
+                        ?? false
+                    if firstPending111, !seekFirstCueShown,
+                       !controller.original.isEmpty,
+                       !controller.originalIsFinal,
+                       controller.original != text {
+                        lastProvisionalSentText = controller.original
+                        lastProvisionalSentAt = Date()
+                        sendForTranslation(controller.original,
+                                           final: false)
+                    }
                     drainDeferredTranslations()
                 }
             }
@@ -9078,12 +9123,24 @@ struct LivePlayerView: View {
                                    seq: Int = 0) {
         let cueIsCJK = ["ja", "zh", "yue", "ko"]
             .contains(controller.sourceLang)
+        // Build 111 (real EN seek log): first cue after
+        // seek was held by the future gate while pacing
+        // had already fed future audio (recovery 7.7s).
+        // The seek target is the baseline: show the first
+        // belonging cue immediately, up to 2.5s before its
+        // estimated start; steady cues keep their hold.
+        let firstCueWindow111 = seekFirstCueStartedAt.map {
+            Date().timeIntervalSince($0) < 20
+        } ?? false
+        let firstCue111 = firstCueWindow111 && !seekFirstCueShown
+            && (start < 0 || start >= seekFirstCueTarget - 2.5)
         let cue = DisplayCue(text: text, source: source, start: start,
                              end: end, rawStart: rawStart,
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final,
                              seq: seq,
-                             gateHold: cueIsCJK ? -0.1 : 0.05)
+                             gateHold: firstCue111 ? -2.5
+                                 : (cueIsCJK ? -0.1 : 0.05))
         let now = playbackClock()
         // (1) Same sentence as on screen: replace in place,
         // never queue (the build 32 serial-queue bug). This
