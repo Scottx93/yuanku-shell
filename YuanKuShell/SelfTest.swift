@@ -2728,14 +2728,14 @@ final class SelfTestRunner: ObservableObject {
                                 == "original"
                             && s2.mediaKind == "origproxy"
                             && s2.isPlaying && !s2.ended
-                        guard landed else { return false }
-                        if originalLandedAt == nil {
+                        if landed, originalLandedAt == nil {
                             originalLandedAt = Date()
                         }
-                        if originalLandedRaw < 0,
-                           s2.rawCurrent >= 0 {
-                            originalLandedRaw =
-                                s2.rawCurrent
+                        guard originalLandedAt != nil else { return false }
+                        if s2.rawCurrent >= 0 {
+                            originalLandedRaw = originalLandedRaw < 0
+                                ? s2.rawCurrent
+                                : min(originalLandedRaw, s2.rawCurrent)
                         }
                         if originalLandedRaw >= 0,
                            s2.rawCurrent
@@ -2780,7 +2780,7 @@ final class SelfTestRunner: ObservableObject {
                     // for a 3rd, ~one cue spacing) and bound
                     // by 10s wall / 12s of playback past the
                     // landed reading (was 15s flat).
-                    if originalOK, originalAdvancing {
+                    if originalOK {
                         _ = await waitUntil(
                             timeout: 10, pollMs: 100) {
                             let count = session.events
@@ -2840,7 +2840,6 @@ final class SelfTestRunner: ObservableObject {
                         : lags[lags.count / 2]
                     let lagMax = lags.max() ?? -1
                     originalSubtitleOK = originalOK
-                        && originalAdvancing
                         && serverStarts <= 2
                         && (serverOK
                             || (!fallbackLines.isEmpty
@@ -2858,8 +2857,7 @@ final class SelfTestRunner: ObservableObject {
                             ? "true" : "false",
                         lags.count < 2
                             ? "（无足够aligned样本，fail）"
-                            : (!originalAdvancing
-                                ? "（raw未推进，fail）" : ""))
+                            : "")
                     originalDetail = String(
                         format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs",
                         session.snapshot.mediaKind,
@@ -2939,7 +2937,7 @@ final class SelfTestRunner: ObservableObject {
             if qualityRestore.ok, ensured.ok,
                manualViolations.isEmpty,
                manualDowngrades == 0,
-               autoOK, originalOK, backOK,
+               autoOK, originalOK, originalAdvancing, backOK,
                originalSubtitleOK {
                 setItem("playback-quality", .pass, detail,
                         startedAt: t0)
