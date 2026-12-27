@@ -632,9 +632,12 @@ final class LiveTranslateController: ObservableObject {
     /// latest sentence — nothing accumulates.
     func updateOriginal(raw: String, recognizerFinal: Bool,
                         audioStart: Double = -1, audioEnd: Double = -1) {
-        if audioEnd >= 0 { originalAudioEnd = audioEnd }
         let (text, punctuated) = Self.currentSentence(raw)
+        // Build 111: empty recognizer result must not
+        // pollute originalAudioEnd (gate duration) or
+        // count as speech (EN seek first result empty).
         guard !text.isEmpty else { return }
+        if audioEnd >= 0 { originalAudioEnd = audioEnd }
         let complete = recognizerFinal || punctuated
         // Sentence-start estimate (build 33 recalibration).
         // Build 32 log (13:59 segment): 38 cues, lagSec
@@ -700,7 +703,7 @@ final class LiveTranslateController: ObservableObject {
             // onset; trusting it stamped build-100's first
             // cue 1.8s early and it displayed before onset.
             if prevFinalAudioEnd < 0, audioStart >= 0,
-               end - audioStart <= 12, estDur >= 2.0 {
+               end - audioStart <= estDur + 2.0, estDur >= 2.0 {
                 start = min(start, audioStart + 0.5)
             }
             if prevFinalAudioEnd >= 0, prevFinalAudioEnd <= end,
