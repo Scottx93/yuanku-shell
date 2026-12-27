@@ -14486,7 +14486,7 @@ struct LivePlayerView: View {
         guard let selfTest = selfTest else { return }
         selfTest.updateSnapshot(SelfTestPlaybackSnapshot(
             current: current, duration: duration,
-            isPlaying: isPlaying,
+            isPlaying: vlcEngine.userWantsPlaying,
             playerQuality: selectedQuality,
             effectiveQuality: effectiveQuality,
             supportedQuality: bandwidthSupportedQuality,
@@ -14516,7 +14516,7 @@ struct LivePlayerView: View {
             previewSeekCount: previewSeekCount,
             pictureCoverShown: pictureCoverShown,
             pictureCoverFailed: pictureCoverFailed,
-            pictureStalled: pictureStalled,
+            pictureStalled: vlcEngine.pictureStalled,
             speed: Double(speed),
             episodeIndex: index,
             episodeCount: items.count,
