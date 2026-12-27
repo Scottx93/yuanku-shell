@@ -220,6 +220,68 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var onPictureCoverFailed: ((Bool, Double) -> Void)?
     private(set) var pictureCoverNeeded = false
     private(set) var pictureCoverFailed = false
+    // Build 114 (Scott build113 log: original 4K badge
+    // 3840x2160 + timeline advancing, no picture, and
+    // an earlier original open that never got a size
+    // yet only same-tier reloaded): a walking clock is
+    // NOT a frame. firstFrameConfirmed is per load /
+    // reload and needs real evidence -- videoSize>0
+    // AND the vout video view attached to the host
+    // (in-window, non-zero, visible; PiP window counts)
+    // AND the raw clock advancing near the anchor for
+    // 2 ticks. Cover-off and seek-landed both require
+    // it. Clock advancing / wall time passing without
+    // it triggers ONE same-tier vout rebuild + reload
+    // (manual sticky: tier never auto-changed); still
+    // no frame after that shows the explicit failed
+    // card (retry / user-tapped 480p), never fake landed.
+    private(set) var firstFrameConfirmed = false
+    private(set) var frameRecoveryCount = 0
+    private var frameWatchArmedAt = Date.distantPast
+    private var frameWatchAnchor: Double = 0
+    private var frameEvidenceTicks = 0
+    private var frameFailedLogged = false
+    private var preserveFrameRecovery = false
+    private var activeDrawable: VLCBaseDrawable {
+        (player.drawable as? VLCBaseDrawable) ?? pipDrawable
+    }
+    var voutAttachedEvidence: Bool {
+        activeDrawable.voutEvidence(pipActive: isPiPActive).attached
+    }
+    private func frameEvidenceLogFields() -> String {
+        let ev = activeDrawable.voutEvidence(pipActive: isPiPActive)
+        return "quality=\(qualityHint.isEmpty ? "unknown" : qualityHint) kind=\(pictureMediaKind) videoSize=\(Int(player.videoSize.width))x\(Int(player.videoSize.height)) firstFrame=\(firstFrameConfirmed) voutAttached=\(ev.attached) voutInWindow=\(ev.inWindow) voutFrame=\(ev.width)x\(ev.height) voutGen=\(ev.generation) drawable=\(activeDrawable === pipDrawable ? "pip" : "plain") frameRecoveryCount=\(frameRecoveryCount)"
+    }
+    private func armFrameWatch(anchor: Double, reason: String,
+                               resetRecovery: Bool) {
+        firstFrameConfirmed = false
+        frameEvidenceTicks = 0
+        frameFailedLogged = false
+        frameWatchArmedAt = Date()
+        frameWatchAnchor = anchor
+        if resetRecovery, !preserveFrameRecovery {
+            frameRecoveryCount = 0
+        }
+        preserveFrameRecovery = false
+        AppLog.write("player", "vlc frame watch armed reason=\(reason) anchor=\(String(format: "%.1f", anchor)) \(frameEvidenceLogFields())")
+    }
+    /// Public vout rebuild for view-driven same-tier
+    /// recovery (manual sticky true-freeze): a plain
+    /// media reload can keep a dead vout (build113
+    /// original reload stayed size 0). Never while PiP
+    /// floats -- that would kill the floating window.
+    func rebuildVoutForRecovery(reason: String) {
+        guard !isPiPActive else {
+            AppLog.write("player", "vlc vout rebuild skipped reason=\(reason) pipActive=true \(frameEvidenceLogFields())")
+            return
+        }
+        // This rebuild IS the one same-tier recovery;
+        // the view reload right after must not reset
+        // the count and cycle recoveries forever.
+        frameRecoveryCount = max(frameRecoveryCount, 1)
+        preserveFrameRecovery = true
+        rebuildMediaPlayer(reason: reason)
+    }
     private var pictureCoverSince = Date.distantPast
     private var pictureCoverAnchor: Double = 0
     private var blackRecoveryStage = 0
@@ -257,7 +319,11 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let rawNow = Double(player.time.intValue) / 1000
         let sizeOK = player.videoSize.width > 0
             && player.videoSize.height > 0
-        let picturePresent = sizeOK && isBoundedClock(rawNow)
+        // Build 114: size alone is the PREVIOUS tier's
+        // stale size before a quality reload swaps media;
+        // only a confirmed frame for the current load may
+        // suppress the cover.
+        let picturePresent = firstFrameConfirmed && sizeOK && isBoundedClock(rawNow)
             && abs(rawNow - anchor) <= 8
             && player.state != .opening
             && player.state != .error
@@ -1197,6 +1263,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         markExpectedSeek(to: seconds, grace: 12,
                          reportTarget: true)
         seekGraceUntil = Date().addingTimeInterval(8)
+        armFrameWatch(anchor: seconds, reason: "reload",
+                      resetRecovery: !seekRecovery)
         beginPictureCover(anchor: seconds, reason: "reload")
         seekArmedAt = Date(); seekStage = 0
         seekResumeLogged = false
@@ -1767,6 +1835,92 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         } else if rawBounded, lastRawClock < 0 {
             lastRawClock = rawNow
         }
+        // Build 114 frame evidence / no-frame watchdog
+        // (see firstFrameConfirmed). Runs even with no
+        // cover and no seekTarget -- the build113 4K
+        // open had neither, so nothing ever judged the
+        // missing picture while the timeline walked.
+        if currentURL != nil, !alignmentSuspended {
+            let ev = activeDrawable.voutEvidence(
+                pipActive: isPiPActive)
+            let sizeOKNow = player.videoSize.width > 0
+                && player.videoSize.height > 0
+            let nearWatch = abs(rawNow - frameWatchAnchor) <= 12
+                || (frameWatchAnchor < 12 && rawNow <= 24)
+            let evidenceNow = rawBounded && sizeOKNow
+                && ev.attached && nearWatch
+                && (rawAdvancing
+                    || (!userPlaying
+                        && player.state == .paused))
+            if evidenceNow, !firstFrameConfirmed {
+                frameEvidenceTicks += 1
+                if frameEvidenceTicks >= 2 {
+                    firstFrameConfirmed = true
+                    AppLog.write("player", "vlc firstFrame confirmed raw=\(String(format: "%.1f", rawNow)) anchor=\(String(format: "%.1f", frameWatchAnchor)) elapsedSec=\(String(format: "%.1f", Date().timeIntervalSince(frameWatchArmedAt))) \(frameEvidenceLogFields())")
+                    if pictureCoverNeeded {
+                        endPictureCover(
+                            reason: "first-frame-confirmed")
+                    }
+                }
+            } else if !evidenceNow {
+                frameEvidenceTicks = 0
+            }
+            // No-frame judgement: user wants playback,
+            // VLC claims playing/opening, and either the
+            // clock has walked >=2.5s past the anchor
+            // (definitive) or 12s wall passed since arm
+            // (slow original first frame can exceed 6s),
+            // still no frame.
+            // Paused/scrubbing/near-end never judge.
+            let watchAge = Date().timeIntervalSince(
+                frameWatchArmedAt)
+            let clockWalked = rawBounded
+                && rawNow >= frameWatchAnchor + 2.5
+            let durNow = Double(
+                player.media?.length.intValue ?? 0) / 1000
+            let nearEndNow = durNow > 0
+                && rawNow >= durNow - 1
+            if !firstFrameConfirmed, userPlaying,
+               !nearEndNow, watchAge > 2.5,
+               (clockWalked || watchAge > 12),
+               player.state == .playing
+                || player.state == .opening {
+                if frameRecoveryCount < 1, !isPiPActive,
+                   let url = currentURL {
+                    frameRecoveryCount += 1
+                    let anchor = max(rawBounded ? rawNow
+                                     : frameWatchAnchor, 0.5)
+                    AppLog.write("player", "vlc no-frame recovery same-tier vout rebuild anchor=\(String(format: "%.1f", anchor)) raw=\(String(format: "%.1f", rawNow)) watchAgeSec=\(String(format: "%.1f", watchAge)) clockWalked=\(clockWalked) state=\(Self.stateName(player.state)) \(frameEvidenceLogFields())")
+                    recordRecoveryReload(anchor: anchor)
+                    seekGraceUntil = Date()
+                        .addingTimeInterval(8)
+                    rebuildMediaPlayer(
+                        reason: "no-frame-clock-walking")
+                    reloadPicture(
+                        url: url, startTime: anchor,
+                        playing: true,
+                        audioStreamTemplate:
+                            audioStreamTemplate,
+                        seekRecovery: true)
+                    return
+                } else if frameRecoveryCount >= 1,
+                          !frameFailedLogged {
+                    // Recovery already spent and still no
+                    // frame: explicit failure, no fake
+                    // landed, tier unchanged (manual
+                    // sticky). Cover failed card offers
+                    // retry / user-tapped 480p.
+                    frameFailedLogged = true
+                    pictureCoverNeeded = true
+                    pictureCoverAnchor = frameWatchAnchor
+                    pictureCoverFailed = true
+                    onPictureCover?(true, frameWatchAnchor)
+                    onPictureCoverFailed?(
+                        true, frameWatchAnchor)
+                    AppLog.write("player", "vlc no-frame failed after same-tier recovery anchor=\(String(format: "%.1f", frameWatchAnchor)) raw=\(String(format: "%.1f", rawNow)) watchAgeSec=\(String(format: "%.1f", watchAge)) \(frameEvidenceLogFields()) action=explicit-failed-card tierUnchanged=true")
+                }
+            }
+        }
         // Build 87 log 22:47:34: seek anchor 16.7, raw
         // stayed 255.5 (paused preview position), expected
         // grace extended and cover only failed at cap8 --
@@ -1816,6 +1970,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // build-86 loop is still prevented by the 8s
         // threshold + seek grace (not 2.5s reloads).
         if userPlaying, !alignmentSuspended, rawBounded,
+           (firstFrameConfirmed || frameRecoveryCount < 1),
            (player.state == .playing
             || player.state == .opening),
            tickNow0.timeIntervalSince(lastRawAdvanceAt) > 8,
@@ -1852,10 +2007,12 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // frozen original frame. Paused intent is the
             // one exception: raw cannot advance while the
             // user holds pause at the anchor.
-            let frameCredible = rawBounded && (
-                (rawAdvancing && (nearAnchor || sizeOK))
-                || (!userPlaying && nearAnchor
-                    && player.state == .paused))
+            // Build 114: raw advancing near the anchor
+            // alone false-confirmed build113 original
+            // (clock walked, no picture). Cover clears
+            // only on confirmed frame evidence.
+            _ = sizeOK; _ = nearAnchor
+            let frameCredible = firstFrameConfirmed
             if frameCredible {
                 firstFrameConfirmTicks += 1
                 // After 3s one credible tick is enough;
@@ -2132,8 +2289,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 // buffered at the target was misread as
                 // stuck and re-seeked/gave up (build 83).
                 if nearTarget, elapsed > 0.8,
-                   seekClockMoved {
-                    AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed))")
+                   seekClockMoved, firstFrameConfirmed {
+                    AppLog.write("player", "vlc seek landed target=\(String(format: "%.1f", target)) vlc=\(String(format: "%.1f", vlcNow)) elapsedSec=\(String(format: "%.1f", elapsed)) \(frameEvidenceLogFields())")
                     seekTarget = nil; seekStage = 0
                     lastSeekLandedAt = now
                     lastSeekLandedTarget = target
@@ -2553,6 +2710,9 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // before the vout is
             // (re)built for this media (build 46).
             self.applyDrawableSelection()
+            self.armFrameWatch(anchor: max(startTime, 0),
+                               reason: "sync-load",
+                               resetRecovery: true)
             // Picture FIRST: VLC plays immediately; the FFmpeg
             // subtitle pipeline opens concurrently instead of
             // blocking first frame for up to 8s (build 17).
@@ -3066,6 +3226,8 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func stop() {
+        firstFrameConfirmed = false
+        frameRecoveryCount = 0
         endPictureCover(reason: "stop")
         ffmpegGateGeneration += 1
         ffmpegAudio.stop()
@@ -3115,10 +3277,38 @@ class VLCBaseDrawable: NSObject, VLCDrawable {
     /// after first attach left the picture in a dead host =
     /// black screen with sound (build 17 fix).
     private var videoView: UIView?
+    /// Build 114: each NEW vout view libVLC hands us.
+    private(set) var videoViewGeneration = 0
 
     func addSubview(_ view: UIView) {
+        if videoView !== view {
+            videoViewGeneration += 1
+            AppLog.write("player", "vlc vout view added gen=\(videoViewGeneration) frame=\(Int(view.frame.width))x\(Int(view.frame.height)) hostAttached=\(hostView != nil)")
+        }
         videoView = view
         attachPendingVideoView()
+    }
+
+    /// Real vout evidence for first-frame judgement:
+    /// view exists, sits in the host (or the PiP
+    /// window while floating), visible, non-zero.
+    func voutEvidence(pipActive: Bool)
+        -> (attached: Bool, inWindow: Bool,
+            width: Int, height: Int, generation: Int) {
+        guard let view = videoView else {
+            return (false, false, 0, 0, videoViewGeneration)
+        }
+        let sized = view.frame.width > 10
+            && view.frame.height > 10
+        let inHost = hostView != nil
+            && view.superview === hostView
+        let attached = sized && !view.isHidden
+            && view.alpha > 0.01
+            && (inHost || (pipActive && view.window != nil))
+        return (attached, view.window != nil,
+                Int(view.frame.width),
+                Int(view.frame.height),
+                videoViewGeneration)
     }
 
     func attachPendingVideoView() {

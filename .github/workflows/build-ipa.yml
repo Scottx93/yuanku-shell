@@ -1,5 +1,5 @@
 name: Build IPA
-run-name: 源库 v2.0 build 113
+run-name: ${{ github.event.head_commit.message || '源库 v2.0 build 114' }}
 
 on:
   push:
