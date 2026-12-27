@@ -1121,6 +1121,7 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                        audioStreamTemplate: String? = nil,
                        seekRecovery: Bool = false) {
         guard !fallbackStopped else { return }
+        ensureTimer()
         let seconds = max(
             validatedAudioTarget(startTime, why: "reload", allowJump: true), 0.5)
         pendingTime = seconds

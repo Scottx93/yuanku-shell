@@ -957,7 +957,9 @@ final class SelfTestRunner: ObservableObject {
             let startedAt = Date()
             let snap0 = session.snapshot
             let tail = manifest.durationSec - 3
-            let needsReopen = !snap0.playbackOpen
+            let rawStuck = snap0.rawCurrent < 0
+                || (snap0.current > 6 && snap0.rawCurrent <= 1)
+            let needsReopen = rawStuck || !snap0.playbackOpen
                 || snap0.ended
                 || snap0.current >= tail
                 || (snap0.duration > 0
@@ -2158,7 +2160,7 @@ final class SelfTestRunner: ObservableObject {
                 }
                 // Let the raw clock settle after pause.
                 try? await Task.sleep(
-                    nanoseconds: 300_000_000)
+                    nanoseconds: 800_000_000)
                 let jumpFromUI = session.snapshot.current
                 var jumpFrom = session.snapshot.rawCurrent
                 let jumpFromRawValid = jumpFrom >= 0
@@ -2463,11 +2465,11 @@ final class SelfTestRunner: ObservableObject {
                 _ = await waitUntil(
                     timeout: 5, pollMs: 100) {
                     presentation == nil
-                        || !session.snapshot.playbackOpen
+                        && !session.snapshot.playbackOpen
                 }
                 presentation = nil
                 try? await Task.sleep(
-                    nanoseconds: 300_000_000)
+                    nanoseconds: 800_000_000)
                 presentation = SelfTestPlaybackPresentation(
                     url: fixture.url, item: fixture.item,
                     session: session,
