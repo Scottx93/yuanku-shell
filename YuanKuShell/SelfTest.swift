@@ -1016,7 +1016,15 @@ final class SelfTestRunner: ObservableObject {
                 landed = await waitUntil(timeout: 2) {
                     landedNow()
                 }
-                if !landed {
+                if landed {
+                    let base = session.snapshot.rawCurrent
+                    advancing = await waitUntil(timeout: 1.5) {
+                        let snap = session.snapshot
+                        return snap.isPlaying && !snap.ended
+                            && snap.rawCurrent >= base + 0.25
+                    }
+                }
+                if !landed || !advancing {
                     await sendCmd(.reopen(target))
                     landed = await waitUntil(timeout: 3) {
                         landedNow()
@@ -1260,7 +1268,7 @@ final class SelfTestRunner: ObservableObject {
                 let finalCount = steadyFinals().count
                 session.phaseText = "自动化自测 3/8：steady 首显 \(firstCount)/20 · final \(finalCount)/20…"
                 let snap = session.snapshot
-                if finalCount >= 20 || firstCount >= 20 {
+                if finalCount >= 20 && firstCount >= 20 {
                     break
                 }
                 // Neither count can still reach 20 from
@@ -1280,7 +1288,7 @@ final class SelfTestRunner: ObservableObject {
                 // Build 101: do not play the whole tail
                 // waiting for finals that identity merging
                 // already lost; cue-steady-20 ends ~76s.
-                if snap.current > seek.steadyStart + 72 {
+                if snap.current > (manifest.expectedCues.filter { $0.kind == "steady" }.map(\.end).max() ?? manifest.durationSec) + 2.0 {
                     break
                 }
                 if snap.ended || (snap.duration > 0
@@ -1744,8 +1752,7 @@ final class SelfTestRunner: ObservableObject {
                 var sampleCue = preferred
                 var selectionNote =
                     "样本cue=\(preferred.id)（落点后未显示）"
-                if shownBefore.contains(preferred.id)
-                    || preferred.start
+                if preferred.start
                         <= dragResult.target + 0.5 {
                     if let next = manifest.expectedCues
                         .first(where: {
@@ -1786,7 +1793,13 @@ final class SelfTestRunner: ObservableObject {
                     let raw = max(
                         session.snapshot.rawCurrent,
                         session.snapshot.current)
-                    return raw > sampleCue.end + 2.0
+                    let laterAligned = session.events.contains {
+                        $0.kind == .aligned && !$0.inPlace
+                            && $0.at >= releaseAt
+                            && $0.start > sampleCue.start + 1.0
+                    }
+                    return raw > sampleCue.end + 3.0
+                        || (laterAligned && raw > sampleCue.end)
                 }
                 let waited = Date()
                     .timeIntervalSince(waitStart)
@@ -1948,12 +1961,10 @@ final class SelfTestRunner: ObservableObject {
                                 end: $0.end)?.id
                         })
                 }
-                let shownIds = freshShownIds()
                 let dialogueCue = manifest.expectedCues
                     .filter {
                         $0.kind == "steady"
-                            && !shownIds.contains($0.id)
-                            && $0.start >= 12
+                            && $0.start >= manifest.durationSec * 0.55
                     }.first
                     ?? manifest.expectedCues
                         .filter { $0.kind == "steady" }
@@ -2461,12 +2472,21 @@ final class SelfTestRunner: ObservableObject {
                     url: fixture.url, item: fixture.item,
                     session: session,
                     initialPosition: savedPos)
-                let reentered = await waitUntil(
+                var reentered = await waitUntil(
                     timeout: 15, pollMs: 100) {
                     let snap = session.snapshot
                     return snap.playbackOpen && snap.isPlaying
                         && !snap.ended
                         && abs(snap.current - savedPos) <= 6
+                        && snap.rawCurrent >= savedPos - 2
+                        && snap.rawCurrent <= savedPos + 8
+                }
+                if reentered {
+                    let base = session.snapshot.rawCurrent
+                    reentered = await waitUntil(
+                        timeout: 3, pollMs: 100) {
+                        session.snapshot.rawCurrent >= base + 0.25
+                    }
                 }
                 record("退出重进恢复位置(initialPosition)",
                        reentered,
