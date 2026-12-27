@@ -1,5 +1,5 @@
 name: Build IPA
-run-name: 源库 v2.0 build 105
+run-name: 源库 v2.0 build 106
 
 on:
   push:
