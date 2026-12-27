@@ -42,6 +42,11 @@ final class HLSPrefetchProxy {
     private var waiters: [Int: [(Data?) -> Void]] = [:]
     private var hits = 0
     private var misses = 0
+    // Build 115 throughput evidence: fetched bytes +
+    // fetch wall time, logged as Mbps in cache line.
+    private var fetchedBytes: Int64 = 0
+    private var fetchStartedAt: Date? = nil
+    private var lastThroughputLogAt = Date.distantPast
 
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -589,14 +594,21 @@ final class OriginalRangeProxy {
         // prefetch lanes so 32kbps server-audio is not queued
         // behind HLS segments on the same host (build 89 log:
         // recovery 9.736s while 3 lanes saturated 1.7Mbps).
-        if Date() < SubtitleAudioPriority.until { return 2 } // build94: original needs >1 lane even in priority window
         let lat = max(RemoteAdaptive.shared.latencySnapshot,
                       UserDefaults.standard.double(
                         forKey: "netTestLatencyMs"))
+        // Build 115: 491ms link, lanes=2 in audio-priority
+        // window starved original first frame. High
+        // latency keeps 3 lanes even in priority window,
+        // 6 lanes normally (httpMaximumConnectionsPerHost).
+        if Date() < SubtitleAudioPriority.until {
+            return lat >= 300 ? 3 : 2
+        }
         let mbps = RemoteAdaptive.shared.abrSnapshot.mbps
         if lat > 0, lat < 50, mbps >= 25 { return 1 }
         if lat > 0, lat < 120, mbps >= 12 { return 2 }
-        if lat >= 200 { return 4 }  // build94 cap4 high-latency original
+        if lat >= 300 { return 6 }
+        if lat >= 200 { return 4 }
         return 4
     }
     private var windowChunks: Int { laneCount * 12 } // 512KB chunks, ~same span as build94
@@ -956,6 +968,10 @@ final class OriginalRangeProxy {
 
     private func schedulePrefetch() {
         guard fileSize > 0 else { return }
+        // Build 115: stale far prefetches (chunks 183-187
+        // retrying for minutes) occupied lanes. Cancel
+        // anything outside the current window every pass.
+        cancelStale(around: anchorChunk)
         let totalChunks = Int((fileSize + chunkSize - 1)
                               / chunkSize)
         var i = anchorChunk + 1
@@ -968,8 +984,13 @@ final class OriginalRangeProxy {
             i += 1
         }
         if (hits + misses) % 20 == 0, hits + misses > 0 {
+            let fetchSec = fetchStartedAt.map {
+                max(Date().timeIntervalSince($0), 0.1)
+            } ?? 0.1
+            let mbps = Double(fetchedBytes) * 8
+                / fetchSec / 1_000_000
             AppLog.write("origproxy",
-                "cache hit=\(hits) miss=\(misses) lanes=\(laneCount) inFlight=\(inFlight.count) anchor=\(anchorChunk)")
+                "cache hit=\(hits) miss=\(misses) lanes=\(laneCount) inFlight=\(inFlight.count) anchor=\(anchorChunk) fetchedMB=\(String(format: \"%.1f\", Double(fetchedBytes) / 1_048_576)) throughputMbps=\(String(format: \"%.2f\", mbps)) latencyMs=\(Int(RemoteAdaptive.shared.latencySnapshot))")
         }
     }
 
@@ -1023,6 +1044,7 @@ final class OriginalRangeProxy {
                         }
                     }
                 }
+                if let ok { self.fetchedBytes += Int64(ok.count) }
                 if let ok, let f = self.chunkFile(idx) {
                     try? ok.write(to: f, options: .atomic)
                     self.enforceCacheCap()
@@ -1030,7 +1052,12 @@ final class OriginalRangeProxy {
                 // Build 102: one retry on fetch failure
                 // before failing waiters (transient chain
                 // resets killed the original stream).
-                if ok == nil, attempt == 0,
+                // Build 115: far stale prefetch failures do
+                // not retry (they clog lanes); priority /
+                // near-anchor chunks still retry once.
+                let nearAnchor = idx >= self.anchorChunk - 1
+                    && idx <= self.anchorChunk + self.windowChunks
+                if ok == nil, attempt == 0, nearAnchor,
                    sid == self.sessionID {
                     AppLog.write("origproxy",
                         "fetch failed chunk=\(idx) prefetch=\(prefetch); retry once")
@@ -1055,6 +1082,7 @@ final class OriginalRangeProxy {
                 self.schedulePrefetch()
             }
         }
+        if fetchStartedAt == nil { fetchStartedAt = Date() }
         inFlight[idx] = task
         task.resume()
     }

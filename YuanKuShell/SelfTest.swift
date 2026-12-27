@@ -3239,9 +3239,52 @@ final class SelfTestRunner: ObservableObject {
             || expiredCue(end: 44.3, now: 46.0) {
             failures.append("expired cue drop")
         }
+        // Build 115 mirrors (17:18 seek log): first cue
+        // after seek reanchors a far-future estimatedStart
+        // to the landing clock (17.1@13, 26.1@23.3) and is
+        // never future-gated; a due/steady start is
+        // untouched. Translation failure retains the cue
+        // for bounded fast retry, original never shows.
+        // Continuous seek: only the latest displayGen
+        // lands/retries. Paused clock jump >3s reanchors.
+        func firstCueReanchor(start: Double, now: Double,
+                              firstPending: Bool) -> Double {
+            firstPending && start > now + 0.5 ? now : start
+        }
+        if firstCueReanchor(start: 17.1, now: 13.0,
+                            firstPending: true) != 13.0
+            || firstCueReanchor(start: 26.1, now: 23.3,
+                                firstPending: true) != 23.3
+            || firstCueReanchor(start: 13.4, now: 13.0,
+                                firstPending: true) != 13.4
+            || firstCueReanchor(start: 17.1, now: 13.0,
+                                firstPending: false) != 17.1 {
+            failures.append("first cue reanchor clamp")
+        }
+        func retryRetained(attempt: Int,
+                           displayGen: Int,
+                           currentGen: Int) -> Bool {
+            attempt <= 5 && displayGen == currentGen
+        }
+        if !retryRetained(attempt: 1, displayGen: 3,
+                          currentGen: 3)
+            || !retryRetained(attempt: 5, displayGen: 3,
+                              currentGen: 3)
+            || retryRetained(attempt: 6, displayGen: 3,
+                             currentGen: 3)
+            || retryRetained(attempt: 1, displayGen: 2,
+                             currentGen: 3) {
+            failures.append("translation retry retention/generation")
+        }
+        if !clockJump(prev: 23.0, elapsed: 0.1, rate: 0,
+                      raw: 33.0)
+            || clockJump(prev: 23.0, elapsed: 0.1, rate: 0,
+                         raw: 23.0) {
+            failures.append("paused clock jump reanchor")
+        }
         if failures.isEmpty {
             return (.pass,
-                    "19/19 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点、原画无帧不landed+同档恢复一次、时钟跳变重锚、过期cue丢弃")
+                    "deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点、原画无帧不landed+同档恢复一次、时钟跳变重锚、过期cue丢弃、首cue重锚clamp、翻译失败保留重试、连续seek最新generation、暂停时钟跳变")
         }
         return (.fail, failures.joined(separator: "；"))
     }

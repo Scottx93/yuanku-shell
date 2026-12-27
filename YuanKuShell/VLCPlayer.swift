@@ -1875,8 +1875,17 @@ final class VLCEngine: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // Paused/scrubbing/near-end never judge.
             let watchAge = Date().timeIntervalSince(
                 frameWatchArmedAt)
+            // Build 115: origproxy on a >=300ms link can
+            // take >9s to first frame while chunks are
+            // still landing; clock-walked threshold 5s
+            // there avoids a premature vout rebuild that
+            // restarts the very fetch feeding the frame.
+            let highLatencyOriginal =
+                pictureMediaKind == "origproxy"
+                && RemoteAdaptive.shared.latencySnapshot >= 300
             let clockWalked = rawBounded
-                && rawNow >= frameWatchAnchor + 2.5
+                && rawNow >= frameWatchAnchor
+                    + (highLatencyOriginal ? 5.0 : 2.5)
             let durNow = Double(
                 player.media?.length.intValue ?? 0) / 1000
             let nearEndNow = durNow > 0

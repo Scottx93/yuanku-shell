@@ -6851,7 +6851,18 @@ struct LivePlayerView: View {
     @State private var lastProvisionalSentText = ""
     /// Build 112: first-after-seek translation failures
     /// this seek (original-fallback + bounded retry).
+    /// Build 115: count is per retained failed cue (reset
+    /// on success / clear / unrelated failure), retry is
+    /// scheduled with the cue retained -- never dropped
+    /// silently, never shown as original.
     @State private var firstCueTranslationFailures = 0
+    @State private var translationRetryTask: Task<Void, Never>?
+    @State private var retainedTranslationRetryText = ""
+    /// Seq currently inside session.translate (snapshot
+    /// taken). Sends defer behind it instead of
+    /// invalidating the session and cancelling a final.
+    @State private var translationInFlightSeq = 0
+    @State private var pendingTranslationControllerGen = 0
     @State private var lastProvisionalSentAt = Date.distantPast
     @State private var provisionalScheduled = false
     @State private var pendingTranslationSentAt = Date.distantPast
@@ -6889,6 +6900,14 @@ struct LivePlayerView: View {
         /// a language switch mid-queue cannot re-gate a cue
         /// under the wrong language.
         var gateHold: Double = -0.1
+        /// Build 115: first cue after seek/restart, its
+        /// start reanchored to the landing clock when
+        /// pacing fed speech seconds ahead of a stalled
+        /// picture. Same-sentence updates of it ignore
+        /// the 1.6s start-distance identity check (their
+        /// raw estimatedStart is the unclamped future
+        /// stamp) so the final replaces it in place.
+        var firstCue: Bool = false
     }
     @State private var displayQueue: [DisplayCue] = []
     @State private var displayedCue: DisplayCue? = nil
@@ -6958,6 +6977,11 @@ struct LivePlayerView: View {
         var firstCue: Bool = false
         /// Build 103: scrub display generation at send time.
         var displayGen: Int = 0
+        /// Build 115: recognizer generation at send time.
+        /// A deferred cue whose displayGen is still current
+        /// survives an auto-recover generation bump (same
+        /// position); a stale displayGen never dispatches.
+        var gen: Int = 0
     }
     @State private var pendingTranslationFirstCue = false
     @State private var pendingTranslationDisplayGen = 0
@@ -9003,18 +9027,25 @@ struct LivePlayerView: View {
                 }
                 checkSubtitleReady()
             }
-            let (text, gen, revision, isFinal, sentAt, tStart, tEnd, tRaw, tSeq, tDisplayGen) = await MainActor.run { () -> (String, Int, Int, Bool, Date, Double, Double, Double, Int, Int) in
-                // Mark the pending slot consumed: sends after
-                // this may overwrite it; sends before it queue
-                // behind an unconsumed final instead.
+            let (text, gen, revision, isFinal, sentAt, tStart, tEnd, tRaw, tSeq, tDisplayGen, tFirstCue) = await MainActor.run { () -> (String, Int, Int, Bool, Date, Double, Double, Double, Int, Int, Bool) in
+                // Mark the pending slot consumed and this seq
+                // in-flight: sends defer behind it instead of
+                // invalidating the session over it (build
+                // 115). Generation is the dispatch-time one,
+                // never re-snapshotted after a restart.
                 consumedTranslationSeq = max(
                     consumedTranslationSeq, pendingTranslationSeq)
-                return (pendingTranslationText, controller.generation,
+                if !pendingTranslationText.isEmpty {
+                    translationInFlightSeq = pendingTranslationSeq
+                }
+                return (pendingTranslationText,
+                 pendingTranslationControllerGen,
                  pendingTranslationRevision, pendingTranslationFinal,
                  pendingTranslationSentAt, pendingTranslationStart,
                  pendingTranslationEnd, pendingTranslationRawStart,
                  pendingTranslationSeq,
-                 pendingTranslationDisplayGen)
+                 pendingTranslationDisplayGen,
+                 pendingTranslationFirstCue)
             }
             guard !text.isEmpty else {
                 await MainActor.run { drainDeferredTranslations() }
@@ -9026,6 +9057,9 @@ struct LivePlayerView: View {
                 let totalMs = Int(Date().timeIntervalSince(sentAt) * 1000)
                 AppLog.write("translate", "latencyMs=\(totalMs) sessionMs=\(sessionMs) chars=\(text.count) final=\(isFinal)")
                 await MainActor.run {
+                    if translationInFlightSeq == tSeq {
+                        translationInFlightSeq = 0
+                    }
                     // Cache by source lang + target + exact text
                     // (bounded; repeated phrases are common).
                     if translationCache.count > 300 { translationCache.removeAll() }
@@ -9090,40 +9124,98 @@ struct LivePlayerView: View {
                         LiveTranslateController.latestUtterance(response.targetText),
                         source: text, start: tStart, end: tEnd,
                         rawStart: tRaw, final: isFinal, seq: tSeq)
+                    // Build 115: a landed translation ends
+                    // the retained-failure episode for it.
+                    firstCueTranslationFailures = 0
+                    if retainedTranslationRetryText == text {
+                        translationRetryTask?.cancel()
+                        translationRetryTask = nil
+                        retainedTranslationRetryText = ""
+                    }
                     drainDeferredTranslations()
                 }
             } else {
                 await MainActor.run {
+                    if translationInFlightSeq == tSeq {
+                        translationInFlightSeq = 0
+                    }
                     AppLog.write("translate",
                         "translation failed chars=\(text.count) final=\(isFinal)")
                     // Build 113 (Scott: 字幕跳英文字幕):
-                    // build 112 showed the ORIGINAL on
-                    // translation failure and it flashed
-                    // English/Japanese on screen. Never
-                    // present original while translation is
-                    // on: keep the previous Chinese cue (or
-                    // brief blank), retry translation fast
-                    // (latest/same text, dedupe cleared,
-                    // max 2), only Chinese ever lands.
-                    let firstPending111 = seekFirstCueStartedAt
-                        .map { Date().timeIntervalSince($0) < 20 }
-                        ?? false
-                    if (firstPending111 && !seekFirstCueShown)
-                        || controller.translated.isEmpty {
-                        firstCueTranslationFailures += 1
-                        let retryText = controller.original
-                            .isEmpty ? text : controller.original
+                    // never present original while
+                    // translation is on; keep the previous
+                    // Chinese cue (or brief blank), only
+                    // Chinese ever lands.
+                    // Build 115 (17:18 log: final failed
+                    // twice, retry churned through the
+                    // pending slot, cue future-gated then
+                    // cleared by the next seek): retain the
+                    // failed cue with its timing and retry
+                    // fast (120ms起, max 5) instead of the
+                    // old max-2 re-send that could defer /
+                    // be overwritten / silently drop. A
+                    // stale generation (continuous seek)
+                    // is dropped, latest generation wins.
+                    guard tSeq > abandonedTranslationSeq,
+                          tDisplayGen
+                            == subtitleDisplayGeneration,
+                          gen == controller.generation else {
                         AppLog.write("translate",
-                            "translation failed no-original-flash chars=\(retryText.count) failures=\(firstCueTranslationFailures) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
-                        if firstCueTranslationFailures <= 2,
-                           !retryText.isEmpty {
-                            lastSent = ""
-                            lastProvisionalSentText = retryText
-                            lastProvisionalSentAt = Date()
-                            sendForTranslation(retryText,
-                                               final: isFinal)
-                        }
+                            "translation failed stale-generation dropped chars=\(text.count) seq=\(tSeq) gen=\(tDisplayGen) current=\(subtitleDisplayGeneration)")
+                        drainDeferredTranslations()
+                        return
                     }
+                    // A deferred final of the same sentence
+                    // supersedes a failed provisional: the
+                    // cue is not lost, do not spend a retry
+                    // slot ahead of it.
+                    if !isFinal,
+                       deferredTranslations.contains(where: {
+                           $0.final
+                               && isRelatedSource($0.text, text)
+                       }) {
+                        AppLog.write("translate",
+                            "translation failed provisional superseded-by-deferred-final chars=\(text.count)")
+                        drainDeferredTranslations()
+                        return
+                    }
+                    if retainedTranslationRetryText.isEmpty
+                        || !isRelatedSource(
+                            retainedTranslationRetryText, text) {
+                        firstCueTranslationFailures = 0
+                    }
+                    firstCueTranslationFailures += 1
+                    // Retry the latest related recognizer
+                    // text (fuller sentence) with the
+                    // failed cue's clamped timing; an
+                    // unrelated newer sentence does not
+                    // steal the retained cue.
+                    var retryText = text
+                    var retryFinal = isFinal
+                    var retryEnd = tEnd
+                    if !controller.original.isEmpty,
+                       isRelatedSource(controller.original,
+                                       text),
+                       controller.original.count >= text.count {
+                        retryText = controller.original
+                        retryFinal = isFinal
+                            || controller.originalIsFinal
+                        retryEnd = max(tEnd,
+                                       controller.originalAudioEnd)
+                    }
+                    AppLog.write("translate",
+                        "translation failed no-original-flash chars=\(retryText.count) failures=\(firstCueTranslationFailures) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt))) retained=true")
+                    scheduleTranslationRetry(
+                        DeferredTranslation(
+                            text: retryText, final: retryFinal,
+                            start: tStart, end: retryEnd,
+                            rawStart: tRaw, seq: tSeq,
+                            firstCue: tFirstCue
+                                || (firstCuePending()
+                                    && belongsToFirstCue(tStart)),
+                            displayGen: tDisplayGen,
+                            gen: gen),
+                        attempt: firstCueTranslationFailures)
                     drainDeferredTranslations()
                 }
             }
@@ -9151,6 +9243,40 @@ struct LivePlayerView: View {
         }
         return current
     }
+    /// Build 115 first-cue reanchor (17:18 log: seek 13,
+    /// pacing fed ~5s ahead while the picture clock sat
+    /// frozen at 13.0, first cue candidateStart=17.1 was
+    /// future-gated, next seek cleared it unseen; same
+    /// at 23 -> candidateStart=26.1 clock=23.3). The
+    /// first cue after a seek/restart must not carry an
+    /// estimatedStart far beyond the landing point plus
+    /// the speech actually reached: clamp it to the
+    /// picture clock at send/present time (end shifted
+    /// by the same delta, duration preserved). Steady
+    /// cues and cues already due are untouched, so the
+    /// build-112 ahead-of-voice bound (gateHold -0.5)
+    /// still governs normal first cues.
+    private func firstCuePending() -> Bool {
+        !seekFirstCueShown
+            && (seekFirstCueStartedAt.map {
+                Date().timeIntervalSince($0) < 20
+            } ?? false)
+    }
+    private func belongsToFirstCue(_ start: Double) -> Bool {
+        start < 0 || start >= seekFirstCueTarget - 2.5
+    }
+    private func reanchoredFirstCueTiming(
+        start: Double, end: Double, now: Double,
+        context: String
+    ) -> (start: Double, end: Double) {
+        guard start >= 0, start > now + 0.5 else {
+            return (start, end)
+        }
+        let delta = start - now
+        AppLog.write("subtitle",
+            "first-cue reanchor context=\(context) estimatedStart=\(String(format: "%.1f", start))->\(String(format: "%.1f", now)) seekTarget=\(String(format: "%.1f", seekFirstCueTarget)) clock=\(String(format: "%.1f", now))")
+        return (now, end > 0 ? max(now + 0.35, end - delta) : end)
+    }
     /// Same-sentence identity for display: same generation,
     /// source related (strict prefix either way, or common
     /// prefix >= half the shorter text), and estimated starts
@@ -9169,7 +9295,12 @@ struct LivePlayerView: View {
     }
     private func isSameSentence(_ a: DisplayCue, _ b: DisplayCue) -> Bool {
         guard a.gen == b.gen else { return false }
-        if a.start >= 0, b.start >= 0, abs(a.start - b.start) > 1.6 {
+        // Build 115: a reanchored first cue's start is the
+        // landing clock, its same-sentence final carries
+        // the raw future stamp; source relatedness alone
+        // decides identity for that pair.
+        if !a.firstCue, !b.firstCue,
+           a.start >= 0, b.start >= 0, abs(a.start - b.start) > 1.6 {
             return false
         }
         if a.source == b.source { return true }
@@ -9373,19 +9504,34 @@ struct LivePlayerView: View {
         // Show the first belonging cue at most 0.5s
         // before its estimated start; steady cues keep
         // their hold.
-        let firstCueWindow111 = seekFirstCueStartedAt.map {
-            Date().timeIntervalSince($0) < 20
-        } ?? false
-        let firstCue111 = firstCueWindow111 && !seekFirstCueShown
-            && (start < 0 || start >= seekFirstCueTarget - 2.5)
-        let cue = DisplayCue(text: text, source: source, start: start,
-                             end: end, rawStart: rawStart,
+        let now = playbackClock()
+        // Build 115: also reanchor a same-sentence update
+        // of an already-shown reanchored first cue (its
+        // raw stamp is still seconds in the future; left
+        // alone it would queue behind its own provisional
+        // and future-gate instead of replacing in place).
+        let relatedFirstCue = ([displayedCue, pendingProvisional]
+            .compactMap { $0 } + displayQueue).contains {
+                $0.firstCue && $0.gen == controller.generation
+                    && isRelatedSource($0.source, source)
+            }
+        let firstCue111 = (firstCuePending()
+            && belongsToFirstCue(start)) || relatedFirstCue
+        var cueStart = start
+        var cueEnd = end
+        if firstCue111 {
+            (cueStart, cueEnd) = reanchoredFirstCueTiming(
+                start: start, end: end, now: now,
+                context: "present")
+        }
+        let cue = DisplayCue(text: text, source: source, start: cueStart,
+                             end: cueEnd, rawStart: rawStart,
                              offset: controller.timingOffsetSec,
                              gen: controller.generation, final: final,
                              seq: seq,
                              gateHold: firstCue111 ? -0.5
-                                 : (cueIsCJK ? -0.1 : 0.05))
-        let now = playbackClock()
+                                 : (cueIsCJK ? -0.1 : 0.05),
+                             firstCue: firstCue111)
         // (1) Same sentence as on screen: replace in place,
         // never queue (the build 32 serial-queue bug). This
         // covers provisional updates and the final landing.
@@ -9642,7 +9788,7 @@ struct LivePlayerView: View {
                        cue == nil || pending.start < cue!.start {
                         cue = pending; cueIsProvisional = true
                     }
-                    guard let cue else { return true }
+                    guard var cue else { return true }
                     let seekInside = seekBaselineAt != nil
                         && cue.start <= seekSubtitleTarget
                         && (cue.end < 0
@@ -9685,6 +9831,38 @@ struct LivePlayerView: View {
                             && pendingProvisional == nil {
                             return true
                         }
+                        // Candidate itself was expired and
+                        // removed: re-poll for the next cue
+                        // instead of showing the stale one.
+                        if cue.end > 0, now - cue.end > 3 {
+                            return false
+                        }
+                    }
+                    // Build 115 future-gate backstop: the
+                    // first cue after seek/restart is never
+                    // future-held (picture may be frozen at
+                    // the landing point while pacing already
+                    // fed its speech; holding it meant the
+                    // next seek cleared it unseen). Reanchor
+                    // a far-future stamp to the clock and
+                    // write it back to its container.
+                    let candidateFirstCue = cue.firstCue
+                        || (firstCuePending()
+                            && belongsToFirstCue(cue.start))
+                    if candidateFirstCue, cue.start > now + 0.5 {
+                        (cue.start, cue.end) =
+                            reanchoredFirstCueTiming(
+                                start: cue.start, end: cue.end,
+                                now: now, context: "display-gate")
+                        cue.firstCue = true
+                        if cueIsProvisional {
+                            pendingProvisional = cue
+                        } else if let idx = displayQueue
+                            .firstIndex(where: {
+                                $0.seq == cue.seq
+                            }) {
+                            displayQueue[idx] = cue
+                        }
                     }
                     let behindFinals = displayQueue.filter {
                         $0.start >= 0 && now > $0.start + 0.5
@@ -9695,10 +9873,7 @@ struct LivePlayerView: View {
                     let backlogDepth = displayQueueDepth
                     let pictureHeldNow =
                         vlcEngine.subtitleAudioBox.isPictureHeld
-                    let firstCueExempt = !seekFirstCueShown
-                        && (seekFirstCueStartedAt.map {
-                            Date().timeIntervalSince($0) < 20
-                        } ?? false)
+                    let firstCueExempt = candidateFirstCue
                     if behindFinals.count
                         + (provisionalBehind ? 1 : 0) >= 2 {
                         let shownElapsed = Date()
@@ -9769,6 +9944,7 @@ struct LivePlayerView: View {
                     if shownElapsed < displayMinSec,
                        !dueWaivesMin, backlogDepth < 2,
                        !seekInside, !behind, !shownIsProvisional,
+                       !candidateFirstCue,
                        !controller.translated.isEmpty {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
@@ -9798,7 +9974,7 @@ struct LivePlayerView: View {
                     let effectiveGateHold = pictureHeldNow
                         ? max(cue.gateHold, 0) : cue.gateHold
                     if cue.start >= 0, !seekInside,
-                       !gateWaivedBacklog,
+                       !gateWaivedBacklog, !candidateFirstCue,
                        now < cue.start + effectiveGateHold {
                         if seekFirstCueStartedAt.map({
                             Date().timeIntervalSince($0) < 20
@@ -9847,6 +10023,25 @@ struct LivePlayerView: View {
         pendingDisplayTask?.cancel(); pendingDisplayTask = nil
         pendingDisplaySeq += 1
         displayMinSec = 0
+        // Build 115 continuous-seek isolation: abandon
+        // every translation seq issued so far (pending +
+        // in-flight) and cancel scheduled retries/gate
+        // re-sends, so only the latest generation can
+        // land after this clear. The next send gets a
+        // higher seq and a fresh displayGen.
+        abandonedTranslationSeq = max(
+            abandonedTranslationSeq,
+            pendingTranslationSeq, translationInFlightSeq)
+        consumedTranslationSeq = max(
+            consumedTranslationSeq, pendingTranslationSeq)
+        pendingTranslationText = ""
+        pendingTranslationFirstCue = false
+        translationRetryTask?.cancel()
+        translationRetryTask = nil
+        retainedTranslationRetryText = ""
+        provisionalGateRetryTask?.cancel()
+        provisionalGateRetryTask = nil
+        lastProvisionalSentText = ""
     }
 
     /// Build 103 scrub isolation for the display layer:
@@ -9885,29 +10080,49 @@ struct LivePlayerView: View {
         guard key != lastSent else { return }
         lastSent = key
         translationSendSeq += 1
-        let isFirstCueProvisional = !final && !seekFirstCueShown
-            && (seekFirstCueStartedAt.map {
-                Date().timeIntervalSince($0) < 20
-            } ?? false)
+        var itemStart = startOverride
+            ?? controller.originalAudioStart
+        var itemEnd = endOverride ?? controller.originalAudioEnd
+        // Build 115: first cue (provisional or final)
+        // timing snapshot is clamped at send time too, so
+        // a retained/retry/deferred copy never carries
+        // the far-future stamp into the display queue.
+        let isFirstCue = firstCuePending()
+            && belongsToFirstCue(itemStart)
+        if isFirstCue {
+            (itemStart, itemEnd) = reanchoredFirstCueTiming(
+                start: itemStart, end: itemEnd,
+                now: playbackClock(), context: "send")
+        }
         let item = DeferredTranslation(
             text: text, final: final,
-            start: startOverride ?? controller.originalAudioStart,
-            end: endOverride ?? controller.originalAudioEnd,
+            start: itemStart,
+            end: itemEnd,
             rawStart: rawOverride
                 ?? controller.originalRawRangeStart,
             seq: translationSendSeq,
-            firstCue: isFirstCueProvisional,
-            displayGen: subtitleDisplayGeneration)
+            firstCue: isFirstCue,
+            displayGen: subtitleDisplayGeneration,
+            gen: controller.generation)
         // Build 101: never overwrite an unconsumed final in
         // the session's single pending slot. Queue behind it
         // (finals FIFO; one deferred provisional, latest
-        // wins) and drain as translations land. Overwriting
-        // an unconsumed provisional is safe: the session
-        // task has not snapshot it yet.
-        if pendingTranslationSeq > consumedTranslationSeq,
-           !pendingTranslationText.isEmpty,
-           pendingTranslationFinal
-            || pendingTranslationFirstCue {
+        // wins) and drain as translations land.
+        // Build 115: "busy" also covers a translation
+        // already inside session.translate (snapshot taken,
+        // consumed == its seq). Dispatching over it
+        // invalidated the session config and cancelled
+        // that final (17:18 log failure churn); every send
+        // now defers behind the in-flight one and drains
+        // in order. An abandoned in-flight seq (seek
+        // clear) does not block the latest generation.
+        let translationBusy =
+            (pendingTranslationSeq > consumedTranslationSeq
+                && !pendingTranslationText.isEmpty)
+            || (translationInFlightSeq != 0
+                && translationInFlightSeq
+                    > abandonedTranslationSeq)
+        if translationBusy {
             if final {
                 deferredTranslations.append(item)
                 // Build 104: queue-full never drops a final.
@@ -9968,6 +10183,13 @@ struct LivePlayerView: View {
         pendingTranslationSeq = item.seq
         pendingTranslationFirstCue = item.firstCue
         pendingTranslationDisplayGen = item.displayGen
+        // Build 115: generation captured at dispatch, not
+        // at session-task snapshot (a task starting after
+        // a restart used to snapshot the NEW generation
+        // for an OLD text and pass the stale check).
+        // Deferred survival across auto-recover keeps the
+        // current generation: same position, same cue.
+        pendingTranslationControllerGen = controller.generation
         if !needsTranslation(controller.sourceLang) {
             // Same script: show original (中文原声→简体 / 粤语→繁体).
             consumedTranslationSeq = max(
@@ -10002,20 +10224,69 @@ struct LivePlayerView: View {
         // 4s unconsumed -> retrigger session; 8s -> abandon
         // this seq and drain deferred finals. Late results
         // for abandoned seqs are dropped on landing.
+        // Build 115: the watchdog also covers a snapshot
+        // already inside session.translate (in-flight),
+        // since sends now serialize behind it; abandoning
+        // clears in-flight so the queue drains, and the
+        // failure/retry path retains the cue if the
+        // retrigger cancels it.
         let watchdogSeq = item.seq
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard pendingTranslationSeq == watchdogSeq,
-                  consumedTranslationSeq < watchdogSeq else { return }
+                  consumedTranslationSeq < watchdogSeq
+                    || translationInFlightSeq == watchdogSeq
+            else { return }
             AppLog.write("translate",
                 "translation stuck watchdog retrigger seq=\(watchdogSeq) deferred=\(deferredTranslations.count) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
-            translationConfig?.invalidate()
+            // In-flight: do not cancel a merely slow
+            // session at 4s; only an unconsumed slot is
+            // retriggered. At 8s in-flight is cancelled
+            // and the failure path retains/retries it.
+            if translationInFlightSeq != watchdogSeq {
+                translationConfig?.invalidate()
+            }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard pendingTranslationSeq == watchdogSeq,
-                  consumedTranslationSeq < watchdogSeq else { return }
+                  consumedTranslationSeq < watchdogSeq
+                    || translationInFlightSeq == watchdogSeq
+            else { return }
+            if translationInFlightSeq == watchdogSeq {
+                AppLog.write("translate",
+                    "translation stuck watchdog cancel-inflight seq=\(watchdogSeq) deferred=\(deferredTranslations.count)")
+                translationConfig?.invalidate()
+                try? await Task.sleep(
+                    nanoseconds: 2_000_000_000)
+                guard translationInFlightSeq == watchdogSeq
+                else { return }
+                // Cancellation produced no landing: abandon
+                // and retain the cue for fast retry.
+                abandonedTranslationSeq = max(
+                    abandonedTranslationSeq, watchdogSeq)
+                translationInFlightSeq = 0
+                if !pendingTranslationText.isEmpty,
+                   pendingTranslationDisplayGen
+                    == subtitleDisplayGeneration {
+                    scheduleTranslationRetry(
+                        DeferredTranslation(
+                            text: pendingTranslationText,
+                            final: pendingTranslationFinal,
+                            start: pendingTranslationStart,
+                            end: pendingTranslationEnd,
+                            rawStart: pendingTranslationRawStart,
+                            seq: watchdogSeq,
+                            firstCue: pendingTranslationFirstCue,
+                            displayGen: pendingTranslationDisplayGen,
+                            gen: controller.generation),
+                        attempt: firstCueTranslationFailures + 1)
+                }
+                drainDeferredTranslations()
+                return
+            }
             abandonedTranslationSeq = max(
                 abandonedTranslationSeq, watchdogSeq)
-            consumedTranslationSeq = watchdogSeq
+            consumedTranslationSeq = max(
+                consumedTranslationSeq, watchdogSeq)
             AppLog.write("translate",
                 "translation stuck watchdog abandon seq=\(watchdogSeq) deferred=\(deferredTranslations.count) lastCueAgeSec=\(String(format: "%.1f", Date().timeIntervalSince(lastCueShownAt)))")
             drainDeferredTranslations()
@@ -10033,6 +10304,18 @@ struct LivePlayerView: View {
     /// deferred provisional whose sentence has completed or
     /// moved on is dropped here (logged), never sent.
     private func drainDeferredTranslations() {
+        // Build 115: never dispatch over an unconsumed
+        // pending slot or an in-flight translation (the
+        // failure path used to retry-dispatch and then
+        // drain over it, cancelling the retry). Abandoned
+        // in-flight seqs (seek clear) do not block.
+        if (pendingTranslationSeq > consumedTranslationSeq
+                && !pendingTranslationText.isEmpty)
+            || (translationInFlightSeq != 0
+                && translationInFlightSeq
+                    > abandonedTranslationSeq) {
+            return
+        }
         while !deferredTranslations.isEmpty {
             // Build 104 final priority: dispatch the
             // earliest deferred FINAL before any deferred
@@ -10042,7 +10325,7 @@ struct LivePlayerView: View {
             // the very backlog that dropped finals.
             let pick = deferredTranslations.firstIndex(
                 where: { $0.final }) ?? 0
-            let next = deferredTranslations.remove(at: pick)
+            var next = deferredTranslations.remove(at: pick)
             if next.displayGen != subtitleDisplayGeneration {
                 AppLog.write("translate",
                     "deferred dropped stale-display-gen chars=\(next.text.count) seq=\(next.seq) gen=\(next.displayGen) current=\(subtitleDisplayGeneration)")
@@ -10061,8 +10344,84 @@ struct LivePlayerView: View {
                     "deferred provisional dropped superseded chars=\(next.text.count) seq=\(next.seq)")
                 continue
             }
+            // Build 115: a deferred provisional that waited
+            // behind an in-flight translation dispatches
+            // with the latest related recognizer text, not
+            // the stale shorter snapshot.
+            if !next.final, !controller.original.isEmpty,
+               !controller.originalIsFinal,
+               controller.original != next.text,
+               isRelatedSource(controller.original, next.text) {
+                next.text = controller.original
+                if next.firstCue {
+                    (next.start, next.end) =
+                        reanchoredFirstCueTiming(
+                            start: controller.originalAudioStart,
+                            end: controller.originalAudioEnd,
+                            now: playbackClock(),
+                            context: "deferred-provisional")
+                }
+            }
             dispatchTranslation(next)
             return
+        }
+    }
+
+    /// Build 115 translation-failure retention: the failed
+    /// cue is kept (text + timing + firstCue + displayGen)
+    /// and retried fast with bounded backoff; the original
+    /// text is never presented while translation is on.
+    /// A seek/clear cancels the task and bumps displayGen,
+    /// so a retry from an old position can never land --
+    /// only the latest generation retries. If the session
+    /// is busy at fire time the retry re-queues at the
+    /// front of the deferred list instead of overwriting
+    /// the pending slot.
+    private func scheduleTranslationRetry(
+        _ item: DeferredTranslation, attempt: Int
+    ) {
+        guard attempt >= 1, attempt <= 5,
+              item.displayGen == subtitleDisplayGeneration,
+              !item.text.isEmpty else {
+            if attempt > 5 {
+                AppLog.write("translate",
+                    "translation retry exhausted chars=\(item.text.count) final=\(item.final) attempts=\(attempt - 1) retained=false")
+                retainedTranslationRetryText = ""
+                firstCueTranslationFailures = 0
+            }
+            return
+        }
+        retainedTranslationRetryText = item.text
+        let delayMs = [120, 300, 600, 1000, 1500][attempt - 1]
+        AppLog.write("translate",
+            "translation retry scheduled chars=\(item.text.count) final=\(item.final) attempt=\(attempt) delayMs=\(delayMs) firstCue=\(item.firstCue) retained=true")
+        translationRetryTask?.cancel()
+        let gen = item.displayGen
+        translationRetryTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delayMs) * 1_000_000)
+            guard !Task.isCancelled,
+                  gen == subtitleDisplayGeneration else { return }
+            var retry = item
+            translationSendSeq += 1
+            retry.seq = translationSendSeq
+            retry.gen = controller.generation
+            // Dedupe must not block the retry, and a later
+            // identical send must not duplicate it.
+            lastSent = (retry.final ? "F:" : "P:") + retry.text
+            let busy =
+                (pendingTranslationSeq > consumedTranslationSeq
+                    && !pendingTranslationText.isEmpty)
+                || (translationInFlightSeq != 0
+                    && translationInFlightSeq
+                        > abandonedTranslationSeq)
+            if busy {
+                deferredTranslations.insert(retry, at: 0)
+                AppLog.write("translate",
+                    "translation retry deferred busy chars=\(retry.text.count) seq=\(retry.seq) depth=\(deferredTranslations.count)")
+            } else {
+                dispatchTranslation(retry)
+            }
         }
     }
 
@@ -13380,6 +13739,28 @@ struct LivePlayerView: View {
             return
         }
         translateGeneration += 1
+        // Build 115: a pipeline restart (language switch,
+        // toggle, swipe) with a translation still pending
+        // or in-flight invalidates that generation, so
+        // only the latest restart's cues can land. Seek
+        // paths already cleared/abandoned before calling
+        // here, so they do not double-bump.
+        if (pendingTranslationSeq > consumedTranslationSeq
+                && !pendingTranslationText.isEmpty)
+            || (translationInFlightSeq != 0
+                && translationInFlightSeq
+                    > abandonedTranslationSeq) {
+            subtitleDisplayGeneration += 1
+            abandonedTranslationSeq = max(
+                abandonedTranslationSeq,
+                pendingTranslationSeq, translationInFlightSeq)
+            translationRetryTask?.cancel()
+            translationRetryTask = nil
+            retainedTranslationRetryText = ""
+            firstCueTranslationFailures = 0
+            AppLog.write("subtitle",
+                "apply-translation generation bump displayGen=\(subtitleDisplayGeneration) abandonedSeq=\(abandonedTranslationSeq)")
+        }
         // Build 112 rapid-seek: was the pipeline live?
         // Restarting it must not also prewarm a second
         // analyzer (warmUp below): prewarm + fresh start
@@ -13651,14 +14032,22 @@ struct LivePlayerView: View {
             // Reanchor both to the new raw immediately and
             // drop old cues (no preserved Chinese).
             let tickWallNow = Date()
+            // Build 115 (17:18 seek log follow-up): a jump
+            // while paused counts too -- expected position
+            // is then prev itself, and subtitles must
+            // reanchor before resume or they read the old
+            // position. prev/vlcTime > 1 guards reload
+            // transients reporting 0. Seek/scrub in flight
+            // stays exempt (that path reanchors itself).
             if let prev = lastClockTickValue,
-               vlcTime.isFinite, vlcTime >= 0,
-               vlcPlaying, !scrubbing,
+               vlcTime.isFinite, vlcTime > 1, prev > 1,
+               !scrubbing,
                seekAnchorTarget == nil,
                tickWallNow.timeIntervalSince(lastClockJumpAt) > 2 {
                 let elapsed = tickWallNow
                     .timeIntervalSince(lastClockTickAt)
-                let rate = Double(engine?.player.rate ?? 1)
+                let rate = vlcPlaying
+                    ? Double(engine?.player.rate ?? 1) : 0
                 let expected = prev + elapsed
                     * min(max(rate, 0), 2)
                 let jumpDelta = vlcTime - expected
