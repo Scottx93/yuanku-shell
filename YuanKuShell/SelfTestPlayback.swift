@@ -509,6 +509,10 @@ struct SelfTestPlaybackSnapshot: Equatable {
     var videoWidth: Int = 0
     var videoHeight: Int = 0
     var pipReady: Bool = false
+    /// Build 112: auto-start source-blocked (switch off
+    /// / manualClose): no PiP controller exists by
+    /// design, so pipReady=false is the correct state.
+    var pipAutoBlocked: Bool = false
     var pipActive: Bool = false
     var playbackOpen: Bool = false
     var ended: Bool = false

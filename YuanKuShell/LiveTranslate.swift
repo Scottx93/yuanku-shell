@@ -2974,10 +2974,29 @@ final class PiPManager: NSObject, ObservableObject, AVPictureInPictureController
     }
     /// 设置「退后台启动小窗」-> auto-from-inline only.
     /// Called from attach() and live from Settings onChange.
+    private var lastAutoFromInline: Bool?
     func refreshAutoStartSetting() {
-        controller?.canStartPictureInPictureAutomaticallyFromInline =
-            (UserDefaults.standard.object(forKey: "videoPiPEnabled") as? Bool ?? true)
+        // Build 112 source prevention (AVPlayer path):
+        // canStart...FromInline is false whenever the
+        // switch is off or PiP was manually closed this
+        // session, so the system never auto-starts (and
+        // never flashes) the window on backgrounding.
+        // Manual toggle startPictureInPicture is explicit
+        // and unaffected. Logged on change so the log
+        // distinguishes source-blocked from the old
+        // start-then-stop defence in willStart.
+        let allowed = (UserDefaults.standard
+            .object(forKey: "videoPiPEnabled") as? Bool ?? true)
             && !pipManualCloseSuppressed
+        controller?.canStartPictureInPictureAutomaticallyFromInline =
+            allowed
+        if lastAutoFromInline != allowed {
+            lastAutoFromInline = allowed
+            let reason = pipManualCloseSuppressed
+                ? "manualClose"
+                : (allowed ? "switch-on" : "switch-off")
+            AppLog.write("player", "pip autoFromInline=\(allowed) reason=\(reason)")
+        }
     }
     func toggle() {
         // Manual start: always allowed, whatever the
@@ -14727,6 +14746,7 @@ struct LivePlayerView: View {
             videoWidth: Int(videoPixelSize.width),
             videoHeight: Int(videoPixelSize.height),
             pipReady: vlcEngine.isPiPReady,
+            pipAutoBlocked: !vlcEngine.pipAutoStartAllowed,
             pipActive: vlcEngine.isPiPActive
                 || PiPManager.shared.isActive,
             playbackOpen: open ?? (player != nil),

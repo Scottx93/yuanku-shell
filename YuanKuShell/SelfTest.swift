@@ -2980,9 +2980,12 @@ final class SelfTestRunner: ObservableObject {
             let manualClears = !suppressed
             let detail = "pipReady=\(snap.pipReady) "
                 + "pipActive=\(snap.pipActive)（自动测试不进入 PiP）；"
+                + "pipAutoBlocked=\(snap.pipAutoBlocked)（switch off/manualClose 时源头禁止、无 controller 为正确状态）；"
                 + "manualCloseSuppress=\(autoBlocked && manualClears)；"
                 + "退后台 30 秒 endurance 仍需手动确认"
-            setItem("pip", ready && !snap.pipActive ? .pass : .warn,
+            setItem("pip",
+                    (ready || snap.pipAutoBlocked)
+                        && !snap.pipActive ? .pass : .warn,
                     detail, startedAt: t0)
         }
 
