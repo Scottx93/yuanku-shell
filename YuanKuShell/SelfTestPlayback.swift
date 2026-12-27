@@ -537,6 +537,11 @@ struct SelfTestPlaybackSnapshot: Equatable {
     var pictureCoverShown: Bool = false
     var pictureCoverFailed: Bool = false
     var pictureStalled: Bool = false
+    /// Build 114 frame evidence: original landed
+    /// requires a confirmed frame, not a walking clock.
+    var firstFrameConfirmed: Bool = false
+    var voutAttached: Bool = false
+    var frameRecoveryCount: Int = 0
     var speed: Double = 1
     var episodeIndex: Int = 0
     var episodeCount: Int = 0

@@ -2723,11 +2723,20 @@ final class SelfTestRunner: ObservableObject {
                     _ = await waitUntil(
                         timeout: 8, pollMs: 100) {
                         let s2 = session.snapshot
+                        // Build 114: landed = origproxy
+                        // + real frame evidence
+                        // (firstFrame + videoSize>0 +
+                        // vout attached). Clock walking
+                        // alone is the build113 failure.
                         let landed = s2.publishedAt >= at
                             && s2.effectiveQuality
                                 == "original"
                             && s2.mediaKind == "origproxy"
                             && s2.isPlaying && !s2.ended
+                            && s2.firstFrameConfirmed
+                            && s2.videoWidth > 0
+                            && s2.videoHeight > 0
+                            && s2.voutAttached
                         if landed, originalLandedAt == nil {
                             originalLandedAt = Date()
                         }
@@ -2761,6 +2770,9 @@ final class SelfTestRunner: ObservableObject {
                             return s2.effectiveQuality == "original"
                                 && s2.mediaKind == "origproxy"
                                 && s2.isPlaying && !s2.ended
+                                && s2.firstFrameConfirmed
+                                && s2.videoWidth > 0
+                                && s2.voutAttached
                                 && s2.rawCurrent > base + 0.4
                         }
                     }
@@ -2860,13 +2872,22 @@ final class SelfTestRunner: ObservableObject {
                             ? "（无足够aligned样本，fail）"
                             : "")
                     originalDetail = String(
-                        format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs",
+                        format: "original kind=%@ landed=%@ raw推进=%@ current=%.1f raw=%.1f elapsed=%.1fs firstFrame=%@ videoSize=%dx%d voutAttached=%@ frameRecoveryCount=%d%@",
                         session.snapshot.mediaKind,
                         originalOK ? "true" : "false",
                         originalAdvancing ? "true" : "false",
                         session.snapshot.current,
                         session.snapshot.rawCurrent,
-                        Date().timeIntervalSince(at))
+                        Date().timeIntervalSince(at),
+                        session.snapshot.firstFrameConfirmed
+                            ? "true" : "false",
+                        session.snapshot.videoWidth,
+                        session.snapshot.videoHeight,
+                        session.snapshot.voutAttached
+                            ? "true" : "false",
+                        session.snapshot.frameRecoveryCount,
+                        originalOK ? ""
+                            : "（原画无帧/未landed，fail）")
                         + "；" + subtitleDetail
                     AppLog.write("selftest",
                         "phase quality-original end \(originalDetail)")
@@ -3176,9 +3197,33 @@ final class SelfTestRunner: ObservableObject {
         if qualityAnchor(switchAt: 49.7, fedAheadTo: 57.2) != 49.7 {
             failures.append("quality reload anchor drift")
         }
+        // Build 114 mirror: original landed needs frame
+        // evidence; walking clock alone never lands, and
+        // same-tier recovery is spent once (no cycle,
+        // manual tier unchanged).
+        func originalLanded(firstFrame: Bool, w: Int,
+                            vout: Bool, clockWalked: Bool) -> Bool {
+            _ = clockWalked
+            return firstFrame && w > 0 && vout
+        }
+        if originalLanded(firstFrame: false, w: 3840,
+                          vout: true, clockWalked: true) {
+            failures.append("original clock-walking no-frame landed")
+        }
+        if !originalLanded(firstFrame: true, w: 3840,
+                           vout: true, clockWalked: true) {
+            failures.append("original with frame not landed")
+        }
+        func noFrameAction(recoveryCount: Int) -> String {
+            recoveryCount < 1 ? "same-tier-rebuild" : "explicit-failed"
+        }
+        if noFrameAction(recoveryCount: 0) != "same-tier-rebuild"
+            || noFrameAction(recoveryCount: 1) != "explicit-failed" {
+            failures.append("no-frame recovery cycle")
+        }
         if failures.isEmpty {
             return (.pass,
-                    "14/14 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点")
+                    "17/17 deterministic mirror：暂停计时重置、2.5s/8s freeze ladder、cue generation survival、首句 raw start 边界、seek首结果watchdog 4.5s、首cue gateHold≥-0.5、翻译失败不露原文、切档字幕锚点、原画无帧不landed+同档恢复一次")
         }
         return (.fail, failures.joined(separator: "；"))
     }

@@ -13785,12 +13785,19 @@ struct LivePlayerView: View {
             if Self.qualityTiers.contains(hint), hint != "auto" {
                 AppLog.write("player", "manual quality sticky reason=\(reason) tier=\(hint) at=\(String(format: "%.1f", at))")
                 announce("画面卡顿，正在恢复播放")
+                // Build 114: same-tier reload alone kept
+                // a dead vout (build113 original stayed
+                // size 0); rebuild vout, tier unchanged.
+                vlcEngine.rebuildVoutForRecovery(
+                    reason: "manual-sticky-\(reason)")
                 reloadPictureQuality(hint)
                 return true
             }
             if isManualQuality {
                 AppLog.write("player", "manual quality sticky reason=\(reason) tier=\(playerQuality) at=\(String(format: "%.1f", at))")
                 announce("画面卡顿，正在按\(qualityLabel)恢复播放")
+                vlcEngine.rebuildVoutForRecovery(
+                    reason: "manual-sticky-\(reason)")
                 reloadPictureQuality(playerQuality)
                 return true
             }
@@ -14848,6 +14855,11 @@ struct LivePlayerView: View {
             pictureCoverShown: pictureCoverShown,
             pictureCoverFailed: pictureCoverFailed,
             pictureStalled: vlcEngine.pictureStalled,
+            firstFrameConfirmed:
+                vlcEngine.firstFrameConfirmed,
+            voutAttached: vlcEngine.voutAttachedEvidence,
+            frameRecoveryCount:
+                vlcEngine.frameRecoveryCount,
             speed: Double(speed),
             episodeIndex: index,
             episodeCount: items.count,
