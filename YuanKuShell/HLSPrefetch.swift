@@ -524,6 +524,8 @@ final class OriginalRangeProxy {
     private var sizeWaiters: [() -> Void] = []
     private var hits = 0
     private var misses = 0
+    private var fetchedBytes: Int64 = 0
+    private var fetchStartedAt: Date? = nil
     private var probing = false
     private var cookieWaited = false
     private let readySemaphore = DispatchSemaphore(value: 0)
